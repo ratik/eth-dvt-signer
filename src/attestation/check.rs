@@ -65,11 +65,11 @@ impl Policy {
         matches!(self, Self::GcpTdx(_))
     }
 
-    /// Whether it pins each node's configuration (`rtmr3`, `host_data`).
+    /// Whether it pins each node's configuration (`rtmr3`, `configuration`).
     pub const fn pins_configuration(&self) -> bool {
         match self {
             Self::GcpTdx(policy) => policy.rtmr3.is_some(),
-            Self::SevSnp(policy) => policy.host_data.is_some(),
+            Self::SevSnp(policy) => policy.configuration.is_some(),
         }
     }
 }
@@ -81,7 +81,7 @@ pub struct Verified {
     pub platform: &'static str,
     /// The image: `rtmr1`/`rtmr2` (`gcp-tdx`) or the launch measurement (`sev-snp`).
     pub measurement: String,
-    /// The node's configuration: `rtmr3` or `HOST_DATA` (empty if none).
+    /// The node's configuration: `rtmr3`, or the one an SEV-SNP node reports (empty if none).
     pub configuration: String,
     /// The machine: the instance ID or the chip ID, if known.
     pub machine: Option<String>,
@@ -136,7 +136,7 @@ pub fn verify(
                 keys: verified.keys,
                 platform: snp::SEV_SNP,
                 measurement: verified.measurement,
-                configuration: verified.host_data,
+                configuration: verified.configuration,
                 machine: Some(verified.chip_id),
             })
         }

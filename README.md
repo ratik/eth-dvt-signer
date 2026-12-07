@@ -155,10 +155,10 @@ Details: [docs/tee.md](docs/tee.md) (GCP), [docs/ethereum-devnet.md](docs/ethere
   state partition. No state sync: a node behind the retained history is restored by hand.
 - **Key import** is a trusted-dealer split: whoever keeps the original keystore can still sign.
 - **Sealed nodes** on GCP: the cloud's KMS and IAM admins can still release a node's key outside
-  the TEE, so give each node its own project or account. On SEV-SNP the vault and its evidence
-  were tested on real AMD hardware (a GCP SEV-SNP VM), but our image has not yet been launched on
-  an SNP server of our own: its measured boot and HOST_DATA check are untested on hardware. An
-  image upgrade on SEV-SNP replaces the node (R2).
+  the TEE, so give each node its own project or account. On SEV-SNP our image ran as a four-node
+  cluster on two bare-metal SNP servers (EPYC 8124P, Warsaw and Paris): measured boot,
+  attestation with each node's chip pinned, DKG, signing and reboots. An image upgrade on SEV-SNP
+  replaces the node (R2).
 
 What the design protects and trusts, in short: [docs/threat-model.md](docs/threat-model.md). Every
 known limit and finding, with its tests: [docs/audit.md](docs/audit.md). Formal proofs of

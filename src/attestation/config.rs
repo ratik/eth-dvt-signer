@@ -51,6 +51,9 @@ pub fn digest_of(files: &[File]) -> Result<[u8; 48], String> {
 pub const CONFIG_DIR: &str = "/run/eth-mpc-signer/config/";
 /// The image's token helper (`--gcp-token-socket`).
 pub const TOKEN_SOCKET: &str = "/run/eth-mpc-signer/token.sock";
+/// Where the image writes the configuration's digest (hex) on an SEV-SNP guest, for the node's
+/// `REPORT_DATA` ([snp_configuration]). The guest's own tmpfs: the host cannot write it.
+pub const SNP_DIGEST: &str = "/run/eth-mpc-signer/config.digest";
 
 /// The node's flags that name a file it reads.
 const FILE_FLAGS: &[&str] = &[
@@ -141,10 +144,10 @@ pub fn rtmr3(digest: &[u8; 48]) -> [u8; 48] {
     sha384(&input)
 }
 
-/// The `HOST_DATA` an SEV-SNP host launches the node with for the configuration of `digest`: its
-/// first 32 bytes (`HOST_DATA` holds 32). The image refuses to start the node unless its report's
-/// `HOST_DATA` is this, so a client that pins it pins the configuration, as RTMR3 does on TDX.
-pub fn host_data(digest: &[u8; 48]) -> [u8; 32] {
+/// The configuration an SEV-SNP node reports for `digest` in its `REPORT_DATA`: the digest's first
+/// 32 bytes (the room `REPORT_DATA` has after the binding). The image writes the digest to
+/// [SNP_DIGEST] at boot; a client that pins this pins the configuration, as RTMR3 does on TDX.
+pub fn snp_configuration(digest: &[u8; 48]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest[..32]);
     out

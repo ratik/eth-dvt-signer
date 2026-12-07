@@ -10,9 +10,10 @@
 #           read-only: the root is under dm-verity, /var is a tmpfs), OUT/measurements the launch
 #           measurement for TEE_SNP_VCPUS vCPUs of TEE_SNP_VCPU_TYPE
 #   CONFIG  the node's configuration: a directory of files as for the QEMU harness (`args`,
-#           `peers`, `client-ca`, ...). It becomes a FAT disk labeled MPC-CONFIG, and the first 32
-#           bytes of its digest become the guest's HOST_DATA: the image starts the node only if
-#           they match, and clients pin them (the policy's `host_data`)
+#           `peers`, `client-ca`, ...). It becomes a FAT disk labeled MPC-CONFIG. The image
+#           computes its digest, and the node reports the first 32 bytes in REPORT_DATA: clients
+#           pin them (the policy's `configuration`). The guest's HOST_DATA stays zero: the secure
+#           processor mixes it into the vault's sealing key, so it must not change between launches
 #   DATA    the node's data disk (a raw file or block device; blank on the first boot)
 #   NAME    the guest's name (default: eth-mpc-snp)
 #
@@ -23,7 +24,9 @@
 #   SNP_MEMORY       guest memory (default 4G)
 #   SNP_CBITPOS      the C-bit position (default 51: Milan, Genoa and Turin)
 #   SNP_POLICY       the guest policy (default 0x30000: SMT allowed, no debugging, no migration agent)
-#   SNP_DRY_RUN=1    print the QEMU command and HOST_DATA, launch nothing
+#   SNP_MONITOR      a Unix socket path for QEMU's human monitor (default: none), e.g. to power the
+#                    guest down cleanly with `system_powerdown`
+#   SNP_DRY_RUN=1    print the QEMU command and the configuration, launch nothing
 #
 # The guest's console is this process's stdout: the node's statement (`identity`) and logs.
 set -euo pipefail
@@ -47,17 +50,15 @@ done
 [ -f "$config/args" ] || die "no $config/args"
 [ -e "$data" ] || die "no data disk $data"
 
-# The configuration's digest, as the image computes it (`config`), and HOST_DATA, its first 32
-# bytes (`attestation::config::host_data`).
+# The configuration's digest, as the image computes it (`config`), and the configuration the node
+# reports, its first 32 bytes (`attestation::config::snp_configuration`).
 manifest="$(cd "$config" && LC_ALL=C find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort |
 	while IFS= read -r file; do
 		[[ "$file" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "configuration file name $file: use [a-z0-9-]"
 		sha384sum -- "$file"
 	done)"
 digest="$(printf '%s\n' "$manifest" | sha384sum | cut -d' ' -f1)"
-host_data="${digest:0:64}"
-# QEMU takes HOST_DATA in base64.
-host_data_b64="$(python3 -c 'import base64, sys; print(base64.b64encode(bytes.fromhex(sys.argv[1])).decode())' "$host_data")"
+reported="${digest:0:64}"
 
 # The configuration disk, made anew from CONFIG.
 work="$(mktemp -d)"
@@ -73,7 +74,7 @@ command=(
 	qemu-system-x86_64 -name "$name" -enable-kvm
 	-machine q35,confidential-guest-support=sev0,memory-backend=ram0,vmport=off
 	-object "memory-backend-memfd,id=ram0,size=$memory,share=true,prealloc=false"
-	-object "sev-snp-guest,id=sev0,cbitpos=${SNP_CBITPOS:-51},reduced-phys-bits=1,policy=${SNP_POLICY:-0x30000},kernel-hashes=on,host-data=$host_data_b64"
+	-object "sev-snp-guest,id=sev0,cbitpos=${SNP_CBITPOS:-51},reduced-phys-bits=1,policy=${SNP_POLICY:-0x30000},kernel-hashes=on"
 	-cpu "$TEE_SNP_VCPU_TYPE" -smp "$TEE_SNP_VCPUS" -m "$memory"
 	-bios "$boot/OVMF.amdsev.fd"
 	-kernel "$boot/vmlinuz" -initrd "$boot/initrd" -append "$(cat "$boot/cmdline")"
@@ -89,8 +90,9 @@ command=(
 	-device virtio-rng-pci
 	-serial stdio
 )
+[ -z "${SNP_MONITOR:-}" ] || command+=(-monitor "unix:$SNP_MONITOR,server=on,wait=off")
 echo "launch.sh: $name: configuration digest $digest" >&2
-echo "launch.sh: $name: HOST_DATA $host_data (the policy's host_data for this node)" >&2
+echo "launch.sh: $name: configuration $reported (the policy's configuration for this node)" >&2
 echo "launch.sh: $name: expected launch measurement ${measurement:-unknown} ($TEE_SNP_VCPUS x $TEE_SNP_VCPU_TYPE)" >&2
 if [ "${SNP_DRY_RUN:-0}" = 1 ]; then
 	printf '%q ' "${command[@]}"

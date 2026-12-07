@@ -40,7 +40,7 @@ fn policy() -> Policy {
             microcode: 200,
             fmc: 0,
         },
-        host_data: None,
+        configuration: None,
         chip_ids: None,
     }
 }
@@ -52,7 +52,7 @@ fn evidence_from(
     nonce: &[u8],
     edit: impl FnOnce(&mut Vec<u8>),
 ) -> crate::attestation::Evidence {
-    let mut raw = chip.unsigned(&report_data(&keys(), nonce));
+    let mut raw = chip.unsigned(&report_data(&keys(), nonce, &[0; 32]));
     edit(&mut raw);
     chip.sign(&mut raw);
     evidence(&keys(), nonce, &raw, None)
@@ -134,12 +134,13 @@ fn tcb_versions_round_trip_in_both_encodings() {
 fn evidence_of_a_guest_verifies() {
     let chip = Chip::new(7, MEASUREMENT);
     let nonce = b"client nonce";
-    let raw = chip.report(&report_data(&keys(), nonce)).unwrap();
+    let raw = chip.report(&report_data(&keys(), nonce, &[0; 32])).unwrap();
     let evidence = evidence(&keys(), nonce, &raw, None);
     let verified = verify(&evidence, &policy(), &chip.vcek(), nonce, Some(0)).unwrap();
     assert_eq!(verified.keys, keys());
     assert_eq!(verified.measurement, hex::encode(MEASUREMENT));
     assert_eq!(verified.chip_id, hex::encode([7u8; 64]));
+    assert_eq!(verified.configuration, hex::encode([0u8; 32]));
     assert_eq!(verified.tcb, chip.tcb);
     // The evidence survives JSON.
     let json = serde_json::to_string(&evidence).unwrap();
@@ -240,12 +241,17 @@ fn an_old_tcb_version_is_refused() {
 }
 
 #[test]
-fn pinned_host_data_and_chips_are_checked_per_node() {
-    let mut chip = Chip::new(7, MEASUREMENT);
-    chip.host_data = [0xAB; 32];
-    let evidence = evidence_from(&chip, b"", |_| {});
+fn pinned_configurations_and_chips_are_checked_per_node() {
+    let chip = Chip::new(7, MEASUREMENT);
+    let configured = |chip: &Chip| {
+        let raw = chip
+            .report(&report_data(&keys(), b"", &[0xAB; 32]))
+            .unwrap();
+        evidence(&keys(), b"", &raw, None)
+    };
+    let evidence = configured(&chip);
     let mut pinned = policy();
-    pinned.host_data = Some(BTreeMap::from([
+    pinned.configuration = Some(BTreeMap::from([
         (0, vec![hex::encode([0xAB; 32])]),
         (1, vec![hex::encode([0xCD; 32])]),
     ]));
@@ -253,22 +259,27 @@ fn pinned_host_data_and_chips_are_checked_per_node() {
         (0, vec![hex::encode([7u8; 64])]),
         (1, vec![hex::encode([7u8; 64])]),
     ]));
-    assert!(verify(&evidence, &pinned, &chip.vcek(), b"", Some(0)).is_ok());
+    let verified = verify(&evidence, &pinned, &chip.vcek(), b"", Some(0)).unwrap();
+    assert_eq!(verified.configuration, hex::encode([0xAB; 32]));
+    // The host's HOST_DATA is not the configuration: it does not count.
+    let mut host_set = Chip::new(7, MEASUREMENT);
+    host_set.host_data = [0xAB; 32];
+    let unconfigured = evidence_from(&host_set, b"", |_| {});
+    assert!(verify(&unconfigured, &pinned, &host_set.vcek(), b"", Some(0)).is_err());
     // Node 1's configuration differs; node 2 is not named; the index is unknown.
     assert!(verify(&evidence, &pinned, &chip.vcek(), b"", Some(1)).is_err());
     assert!(verify(&evidence, &pinned, &chip.vcek(), b"", Some(2)).is_err());
     assert!(verify(&evidence, &pinned, &chip.vcek(), b"", None).is_err());
     // A copy of node 0 on another chip.
-    let mut moved = Chip::new(9, MEASUREMENT);
-    moved.host_data = [0xAB; 32];
-    let copy = evidence_from(&moved, b"", |_| {});
+    let moved = Chip::new(9, MEASUREMENT);
+    let copy = configured(&moved);
     assert!(verify(&copy, &pinned, &moved.vcek(), b"", Some(0)).is_err());
 }
 
 #[test]
 fn a_fake_vcek_attached_to_evidence_is_refused() {
     let chip = Chip::new(7, MEASUREMENT);
-    let raw = chip.report(&report_data(&keys(), b"")).unwrap();
+    let raw = chip.report(&report_data(&keys(), b"", &[0; 32])).unwrap();
     let (_, real_vcek) = milan_fixture();
     // The real VCEK chains, but did not sign this report.
     let attached = evidence(&keys(), b"", &raw, Some(&real_vcek));
@@ -291,7 +302,9 @@ fn policies_need_measurements_and_products() {
     assert!(Policy::from_json(&text(&|v| v["measurements"] = serde_json::json!([]))).is_err());
     assert!(Policy::from_json(&text(&|v| v["products"] = serde_json::json!([]))).is_err());
     assert!(Policy::from_json(&text(&|v| v["platform"] = serde_json::json!("gcp-tdx"))).is_err());
-    assert!(Policy::from_json(&text(&|v| v["host_data"] = serde_json::json!({"0": []}))).is_err());
+    assert!(
+        Policy::from_json(&text(&|v| v["configuration"] = serde_json::json!({"0": []}))).is_err()
+    );
     assert!(Policy::from_json(&text(&|v| v["extra"] = serde_json::json!(1))).is_err());
 }
 

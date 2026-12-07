@@ -148,7 +148,7 @@ enum Command {
     /// Offline: the RTMR3 a sealed node's token carries when it runs with the configuration in
     /// DIR (the files of its instance metadata `mpc-<name>`, as the image reads them), for the
     /// policy's `rtmr3` (docs/tee.md). Prints the configuration's digest, RTMR3, and the
-    /// `HOST_DATA` an SEV-SNP host launches the node with (the policy's `host_data`). Refuses a
+    /// configuration an SEV-SNP node reports (the policy's `configuration`). Refuses a
     /// configuration no client should pin: the sealed vault's test endpoints, or a file flag that
     /// names a file outside the configuration (`attestation::config::check_args`).
     ConfigRtmr3 { dir: PathBuf },
@@ -405,7 +405,10 @@ fn main() -> ExitCode {
                 .map(|digest| {
                     println!("digest {}", hex::encode(digest));
                     println!("rtmr3 {}", hex::encode(config::rtmr3(&digest)));
-                    println!("host_data {}", hex::encode(config::host_data(&digest)));
+                    println!(
+                        "snp_configuration {}",
+                        hex::encode(config::snp_configuration(&digest))
+                    );
                 })
         }
         Command::CheckStatement {
@@ -2043,11 +2046,11 @@ fn check_statement(statement: &Path, policy: &Path, jwks: Option<&Path>) -> Resu
     if let Ok((report, _)) = eth_dvt_signer::attestation::snp::decode(&evidence) {
         // What the report says before any check: to write a policy from (never to trust).
         println!(
-            "report (not checked yet): version {}, measurement {}, host_data {}, chip {}, \
+            "report (not checked yet): version {}, measurement {}, configuration {}, chip {}, \
              reported TCB {:#018x}, CPUID {:02x?}, policy {:#x}, VMPL {}",
             report.version(),
             hex::encode(report.measurement()),
-            hex::encode(report.host_data()),
+            hex::encode(&report.report_data()[32..]),
             hex::encode(report.chip_id()),
             report.reported_tcb_raw(),
             report.cpuid(),

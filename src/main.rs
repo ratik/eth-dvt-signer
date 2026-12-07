@@ -136,6 +136,22 @@ struct VaultArgs {
     snp_fake_chip: Option<u8>,
 }
 
+/// The configuration an SEV-SNP node reports: from the digest the image wrote at boot
+/// ([config::SNP_DIGEST]); zero where there is none (not the image).
+fn snp_configuration() -> Result<[u8; 32], String> {
+    use eth_dvt_signer::attestation::config;
+    let text = match std::fs::read_to_string(config::SNP_DIGEST) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok([0; 32]),
+        Err(err) => return Err(format!("{}: {err}", config::SNP_DIGEST)),
+    };
+    let digest: [u8; 48] = hex::decode(text.trim())
+        .ok()
+        .and_then(|digest| digest.try_into().ok())
+        .ok_or_else(|| format!("{}: not a SHA-384 digest in hex", config::SNP_DIGEST))?;
+    Ok(config::snp_configuration(&digest))
+}
+
 impl VaultArgs {
     fn snp_device(
         &self,
@@ -189,6 +205,7 @@ impl VaultArgs {
                 Ok(vault::Kind::Snp(vault::snp::Config {
                     device: self.snp_device()?,
                     vcek,
+                    configuration: snp_configuration()?,
                 }))
             }
             other => Err(format!("unknown vault {other} (plain, gcp-tdx, sev-snp)")),
@@ -438,37 +455,6 @@ fn identity(args: IdentityArgs) -> ! {
     }
 }
 
-/// `eth-dvt-signer snp-host-data`: print the `HOST_DATA` this SEV-SNP guest was launched with (hex),
-/// from a fresh report of its secure processor. The image compares it with its configuration's
-/// digest before it starts the node (integration/tee/image, `config`).
-#[derive(Parser)]
-#[command(name = "eth-dvt-signer snp-host-data")]
-struct SnpHostDataArgs {
-    /// The guest device of the AMD secure processor.
-    #[arg(long, default_value = eth_dvt_signer::attestation::snp::device::DEFAULT_PATH)]
-    snp_device: PathBuf,
-}
-
-fn snp_host_data(args: SnpHostDataArgs) -> ! {
-    use eth_dvt_signer::attestation::snp::{
-        device::{Device as _, GuestDevice},
-        report::Report,
-    };
-    let report = GuestDevice::new(&args.snp_device)
-        .report(&[0u8; 64])
-        .and_then(|raw| Report::parse(&raw));
-    match report {
-        Ok(report) => {
-            println!("{}", hex::encode(report.host_data()));
-            std::process::exit(0);
-        }
-        Err(err) => {
-            eprintln!("snp-host-data: {}: {err}", args.snp_device.display());
-            std::process::exit(1);
-        }
-    }
-}
-
 /// The node's keys, from its vault (`--peers`) or derived from its index (development).
 struct NodeKeys {
     signer: PrivateKey,
@@ -536,9 +522,6 @@ fn main() {
             .with_ansi(std::io::stderr().is_terminal())
             .init();
         identity(IdentityArgs::parse_from(argv.iter().skip(1)));
-    }
-    if argv.get(1).is_some_and(|arg| arg == "snp-host-data") {
-        snp_host_data(SnpHostDataArgs::parse_from(argv.iter().skip(1)));
     }
     let args = Args::parse_from(argv);
     tracing_subscriber::fmt()

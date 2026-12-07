@@ -67,8 +67,8 @@ struct Args {
     tls_key: Option<PathBuf>,
 
     /// What a sealed node's attestation must show (docs/tee.md, the policy): `gcp-tdx`, with
-    /// each node's configuration in `rtmr3`, or `sev-snp`, in `host_data` (an SEV-SNP node's VCEK
-    /// is fetched from AMD and kept if the node does not attach it).
+    /// each node's configuration in `rtmr3`, or `sev-snp`, in `configuration` (an SEV-SNP node's
+    /// VCEK is fetched from AMD and kept if the node does not attach it).
     #[arg(long)]
     policy: Option<PathBuf>,
 

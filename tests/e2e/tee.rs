@@ -876,7 +876,8 @@ fn tee_7_sev_snp_vaults_seal_to_their_chip_and_clients_check_the_reports() {
         let (report, _) = eth_dvt_signer::attestation::snp::decode(evidence).unwrap();
         assert_eq!(
             report.report_data(),
-            eth_dvt_signer::attestation::snp::report_data(&statement.keys, b""),
+            // Outside the image no configuration digest: zero.
+            eth_dvt_signer::attestation::snp::report_data(&statement.keys, b"", &[0; 32]),
             "node {id}"
         );
         let identity = std::fs::read(network.data_dir(id).join("vault").join("identity")).unwrap();
