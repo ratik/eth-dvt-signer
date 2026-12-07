@@ -2,7 +2,7 @@
 
 How eth-dvt-signer meets the appendix of the Lido RFP
 [open Ethereum validator signers for on-prem and isolated hardware](https://research.lido.fi/t/rfp-open-ethereum-validator-signers-for-on-prem-and-isolated-hardware/12209).
-State as of 2026-11-25.
+State as of 2026-12-07.
 
 Status: **Met** (done and tested), **Gap** (met, with a limit named in the row), **Partial**, **Planned**.
 
@@ -10,7 +10,7 @@ Status: **Met** (done and tested), **Gap** (met, with a limit named in the row),
 
 | Condition | Status | Evidence |
 | --- | --- | --- |
-| On-prem support (cloud TEE optional) | Partial | AMD SEV-SNP guest on the operator's EPYC server: image, configuration attestation and launch measurement done; a four-node cluster tested on two bare-metal SNP servers (EPYC 8124P), each node's chip pinned ([tee.md](tee.md)). GCP Confidential VMs (Intel TDX) run as the cloud option. |
+| On-prem support (cloud TEE optional) | Met | AMD SEV-SNP guest on the operator's EPYC server: image, configuration attestation and launch measurement done; a four-node cluster tested on one and on two bare-metal SNP servers (EPYC 8124P), each node's chip pinned ([tee.md](tee.md)). GCP Confidential VMs (Intel TDX) run as the cloud option. |
 | Not tied to one consensus client: 3+ CL clients, stock validator clients, standard remote-signing API | Met | Lighthouse, Teku and Nimbus on a Kurtosis devnet ([ethereum-devnet.md](ethereum-devnet.md)); Lighthouse against sealed TDX nodes on GCP. Prysm and Lodestar planned. |
 | No tee-signer code | Met | Independent Rust codebase on commonware. Some safety rules follow ideas from tee-signer's design; they are credited in [research/tee-signer-comparison.md](research/tee-signer-comparison.md). |
 | Threshold signing (appreciated) | Met | Threshold n − f of n nodes, n ≥ 3f + 1, n is a setting (up to 64); tested with 4 nodes, 3 to sign ([architecture.md](architecture.md)). |
@@ -49,6 +49,6 @@ Status: **Met** (done and tested), **Gap** (met, with a limit named in the row),
 | Slashing protection, with restarts: EIP-3076 interchange tests | Met | Interchange tests v5.3.0 (`tests/vectors/eip3076`, `tests/unit/eth/interchange.rs`); restart floor tests ([slashing-protection.md](slashing-protection.md#tests)). |
 | API: remote-signing API spec | Met | See Requirements. |
 | Capacity: load test, signatures per slot within the attestation deadline | Planned | Plan in [load-test.md](load-test.md). Measured so far: latency p50 50 ms / p95 95 ms on GCP TDX; p50 330 ms / p95 669 ms on the devnet; 6,400 validators set up in 1,194 s. |
-| Live duties: 7 days on Hoodi, 30 days on Hoodi or mainnet, no slashable signature | Planned | After the on-prem launch. |
+| Live duties: 7 days on Hoodi, 30 days on Hoodi or mainnet, no slashable signature | Planned | Next: the on-prem launch is done. |
 
 Also: fuzzing of all decoders (`fuzz/`).
