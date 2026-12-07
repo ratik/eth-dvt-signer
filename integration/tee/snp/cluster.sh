@@ -10,6 +10,11 @@
 #   RUN      a new directory for the logs, configurations, disks and `summary`
 #   NODES    the number of guests (default 4)
 #
+# Two hosts (optional): the guests SNP_REMOTE_NODES names (indices, e.g. "2 3") run on SNP_REMOTE
+# (an ssh destination with passwordless sudo, with this repository, BUILD and RUN at the same
+# paths). Then every guest's p2p and API ports listen on all addresses, and peers and clients
+# reach a guest at its host's address: SNP_LOCAL_IP for this host's, SNP_REMOTE_IP for the other's.
+#
 # Boot 1: every guest makes its vault (`identity`); each statement is checked against a policy
 # that pins the build's predicted launch measurement, the configuration the node reports in
 # REPORT_DATA and the chip. Boot 2: every guest with another configuration (its vault still
@@ -44,7 +49,51 @@ run="$(realpath "$run")"
 failed=0
 
 api_port() { echo $((19000 + $1)); }
-p2p_port() { echo $((13000 + $1)); } # guests reach each other at 10.0.2.2:<port>
+p2p_port() { echo $((13000 + $1)); }
+q() { printf '%q' "$1"; }
+ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30)
+remote_nodes=" ${SNP_REMOTE_NODES:-} "
+if [ -n "${SNP_REMOTE:-}" ]; then
+	: "${SNP_LOCAL_IP:?SNP_REMOTE needs SNP_LOCAL_IP}" "${SNP_REMOTE_IP:?SNP_REMOTE needs SNP_REMOTE_IP}"
+	ssh "${ssh_opts[@]}" "$SNP_REMOTE" "sudo test -e /dev/sev && sudo test -x $(q "$here/launch.sh") && sudo test -f $(q "$build/measurements")" ||
+		die "$SNP_REMOTE: no /dev/sev, $here/launch.sh or $build"
+else
+	remote_nodes=" "
+fi
+is_remote() { [[ "$remote_nodes" == *" $1 "* ]]; }
+# The address clients reach guest INDEX's API at (its TLS name), and the one its peers reach its
+# p2p port at: on one host, QEMU's address of the host (10.0.2.2) from the other guests.
+host_ip() {
+	if [ -z "${SNP_REMOTE:-}" ]; then
+		echo 127.0.0.1
+	elif is_remote "$1"; then
+		echo "$SNP_REMOTE_IP"
+	else
+		echo "$SNP_LOCAL_IP"
+	fi
+}
+peer_address() {
+	if [ -z "${SNP_REMOTE:-}" ]; then
+		echo "10.0.2.2:$(p2p_port "$1")"
+	else
+		echo "$(host_ip "$1"):$(p2p_port "$1")"
+	fi
+}
+listen() { if [ -z "${SNP_REMOTE:-}" ]; then echo 127.0.0.1; else echo 0.0.0.0; fi; }
+# on INDEX SCRIPT: run the bash SCRIPT as root on guest INDEX's host.
+on() {
+	if is_remote "$1"; then
+		ssh "${ssh_opts[@]}" "$SNP_REMOTE" "sudo bash -c $(q "$2")"
+	else
+		bash -c "$2"
+	fi
+}
+# sync_to INDEX DIR: DIR (under RUN) to guest INDEX's host, if that is the other one.
+sync_to() {
+	is_remote "$1" || return 0
+	rsync -a -e "ssh ${ssh_opts[*]}" --rsync-path="sudo mkdir -p $(q "$2") && sudo rsync" "$2/" \
+		"$SNP_REMOTE:$2/"
+}
 CONFIG=/run/eth-mpc-signer/config
 # The test chain of the QEMU harness (qemu.sh): genesis at 0, 1-second slots, mainnet's forks.
 CHAIN=0x04700007fabc8282644aed6d1c7c9e21d38a03a0c4ba193f3afe428824b3a673
@@ -94,19 +143,21 @@ config() {
 # configuration; its console is appended to vmINDEX/serial.log.
 start() {
 	local index="$1" image="${2:-$build}" dir="$run/vm$1"
-	[ -f "$dir/data.raw" ] || truncate -s 2G "$dir/data.raw"
-	rm -f "$dir/monitor.sock"
-	echo "=== boot $(date -u +%FT%TZ) with configuration $(cat "$dir/config.current") image $image" \
-		>>"$dir/serial.log"
-	wc -l <"$dir/serial.log" >"$dir/boot.line"
-	SNP_API_LISTEN="127.0.0.1:$(api_port "$index")" SNP_P2P_LISTEN="127.0.0.1:$(p2p_port "$index")" \
-		SNP_MONITOR="$dir/monitor.sock" SNP_POLICY="${SNP_POLICY:-0x30000}" \
-		setsid "$here/launch.sh" "$image" "$dir/config-$(cat "$dir/config.current")" \
-		"$dir/data.raw" "snp-node$index" >>"$dir/serial.log" 2>>"$dir/launch.log" &
-	echo $! >"$dir/launch.pid"
+	sync_to "$index" "$dir"
+	on "$index" "
+		[ -f $(q "$dir/data.raw") ] || truncate -s 2G $(q "$dir/data.raw")
+		rm -f $(q "$dir/monitor.sock")
+		echo $(q "=== boot $(date -u +%FT%TZ) with configuration $(cat "$dir/config.current") image $image") >>$(q "$dir/serial.log")
+		wc -l <$(q "$dir/serial.log") >$(q "$dir/boot.line")
+		SNP_API_LISTEN=$(listen):$(api_port "$index") SNP_P2P_LISTEN=$(listen):$(p2p_port "$index") \
+			SNP_MONITOR=$(q "$dir/monitor.sock") SNP_POLICY=$(q "${SNP_POLICY:-0x30000}") \
+			setsid $(q "$here/launch.sh") $(q "$image") $(q "$dir/config-$(cat "$dir/config.current")") \
+			$(q "$dir/data.raw") snp-node$index >>$(q "$dir/serial.log") 2>>$(q "$dir/launch.log") </dev/null &
+		echo \$! >$(q "$dir/launch.pid")"
 }
-running() { kill -0 "$(cat "$run/vm$1/launch.pid")" 2>/dev/null; }
-serial_boot() { tail -n "+$(($(cat "$run/vm$1/boot.line") + 1))" "$run/vm$1/serial.log"; }
+running() { on "$1" "kill -0 \$(cat $(q "$run/vm$1/launch.pid")) 2>/dev/null"; }
+serial_boot() { on "$1" "tail -n +\$((\$(cat $(q "$run/vm$1/boot.line")) + 1)) $(q "$run/vm$1/serial.log")"; }
+monitor() { on "$1" "python3 $(q "$lib/vm.py") monitor $(q "$run/vm$1/monitor.sock") $2 >/dev/null 2>&1" || true; }
 wait_serial() {
 	local deadline=$((SECONDS + $3))
 	until serial_boot "$1" | grep -aqF "$2"; do
@@ -118,10 +169,10 @@ wait_serial() {
 # stop INDEX: power the guest down (ACPI) and wait for QEMU to exit; quit it after 120 s.
 stop() {
 	local index="$1" deadline=$((SECONDS + 120))
-	python3 "$lib/vm.py" monitor "$run/vm$index/monitor.sock" system_powerdown >/dev/null 2>&1 || true
+	monitor "$index" system_powerdown
 	while running "$index"; do
 		if [ $SECONDS -ge $deadline ]; then
-			python3 "$lib/vm.py" monitor "$run/vm$index/monitor.sock" quit >/dev/null 2>&1 || true
+			monitor "$index" quit
 			sleep 2
 			log "guest $index did not power down within 120 s: quit"
 			return 1
@@ -129,7 +180,7 @@ stop() {
 		sleep 1
 	done
 }
-quit() { python3 "$lib/vm.py" monitor "$run/vm$1/monitor.sock" quit >/dev/null 2>&1 || true; }
+quit() { monitor "$1" quit; }
 
 # statement INDEX: the vault statement the guest's current boot printed, checked against its
 # SHA-256, as statements/INDEX.json, and its TLS chain as INDEX.chain.pem.
@@ -154,7 +205,7 @@ api() {
 	curl -s --max-time 30 --cacert "$run/statements/$index.chain.pem" \
 		--cert "$run/operator/client.pem" --key "$run/operator/client-key.pem" \
 		-X "$method" "${data[@]}" -w '\n%{http_code}\n' \
-		"https://127.0.0.1:$(api_port "$index")$path" 2>/dev/null || printf '\n000\n'
+		"https://$(host_ip "$index"):$(api_port "$index")$path" 2>/dev/null || printf '\n000\n'
 }
 api_status() { api "$@" | tail -n 1; }
 api_body() { api "$@" | sed '$d'; }
@@ -184,7 +235,7 @@ height_above() {
 
 admin() {
 	local nodes=() i
-	for ((i = 0; i < cluster; i++)); do nodes+=("https://127.0.0.1:$(api_port "$i")"); done
+	for ((i = 0; i < cluster; i++)); do nodes+=("https://$(host_ip "$i"):$(api_port "$i")"); done
 	"$hostbin/mpc-admin" --nodes "$(
 		IFS=,
 		echo "${nodes[*]}"
@@ -192,7 +243,8 @@ admin() {
 }
 
 # policy FILE MEASUREMENT CONFIG-NAME CHIP: an sev-snp policy pinning the measurement, every
-# node's configuration CONFIG-NAME (or "other": a wrong one for node 0) and CHIP.
+# node's configuration CONFIG-NAME (or "other": a wrong one for node 0) and chip: CHIP for every
+# node, `own` for each its own (vmINDEX/chip), `swap` for each its own but the last node node 0's.
 policy() {
 	local file="$1" m="$2" name="$3" chip="$4" i configs=() chips=()
 	for ((i = 0; i < cluster; i++)); do
@@ -201,7 +253,11 @@ policy() {
 		else
 			configs+=("\"$i\": [\"$(cat "$run/vm$i/config-${name/other/sealed}.configuration")\"]")
 		fi
-		chips+=("\"$i\": [\"$chip\"]")
+		case "$chip" in
+		own) chips+=("\"$i\": [\"$(cat "$run/vm$i/chip")\"]") ;;
+		swap) chips+=("\"$i\": [\"$(cat "$run/vm$([ "$i" = $((cluster - 1)) ] && echo 0 || echo "$i")/chip")\"]") ;;
+		*) chips+=("\"$i\": [\"$chip\"]") ;;
+		esac
 	done
 	printf '{"platform": "sev-snp", "products": ["Milan", "Genoa", "Turin"], "measurements": ["%s"], "min_tcb": {"boot_loader": 0, "tee": 0, "snp": 0, "microcode": 0}, "configuration": {%s}, "chip_ids": {%s}}\n' \
 		"$m" "$(
@@ -283,8 +339,8 @@ activate_validator() {
 # The sealed share-encryption key holds no `secret_key` in the clear, nor does the data disk.
 no_clear_share_key() {
 	local disk="$run/vm$1/data.raw" out="$run/vm$1/share-key.dump"
-	debugfs -R "dump /node-$1/vault/share-key $out" "$disk" >/dev/null 2>&1
-	[ -s "$out" ] && ! grep -aq secret_key "$out" && ! grep -aq secret_key "$disk"
+	on "$1" "debugfs -R $(q "dump /node-$1/vault/share-key $out") $(q "$disk") >/dev/null 2>&1
+		[ -s $(q "$out") ] && ! grep -aq secret_key $(q "$out") && ! grep -aq secret_key $(q "$disk")"
 }
 not() { ! "$@"; }
 grep_boot() { serial_boot "$1" | grep -aqF "$2"; }
@@ -311,13 +367,15 @@ vault_refused() {
 cleanup() {
 	local i
 	for dir in "$run"/vm*; do
-		[ -f "$dir/launch.pid" ] || continue
+		[ -f "$dir/config.current" ] || continue
 		i="${dir##*/vm}"
 		running "$i" && quit "$i"
 	done
 	return 0
 }
 trap cleanup EXIT
+# A signal exits through the EXIT trap: no guest left running.
+trap 'exit 130' INT TERM
 
 # The operator's CA and client certificate (mTLS), and three approvers (any two sign).
 op="$run/operator"
@@ -342,10 +400,10 @@ echo "{\"threshold\": 2, \"approvers\": [$(
 # Boot 1: every guest makes its sealed vault and prints its statement.
 for ((i = 0; i < cluster; i++)); do
 	mkdir -p "$run/vm$i"
-	config "$i" identity identity "--id=$i" --tls-san=127.0.0.1 --vault=sev-snp
+	config "$i" identity identity "--id=$i" "--tls-san=$(host_ip "$i")" --vault=sev-snp
 	start "$i"
 done
-log "boot 1: $cluster SNP guests make their vaults; consoles in $run/vm*/serial.log"
+log "boot 1: $cluster SNP guests make their vaults (on the other host:${remote_nodes% }); consoles in $run/vm*/serial.log"
 for ((i = 0; i < cluster; i++)); do
 	wait_serial "$i" 'eth-mpc-identity: ' 300 || die "guest $i printed no statement: $run/vm$i/serial.log"
 	for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -358,23 +416,30 @@ check "boot 1: every guest printed its vault statement ($cluster guests)" true
 for ((i = 0; i < cluster; i++)); do
 	check "guest $i: an sev-snp vault" test "$(jget vault <"$run/statements/$i.json")" = sev-snp
 	check "guest $i: the image wrote its configuration's digest for REPORT_DATA" \
-		grep -aqF "SEV-SNP: the node reports configuration $(cat "$run/vm$i/config-identity.configuration")" \
-		"$run/vm$i/serial.log"
+		grep_boot "$i" "SEV-SNP: the node reports configuration $(cat "$run/vm$i/config-identity.configuration")"
 	check "guest $i: data disk formatted on first boot" \
-		grep -aq 'eth-mpc-data: data disk .*: formatted' "$run/vm$i/serial.log"
+		grep_boot "$i" 'eth-mpc-data: data disk /dev/vdb: formatted'
 done
 
-# The report's fields as the chip signed them; the policy pins the build's predicted measurement.
+# Each report's fields as its chip signed them; the policy pins the build's predicted measurement
+# and each node's chip.
 policy "$run/policy/probe.json" "$(printf '%096d' 0)" identity "$(printf '%0128d' 0)"
-"$hostbin/mpc-admin" check-statement "$run/statements/0.json" --policy "$run/policy/probe.json" \
-	>"$run/report.txt" 2>&1 || true
-chip="$(sed -n 's/.* chip \([0-9a-f]\{128\}\).*/\1/p' "$run/report.txt" | head -1)"
-reported="$(sed -n 's/.*measurement \([0-9a-f]\{96\}\).*/\1/p' "$run/report.txt" | head -1)"
-log "report: $(head -1 "$run/report.txt")"
-[ -n "$chip" ] || die "no report in statement 0: $run/report.txt"
-check "the chip's launch measurement is the build's predicted snp.measurement ($measurement)" \
-	test "$reported" = "$measurement"
-policy "$run/policy/identity.json" "$measurement" identity "$chip"
+for ((i = 0; i < cluster; i++)); do
+	"$hostbin/mpc-admin" check-statement "$run/statements/$i.json" --policy "$run/policy/probe.json" \
+		>"$run/vm$i/report.txt" 2>&1 || true
+	sed -n 's/.* chip \([0-9a-f]\{128\}\).*/\1/p' "$run/vm$i/report.txt" | head -1 >"$run/vm$i/chip"
+	reported="$(sed -n 's/.*measurement \([0-9a-f]\{96\}\).*/\1/p' "$run/vm$i/report.txt" | head -1)"
+	log "guest $i report: $(head -1 "$run/vm$i/report.txt")"
+	[ -s "$run/vm$i/chip" ] || die "no report in statement $i: $run/vm$i/report.txt"
+	check "guest $i: the chip's launch measurement is the build's predicted snp.measurement ($measurement)" \
+		test "$reported" = "$measurement"
+done
+chip_count="$(sort -u "$run"/vm*/chip | wc -l)"
+if [ -n "${SNP_REMOTE:-}" ]; then
+	check "two hosts, two chips: node 0's $(cut -c1-16 "$run/vm0/chip")…, node $((cluster - 1))'s $(cut -c1-16 "$run/vm$((cluster - 1))/chip")…" \
+		test "$chip_count" = 2
+fi
+policy "$run/policy/identity.json" "$measurement" identity own
 policy "$run/policy/other-chip.json" "$measurement" identity "$(printf '%0128d' 0)"
 for ((i = 0; i < cluster; i++)); do
 	check "guest $i: mpc-admin check-statement accepts the statement (measurement, configuration, chip; VCEK from AMD's KDS)" \
@@ -384,12 +449,14 @@ check "mpc-admin check-statement refuses another chip" \
 	bash -c "! '$hostbin/mpc-admin' check-statement '$run/statements/0.json' --policy '$run/policy/other-chip.json' >/dev/null 2>&1"
 
 # Boot 2: the sealed cluster. The peers file names each attested identity at the address the other
-# guests reach it: 10.0.2.2 (QEMU's host) and its forwarded p2p port.
-python3 - "$run" "$cluster" <<'PY'
+# guests reach it (peer_address): its host's and its forwarded p2p port.
+addresses=()
+for ((i = 0; i < cluster; i++)); do addresses+=("$(peer_address "$i")"); done
+python3 - "$run" "${addresses[@]}" <<'PY'
 import json, sys
-run, cluster = sys.argv[1], int(sys.argv[2])
+run, addresses = sys.argv[1], sys.argv[2:]
 nodes = [{"identity": json.load(open(f"{run}/statements/{i}.json"))["keys"]["identity"],
-          "address": f"10.0.2.2:{13000 + i}"} for i in range(cluster)]
+          "address": address} for i, address in enumerate(addresses)]
 json.dump({"format": "eth-mpc-signer/peers", "version": 1, "nodes": nodes},
           open(f"{run}/peers.json", "w"), indent=2)
 PY
@@ -422,14 +489,19 @@ done
 
 # mpc-admin attest: fresh evidence from every node, against the policy, from the TLS key that
 # answered; and refused when the policy pins another configuration or chip.
-policy "$run/policy/sealed.json" "$measurement" sealed "$chip"
-policy "$run/policy/sealed-other-configuration.json" "$measurement" other "$chip"
+policy "$run/policy/sealed.json" "$measurement" sealed own
+policy "$run/policy/sealed-other-configuration.json" "$measurement" other own
 policy "$run/policy/sealed-other-chip.json" "$measurement" sealed "$(printf '%0128d' 0)"
+policy "$run/policy/sealed-swapped-chip.json" "$measurement" sealed swap
 check "mpc-admin attest: every node's fresh evidence and served TLS key verify (VCEK from AMD's KDS)" \
 	attest_with sealed --committee "$run/admin/committee.json" --certificates "$run/admin/node-cas.pem"
 check "mpc-admin attest refuses a policy with another configuration for node 0" \
 	not attest_with sealed-other-configuration
 check "mpc-admin attest refuses a policy with another chip" not attest_with sealed-other-chip
+if [ "$chip_count" = 2 ]; then
+	check "mpc-admin attest refuses node $((cluster - 1)) where the policy pins it to the other host's chip" \
+		not attest_with sealed-swapped-chip
+fi
 check "the committee file holds every node's SNP evidence with its VCEK" \
 	python3 -c "
 import json, sys
@@ -486,6 +558,7 @@ mkdir -p "$alt/snp"
 for file in vmlinuz initrd OVMF.amdsev.fd; do ln -s "$build/snp/$file" "$alt/snp/$file"; done
 ln -s "$build/image" "$alt/image"
 printf '%s quiet\n' "$(cat "$build/snp/cmdline")" >"$alt/snp/cmdline"
+sync_to "$other" "$alt"
 stop "$other" || true
 start "$other" "$alt"
 check "guest $other with another image (measurement): its vault does not open, no mTLS API" vault_refused "$other"
@@ -509,9 +582,8 @@ for ((i = 0; i < cluster; i++)); do
 done
 {
 	echo "snp.measurement $measurement"
-	echo "chip $chip"
 	for ((i = 0; i < cluster; i++)); do
-		echo "guest $i configuration identity $(cat "$run/vm$i/config-identity.configuration") sealed $(cat "$run/vm$i/config-sealed.configuration")"
+		echo "guest $i chip $(cat "$run/vm$i/chip") configuration identity $(cat "$run/vm$i/config-identity.configuration") sealed $(cat "$run/vm$i/config-sealed.configuration")"
 	done
 } >"$run/measurements"
 log "$(grep -c '^pass' "$run/summary") passed, $(grep -c '^FAIL' "$run/summary" || true) failed: $run/summary"

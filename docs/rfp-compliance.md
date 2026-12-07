@@ -10,7 +10,7 @@ Status: **Met** (done and tested), **Gap** (met, with a limit named in the row),
 
 | Condition | Status | Evidence |
 | --- | --- | --- |
-| On-prem support (cloud TEE optional) | Partial | AMD SEV-SNP guest on the operator's EPYC server: image, configuration attestation and launch measurement done; a four-node cluster tested on a bare-metal SNP server (EPYC 8124P), one machine so far ([tee.md](tee.md)). GCP Confidential VMs (Intel TDX) run as the cloud option. |
+| On-prem support (cloud TEE optional) | Partial | AMD SEV-SNP guest on the operator's EPYC server: image, configuration attestation and launch measurement done; a four-node cluster tested on two bare-metal SNP servers (EPYC 8124P), each node's chip pinned ([tee.md](tee.md)). GCP Confidential VMs (Intel TDX) run as the cloud option. |
 | Not tied to one consensus client: 3+ CL clients, stock validator clients, standard remote-signing API | Met | Lighthouse, Teku and Nimbus on a Kurtosis devnet ([ethereum-devnet.md](ethereum-devnet.md)); Lighthouse against sealed TDX nodes on GCP. Prysm and Lodestar planned. |
 | No tee-signer code | Met | Independent Rust codebase on commonware. Some safety rules follow ideas from tee-signer's design; they are credited in [research/tee-signer-comparison.md](research/tee-signer-comparison.md). |
 | Threshold signing (appreciated) | Met | Threshold n − f of n nodes, n ≥ 3f + 1, n is a setting (up to 64); tested with 4 nodes, 3 to sign ([architecture.md](architecture.md)). |

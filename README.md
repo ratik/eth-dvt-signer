@@ -156,9 +156,9 @@ Details: [docs/tee.md](docs/tee.md) (GCP), [docs/ethereum-devnet.md](docs/ethere
 - **Key import** is a trusted-dealer split: whoever keeps the original keystore can still sign.
 - **Sealed nodes** on GCP: the cloud's KMS and IAM admins can still release a node's key outside
   the TEE, so give each node its own project or account. On SEV-SNP our image ran as a four-node
-  cluster on a bare-metal SNP server (EPYC 8124P): measured boot, attestation, DKG, signing and
-  reboots; all four guests shared one chip, so separate machines are not tested yet. An image
-  upgrade on SEV-SNP replaces the node (R2).
+  cluster on two bare-metal SNP servers (EPYC 8124P, Warsaw and Paris): measured boot,
+  attestation with each node's chip pinned, DKG, signing and reboots. An image upgrade on SEV-SNP
+  replaces the node (R2).
 
 What the design protects and trusts, in short: [docs/threat-model.md](docs/threat-model.md). Every
 known limit and finding, with its tests: [docs/audit.md](docs/audit.md). Formal proofs of

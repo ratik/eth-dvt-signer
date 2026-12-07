@@ -350,6 +350,13 @@ the E2E tests with a fake chip (TEE-7); the image's direct boot under QEMU witho
 
   The BIOS had memory encryption off: SME, SNP, SNP memory coverage and the minimum SEV non-ES
   ASID (100) were set in iDRAC first.
+- **On two SNP servers** (the same script with `SNP_REMOTE`, run of 2026-12-07, 65 checks pass).
+  Guests 0 and 1 on the server above (Warsaw), guests 2 and 3 on a second one (Scaleway
+  EM-L520E, EPYC 8124P, Paris), over the public Internet: p2p and the mTLS API on each host's
+  address. Every check above passes, with the guests on two chips: the same launch measurement on
+  both; each node's chip pinned; `mpc-admin attest` refuses node 3 when the policy names the
+  other host's chip. The DKG, activation, duties, the reboot and the refused launches (on the
+  second host) run across both.
 
 - **On GCP** (`integration/tee/gcp/snp-guest.sh BIN RUN`, run of 2026-11-17, 12 checks pass).
   An N2D SEV-SNP VM (AMD Milan, Ubuntu 26.04, Linux 7.0) runs the release `eth-dvt-signer` as
