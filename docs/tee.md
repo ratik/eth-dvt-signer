@@ -321,7 +321,8 @@ A node's configuration does not change in an upgrade, so neither does its RTMR3.
 ## The `sev-snp` platform
 
 An AMD SEV-SNP guest on a server the operator owns or rents as bare metal: EPYC Milan (7003),
-Genoa (9004) or Turin (9005), with SNP enabled in the BIOS. No cloud service holds or releases
+Genoa (9004), Siena (8004; AMD's KDS serves its VCEK as Genoa's) or Turin (9005), with SNP enabled
+in the BIOS (SME, SNP, SNP memory coverage, ES ASIDs below the minimum SEV non-ES ASID). No cloud service holds or releases
 anything: the chip derives the sealing key, and the operator launches the guest with
 `integration/tee/snp/launch.sh`.
 
@@ -329,14 +330,32 @@ What exists: the vault, the evidence and its checks (`mpc-admin attest`, `mpc-ke
 `mpc-gateway`), the image's SNP boot (below), its launch measurement, the launch script. Tested:
 the E2E tests with a fake chip (TEE-7); the image's direct boot under QEMU without SNP
 (`integration/tee/README.md`); the vault and evidence on real AMD hardware, in a GCP SEV-SNP VM
-(`integration/tee/gcp/snp-guest.sh`, below). Not yet: a launch of our image on SNP hardware (a
-server we control), so its measured boot, HOST_DATA and the four-node cluster on SNP are untested.
+(`integration/tee/gcp/snp-guest.sh`, below); our image as a four-node cluster on an SNP server
+(`integration/tee/snp/cluster.sh`, below).
+
+- **On our own SNP server** (`integration/tee/snp/cluster.sh BUILD HOSTBIN RUN`, run of
+  2026-12-07, 60 checks pass). A rented bare-metal server (Scaleway EM-I220E: EPYC 8124P, Siena;
+  SEV firmware 1.55.39; Ubuntu 26.04, Linux 7.0, QEMU 10.2) launches four guests of the release
+  image with `launch.sh`, as root:
+  - every guest's launch measurement, as the chip signed it, is the build's predicted
+    `snp.measurement`; each reports the configuration the image computed, and
+    `mpc-admin check-statement` accepts it (VCEK from AMD's KDS) and refuses another chip;
+  - every vault, made under the `identity` configuration, opens under the sealed one (zero
+    `HOST_DATA`, Configuration below); `mpc-admin attest` verifies every node over mTLS and
+    refuses another configuration or chip;
+  - a validator DKG, its activation by two approvers and signed duties; a guest powered down and
+    launched again unseals, keeps its share and signs; the same disks launched with another
+    image (one more word on the kernel command line) or debuggable (policy `0xB0000`) do not
+    open the vault while the other three sign; the shares on the data disks are sealed.
+
+  The BIOS had memory encryption off: SME, SNP, SNP memory coverage and the minimum SEV non-ES
+  ASID (100) were set in iDRAC first.
 
 - **On GCP** (`integration/tee/gcp/snp-guest.sh BIN RUN`, run of 2026-11-17, 12 checks pass).
   An N2D SEV-SNP VM (AMD Milan, Ubuntu 26.04, Linux 7.0) runs the release `eth-dvt-signer` as
   root. Google launches this guest, so its measurement is Google's firmware's and its HOST_DATA is
   zero; what it shows is the guest side on real hardware:
-  - the guest runs at VMPL 0 with `/dev/sev-guest`; `snp-host-data` reads HOST_DATA from a report;
+  - the guest runs at VMPL 0 with `/dev/sev-guest`;
   - `identity --vault sev-snp` makes a sealed vault and opens it again, also after a reboot (the
     same keys);
   - a `dek.wrapped` edited to another TCB version does not open;
@@ -358,27 +377,35 @@ server we control), so its measured boot, HOST_DATA and the four-node cluster on
   or model is another measurement. The firmware is Ubuntu's `ovmf-amdsev` package (Debian builds
   no AmdSev OVMF), pinned by the SHA-256 of the package and of the file.
 - **Configuration.** The configuration disk is as for the QEMU harness (`args`, `peers`, ...).
-  `launch.sh` launches the guest with the first 32 bytes of the configuration's digest as
-  `HOST_DATA` (`attestation::config::host_data`; `mpc-admin config-rtmr3` prints it as
-  `host_data`). Every report carries `HOST_DATA`. The image's `config` asks the device for a
-  report (`eth-dvt-signer snp-host-data`) and does not start the node unless its `HOST_DATA` is
-  the configuration's digest. A client that pins a node's `host_data` thus pins its
-  configuration, as `rtmr3` does on TDX. The device is the node's (udev:
-  `60-eth-mpc-sev-guest.rules`).
+  The image's `config` computes its digest, as on TDX, and writes it to
+  `/run/eth-mpc-signer/config.digest` (the guest's tmpfs: the host cannot write it). The node
+  puts the digest's first 32 bytes in every report's `REPORT_DATA`, after the binding
+  (`attestation::config::snp_configuration`; `mpc-admin config-rtmr3` prints it as
+  `snp_configuration`). The image is measured, so the value is what it read from the disk. A
+  client that pins a node's `configuration` thus pins its configuration, as `rtmr3` does on TDX.
+  The device is the node's (udev: `60-eth-mpc-sev-guest.rules`).
+  - **Not `HOST_DATA`.** The host sets `HOST_DATA` at launch, and the secure processor mixes it
+    into every derived key, whatever `GUEST_FIELD_SELECT` names (seen on an EPYC 8124P, Siena,
+    firmware 1.55.39, 2026-12-07: a vault made under one `HOST_DATA` does not open under
+    another). The configuration's digest there would seal the vault to one configuration: a new
+    peers file, client CA or flag would lose the node's keys. `launch.sh` launches with zero
+    `HOST_DATA`, and clients ignore it. A host that launches with other `HOST_DATA` gets a guest
+    whose vault does not open.
 - **Launch** (`integration/tee/snp/launch.sh BUILD CONFIG DATA`). QEMU 9.1 or later on a host
   kernel with SNP host support (Linux 6.11 or later, `kvm_amd` `sev_snp=1`), with `/dev/kvm` and
   `/dev/sev`. The guest policy is `0x30000` by default: no debugging, no migration agent. The
   mTLS API and the p2p port are forwarded from the host (`SNP_API_LISTEN`, `SNP_P2P_LISTEN`); the
-  peers file names the host's p2p address. The script prints the `HOST_DATA` and the expected
-  measurement.
+  peers file names the host's p2p address. The script prints the configuration the node will
+  report and the expected measurement. `SNP_MONITOR` gives QEMU's monitor on a Unix socket (a
+  clean `system_powerdown`).
 - **Image upgrade.** A new image is a new measurement, so a new sealing key: the old vault does
   not open under it. The way to a new image is to replace the node: a new node of the new image
   makes its vault, and resharing gives it a share (R2, [resharing.md](resharing.md)); then the
   old node is retired. Moving a vault to a new image in place (as `gcp-tdx` does, `upgrade.sh`)
   is not done for `sev-snp`.
 - **Sealing** (`vault/snp.rs`). The guest device (`/dev/sev-guest`, `--snp-device`) derives a key
-  from the chip's VCEK secret with `GUEST_FIELD_SELECT` = policy, measurement and TCB version.
-  That key wraps the vault's data key in `dek.wrapped` (`eth-mpc-signer/dek-sev-snp`), with the
+  from the chip's VCEK secret with `GUEST_FIELD_SELECT` = policy, measurement and TCB version;
+  the secure processor mixes in the launch's `HOST_DATA` too (zero, Configuration above). That key wraps the vault's data key in `dek.wrapped` (`eth-mpc-signer/dek-sev-snp`), with the
   associated data `eth-mpc-signer/dek/sev-snp/v1`.
   - Another image (measurement), a debuggable launch (policy) or another chip gets another key:
     the vault does not open. A copy of the disk on another server does not open either.
@@ -387,7 +414,7 @@ server we control), so its measured boot, HOST_DATA and the four-node cluster on
     so the vault opens. An edited version gives another key; edited fields are refused.
   - An image update changes the measurement, hence the key (Image upgrade, above).
 - **Evidence.** For `GET /attestation?nonce=<hex>`, the node asks the device for a report whose
-  `REPORT_DATA` is the binding (above), then 32 zero bytes. The evidence is the report (base64,
+  `REPORT_DATA` is the binding (above), then its configuration (above; zero outside the image). The evidence is the report (base64,
   `token`) and, with `--snp-vcek FILE`, the chip's VCEK (DER, base64, `vcek`).
 - **Verification** (`attestation/snp`). A client accepts the evidence if:
   - the VCEK chains to AMD's root key for the product (ARK and ASK pinned in
@@ -397,7 +424,7 @@ server we control), so its measured boot, HOST_DATA and the four-node cluster on
   - `REPORT_DATA` is the binding of the evidence's keys and the client's nonce;
   - the guest runs at VMPL 0, cannot be debugged and has no migration agent;
   - the policy allows the measurement and the TCB version (`min_tcb`), and, if it pins them, the
-    node's `HOST_DATA` (its configuration's digest) and chip (`chip_ids`).
+    node's configuration (the last 32 bytes of `REPORT_DATA`) and chip (`chip_ids`).
 
   A report holds no time: only the client's nonce makes it fresh.
 - **Clients.** The same `--policy` flags take an SEV-SNP policy (`attestation/check.rs`): a
@@ -408,7 +435,7 @@ server we control), so its measured boot, HOST_DATA and the four-node cluster on
   {"platform": "sev-snp", "products": ["Genoa"],
    "measurements": ["<launch measurement, hex>"],
    "min_tcb": {"boot_loader": 9, "tee": 0, "snp": 23, "microcode": 72},
-   "host_data": {"0": ["<node 0's host_data, from mpc-admin config-rtmr3>"]},
+   "configuration": {"0": ["<node 0's snp_configuration, from mpc-admin config-rtmr3>"]},
    "chip_ids": {"0": ["<node 0's chip ID>"]}}
   ```
 

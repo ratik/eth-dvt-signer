@@ -74,7 +74,7 @@ log "$VM at $ip"
 scp -q -i "$run/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile="$run/known_hosts" \
 	"$bin/eth-dvt-signer" "snp@$ip:"
 
-# The guest: its SNP status, the device, HOST_DATA, a new vault and the same vault again.
+# The guest: its SNP status, the device, a new vault and the same vault again.
 ssh_vm 'sudo dmesg | grep -iE "sev|snp|memory encryption" | head -20; uname -r' >"$run/guest.txt" 2>&1 || true
 ssh_vm 'sudo modprobe sev-guest; ls -l /dev/sev-guest' >>"$run/guest.txt" 2>&1 || true
 identity() {
@@ -82,8 +82,6 @@ identity() {
 		>"$run/$1.json" 2>"$run/$1.log"
 }
 check "the guest has the SEV-SNP guest device" ssh_vm 'test -c /dev/sev-guest'
-check "snp-host-data reads HOST_DATA from a report (zero: Google sets none)" \
-	bash -c "ssh -i '$run/id_ed25519' -o UserKnownHostsFile='$run/known_hosts' -o BatchMode=yes snp@$ip 'sudo ./eth-dvt-signer snp-host-data' | tee '$run/host-data.txt' | grep -qx '0\{64\}'"
 check "identity makes a sealed sev-snp vault" identity first
 check "identity again opens the same vault (the same keys)" identity second
 same_keys() {

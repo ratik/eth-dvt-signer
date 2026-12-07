@@ -24,7 +24,7 @@ fn snp_policy() -> snp::Policy {
         products: vec![Product::Milan],
         measurements: vec![hex::encode([0x5E; 48])],
         min_tcb: Tcb::default(),
-        host_data: None,
+        configuration: None,
         chip_ids: None,
     }
 }
@@ -61,7 +61,9 @@ fn a_policy_file_names_its_platform() {
 #[test]
 fn evidence_of_another_platform_or_without_what_it_needs_is_refused() {
     let chip = Chip::new(7, [0x5E; 48]);
-    let report = chip.report(&snp::report_data(&keys(), b"")).unwrap();
+    let report = chip
+        .report(&snp::report_data(&keys(), b"", &[0; 32]))
+        .unwrap();
     let evidence = snp::evidence(&keys(), b"", &report, None);
     let gcp = Policy::from_json(&gcp_json()).unwrap();
     assert!(
@@ -85,7 +87,9 @@ fn evidence_of_another_platform_or_without_what_it_needs_is_refused() {
 #[test]
 fn a_cached_vcek_is_attached_without_asking_amd() {
     let chip = Chip::new(7, [0x5E; 48]);
-    let report = chip.report(&snp::report_data(&keys(), b"")).unwrap();
+    let report = chip
+        .report(&snp::report_data(&keys(), b"", &[0; 32]))
+        .unwrap();
     let mut evidence = snp::evidence(&keys(), b"", &report, None);
     let cache = VcekCache::default();
     let parsed = snp::Report::parse(&report).unwrap();

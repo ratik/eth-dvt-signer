@@ -830,8 +830,8 @@ test_vms() {
 	vm_start "$direct"
 	check "direct-boot VM $direct: the release image's kernel, initrd and command line boot its verity root and read the configuration" \
 		wait_serial "$direct" "configuration digest (sha384 of the manifest above) $(cat "$run/vm$direct/config-identity.digest")" 300
-	check "direct-boot VM $direct: not an SNP guest, so no HOST_DATA check" \
-		bash -c "! grep -aq 'SEV-SNP HOST_DATA' '$run/vm$direct/serial.log'"
+	check "direct-boot VM $direct: not an SNP guest, so no configuration digest for REPORT_DATA" \
+		bash -c "! grep -aq 'SEV-SNP: the node reports' '$run/vm$direct/serial.log'"
 	check "direct-boot VM $direct: without /dev/sev-guest the sev-snp vault refuses (console)" \
 		wait_serial "$direct" '/dev/sev-guest: No such file' 120
 	check "direct-boot VM $direct: no statement" \

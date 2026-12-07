@@ -364,7 +364,7 @@ pub struct Checked {
     pub attested: bool,
     /// The attested image (`rtmr1/rtmr2`, or the SEV-SNP launch measurement).
     pub measurement: Option<String>,
-    /// The attested configuration (`rtmr3`, or the SEV-SNP `HOST_DATA`).
+    /// The attested configuration (`rtmr3`, or the configuration an SEV-SNP node reports).
     pub configuration: Option<String>,
 }
 

@@ -3,8 +3,13 @@
 //!
 //! - **Evidence.** The guest's attestation report ([report]), signed by its chip's VCEK, with the
 //!   [binding](super::Keys::binding) of the node's keys and the client's nonce as the first 32 bytes
-//!   of its `REPORT_DATA` (the rest zero). The node may attach the VCEK; a client can also fetch it
-//!   from AMD ([certs::fetch_vcek]).
+//!   of its `REPORT_DATA`, and the node's configuration (the first 32 bytes of its digest, which
+//!   the image computed at boot) as the last 32. The node may attach the VCEK; a client can also
+//!   fetch it from AMD ([certs::fetch_vcek]).
+//! - **Not `HOST_DATA`.** The host sets `HOST_DATA` at launch, and the secure processor mixes it
+//!   into every derived key (seen on Genoa/Siena firmware 1.55): a configuration digest there
+//!   would seal the vault to one configuration. The host launches with zero `HOST_DATA`; clients
+//!   ignore it.
 //! - **Verification** ([verify]): the VCEK chains to AMD's pinned root ([certs]); it signed the
 //!   report; the report is for this binding, from VMPL 0 of a guest that cannot be debugged and
 //!   has no migration agent, with a measurement and a TCB version the [Policy] allows, on the chip
@@ -33,10 +38,13 @@ use std::collections::BTreeMap;
 /// The platform name of SEV-SNP evidence.
 pub const SEV_SNP: &str = "sev-snp";
 
-/// `REPORT_DATA` for `keys` and the client's `nonce`: the binding, then 32 zero bytes.
-pub fn report_data(keys: &Keys, nonce: &[u8]) -> [u8; 64] {
+/// `REPORT_DATA` for `keys`, the client's `nonce` and the node's `configuration`
+/// ([crate::attestation::config::snp_configuration]; zero if none): the binding, then the
+/// configuration.
+pub fn report_data(keys: &Keys, nonce: &[u8], configuration: &[u8; 32]) -> [u8; 64] {
     let mut data = [0u8; 64];
     data[..32].copy_from_slice(&keys.binding(nonce));
+    data[32..].copy_from_slice(configuration);
     data
 }
 
@@ -53,11 +61,12 @@ pub struct Policy {
     pub measurements: Vec<String>,
     /// The lowest TCB version accepted (a chip with older firmware or microcode is refused).
     pub min_tcb: Tcb,
-    /// Each node's allowed `HOST_DATA` (32 bytes, hex), by node index: the digest of the
-    /// configuration the operator wrote for it, which the image checks at boot. If set, a node it
-    /// does not name is refused.
+    /// Each node's allowed configurations (32 bytes, hex: the first 32 bytes of the digest of
+    /// the configuration the operator wrote for it, as `mpc-admin config-rtmr3` prints it), by
+    /// node index. The image computes the digest at boot and the node reports it in
+    /// `REPORT_DATA`. If set, a node it does not name is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_data: Option<BTreeMap<u64, Vec<String>>>,
+    pub configuration: Option<BTreeMap<u64, Vec<String>>>,
     /// Each node's allowed chips (`CHIP_ID`, hex), by node index. If set, the node's keys are
     /// accepted from these machines only: a copy of its disk booted on another chip is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,7 +86,7 @@ impl Policy {
             return Err("the policy allows no measurement".into());
         }
         for (name, map) in [
-            ("host_data", &policy.host_data),
+            ("configuration", &policy.configuration),
             ("chip_ids", &policy.chip_ids),
         ] {
             if let Some((node, _)) = map.iter().flatten().find(|(_, allowed)| allowed.is_empty()) {
@@ -94,7 +103,8 @@ pub struct Verified {
     pub keys: Keys,
     pub product: Product,
     pub measurement: String,
-    pub host_data: String,
+    /// The configuration the node reported (hex; zero if it has none).
+    pub configuration: String,
     pub chip_id: String,
     pub tcb: Tcb,
 }
@@ -197,7 +207,7 @@ pub fn verify_report(report: &Report, vcek: &Vcek) -> Result<Tcb, String> {
 
 /// Check SEV-SNP `evidence` for the client's `nonce`, signed by `vcek` (already checked against
 /// AMD's root, [certs::verify_vcek]), from node `node` (needed when the policy pins each node's
-/// `HOST_DATA` or chip).
+/// configuration or chip).
 pub fn verify(
     evidence: &Evidence,
     policy: &Policy,
@@ -230,8 +240,9 @@ pub fn verify(
         ));
     }
 
-    // The guest.
-    if report.report_data() != report_data(&evidence.keys, nonce) {
+    // The guest. The measured image wrote its configuration after the binding.
+    let (binding, configuration) = report.report_data().split_at(32);
+    if binding != evidence.keys.binding(nonce).as_slice() {
         return Err("the report does not bind these keys and this nonce".into());
     }
     if report.vmpl() != 0 {
@@ -251,7 +262,7 @@ pub fn verify(
         ));
     }
     for (name, map, value) in [
-        ("HOST_DATA", &policy.host_data, report.host_data()),
+        ("configuration", &policy.configuration, configuration),
         ("chip", &policy.chip_ids, chip_id),
     ] {
         let Some(map) = map else {
@@ -274,7 +285,7 @@ pub fn verify(
         keys: evidence.keys.clone(),
         product: vcek.product,
         measurement: hex::encode(report.measurement()),
-        host_data: hex::encode(report.host_data()),
+        configuration: hex::encode(configuration),
         chip_id: hex::encode(chip_id),
         tcb,
     })

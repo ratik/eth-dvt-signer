@@ -9,7 +9,11 @@
 //!   still derives the key for the recorded one (at most the committed version), so the vault
 //!   still opens. A host that edits the recorded version gets another key: the vault does not
 //!   open.
-//! - **Attestation.** A report with the binding of the node's keys ([crate::attestation::snp]).
+//! - **Attestation.** A report with the binding of the node's keys and the node's configuration
+//!   ([crate::attestation::snp]).
+//! - **Not `HOST_DATA`.** The secure processor mixes the launch's `HOST_DATA` into every derived
+//!   key, whatever the fields: the host must launch the guest with the same `HOST_DATA` (zero)
+//!   every time, or the vault does not open.
 //!
 //! No key-release service: nobody but this guest on this chip can unwrap the data key. A new image
 //! cannot either: an image update needs the keys moved to the new image (not done yet).
@@ -41,6 +45,9 @@ pub struct Config {
     pub device: Arc<dyn Device>,
     /// The chip's VCEK (DER), attached to evidence so clients need not ask AMD for it.
     pub vcek: Option<Vec<u8>>,
+    /// The node's configuration, reported in `REPORT_DATA`
+    /// ([crate::attestation::config::snp_configuration]; zero if none).
+    pub configuration: [u8; 32],
 }
 
 impl std::fmt::Debug for Config {
@@ -131,7 +138,11 @@ impl Platform {
 
     /// Evidence that `keys` are this guest's, for the client's `nonce`.
     pub fn attest(&self, keys: &Keys, nonce: &[u8]) -> Result<Evidence, String> {
-        let report = self.config.device.report(&snp::report_data(keys, nonce))?;
+        let report = self.config.device.report(&snp::report_data(
+            keys,
+            nonce,
+            &self.config.configuration,
+        ))?;
         Ok(snp::evidence(
             keys,
             nonce,

@@ -10,7 +10,7 @@ Status: **Met** (done and tested), **Gap** (met, with a limit named in the row),
 
 | Condition | Status | Evidence |
 | --- | --- | --- |
-| On-prem support (cloud TEE optional) | Partial | AMD SEV-SNP guest on the operator's EPYC server: image, HOST_DATA check and launch measurement done, tested in a GCP N2D SNP VM; a launch on own SNP hardware is next ([tee.md](tee.md)). GCP Confidential VMs (Intel TDX) run as the cloud option. |
+| On-prem support (cloud TEE optional) | Partial | AMD SEV-SNP guest on the operator's EPYC server: image, configuration attestation and launch measurement done; a four-node cluster tested on a bare-metal SNP server (EPYC 8124P), one machine so far ([tee.md](tee.md)). GCP Confidential VMs (Intel TDX) run as the cloud option. |
 | Not tied to one consensus client: 3+ CL clients, stock validator clients, standard remote-signing API | Met | Lighthouse, Teku and Nimbus on a Kurtosis devnet ([ethereum-devnet.md](ethereum-devnet.md)); Lighthouse against sealed TDX nodes on GCP. Prysm and Lodestar planned. |
 | No tee-signer code | Met | Independent Rust codebase on commonware. Some safety rules follow ideas from tee-signer's design; they are credited in [research/tee-signer-comparison.md](research/tee-signer-comparison.md). |
 | Threshold signing (appreciated) | Met | Threshold n − f of n nodes, n ≥ 3f + 1, n is a setting (up to 64); tested with 4 nodes, 3 to sign ([architecture.md](architecture.md)). |
@@ -38,7 +38,7 @@ Status: **Met** (done and tested), **Gap** (met, with a limit named in the row),
 | --- | --- | --- |
 | Threshold signing | Met | See Conditions. |
 | Formal model of the slashing-safety logic | Gap | Kani proves that the slashing rules (`slashing::rules`) decide exactly the specification (K-1 to K-5, all pass); TLC proves the protocol model safe under the fault model (one Byzantine node, crashes, one-node restores: 36.6 M states, exhaustive). Under whole-network rollbacks with the restart floor, TLC proves that no double proposal or vote is signed (1.008 G states, exhaustive); with the WORM anchor, TLC proves that no slashable message is signed (128.6 M states, exhaustive, one command per log) ([formal.md](formal.md)). The limit: the models are bounded (4 nodes, short logs); larger bounds are not checked. The model found BUG-10 (the restart floor exempted what a rollback authorized) and BUG-11 (the anchor exempted it too), both fixed. |
-| Remote attestation a third party can verify | Met | `mpc-admin attest`, `mpc-gateway` and `mpc-keytool split --attestation-policy` verify SNP reports (VCEK chained to pinned AMD ARK/ASK; measurement, TCB, HOST_DATA, chip_id) and TDX evidence ([tee.md](tee.md), [gateway.md](gateway.md)). |
+| Remote attestation a third party can verify | Met | `mpc-admin attest`, `mpc-gateway` and `mpc-keytool split --attestation-policy` verify SNP reports (VCEK chained to pinned AMD ARK/ASK; measurement, TCB, configuration, chip_id) and TDX evidence ([tee.md](tee.md), [gateway.md](gateway.md)). |
 | Protection against cloned devices | Partial | The anchor detects a clone ([anchor.md](anchor.md)); shares are sealed to the measured image ([tee.md](tee.md)). |
 
 ## What is checked

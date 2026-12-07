@@ -10,6 +10,7 @@ fn platform(chip: Chip) -> Platform {
     Platform::new(Config {
         device: Arc::new(chip),
         vcek: None,
+        configuration: [0; 32],
     })
 }
 
@@ -74,6 +75,7 @@ async fn sealed_vault() {
         Kind::Snp(Config {
             device: Arc::new(Chip::new(id, [0x5E; 48])),
             vcek: None,
+            configuration: [0; 32],
         })
     };
     let vault = Vault::open(&dir, &kind(3), true).await.unwrap();
@@ -100,6 +102,7 @@ async fn sealed_vault() {
         &Kind::Snp(Config {
             device: Arc::new(chip),
             vcek: None,
+            configuration: [0xC0; 32],
         }),
         false,
     )
@@ -110,11 +113,12 @@ async fn sealed_vault() {
     let crate::vault::Platform::Snp(_) = vault.platform().unwrap() else {
         panic!("an SEV-SNP platform");
     };
-    // The report binds the vault's keys and the nonce (signature checks: attestation_snp).
+    // The report binds the vault's keys and the nonce, then the node's configuration (signature
+    // checks: attestation_snp).
     let (report, _) = crate::attestation::snp::decode(&evidence).unwrap();
     assert_eq!(
         report.report_data(),
-        crate::attestation::snp::report_data(&keys, b"nonce")
+        crate::attestation::snp::report_data(&keys, b"nonce", &[0xC0; 32])
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
