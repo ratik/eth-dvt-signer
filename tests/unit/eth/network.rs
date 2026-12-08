@@ -276,6 +276,21 @@ fn the_beacon_states_own_fork_form() {
         mainnet.check(&request(&mainnet, attestation(420_000), bpo)),
         Ok(())
     );
+    // Lodestar's form: Fulu's two versions at the signing slot's epoch, not Fulu's.
+    let lodestar = fork(0x0500_0000, 0x0600_0000, 420_000);
+    assert_eq!(
+        mainnet.check(&request(&mainnet, attestation(420_000), lodestar)),
+        Ok(())
+    );
+    // The same form on the devnet at Fulu from genesis (Electra before it, both at epoch 0).
+    assert_eq!(
+        devnet.check(&request(
+            &devnet,
+            attestation(12),
+            fork(0x6000_0038, 0x7000_0038, 12)
+        )),
+        Ok(())
+    );
     // Fulu twice at an epoch before Fulu: not a fork of the schedule.
     assert!(matches!(
         mainnet.check(&request(

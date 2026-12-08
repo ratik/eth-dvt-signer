@@ -1,7 +1,7 @@
 # The gateway: a validator client's entry to the MPC network
 
 `mpc-gateway` serves the Web3Signer Ethereum signing API (EIP-3030) to a validator client
-(Lighthouse, Teku, Prysm). It signs through the nodes of the network:
+(Lighthouse, Teku, Nimbus, Prysm, Lodestar). It signs through the nodes of the network:
 
 ```
 validator client ──HTTP (loopback) or mTLS──> mpc-gateway ──mTLS 1.3, attested key──> node 0
@@ -192,6 +192,8 @@ mpc-gateway --nodes http://127.0.0.1:47100,http://127.0.0.1:47101,… --allow-un
 - the gateway with `--listen-tls12`.
 
 **Prysm:** `--validators-external-signer-url` and `--validators-external-signer-public-keys`.
+
+**Lodestar:** `--externalSigner.url` and `--externalSigner.pubkeys` (or `--externalSigner.fetch`).
 
 Keep each client's own slashing protection on. It refuses on top of the network's, never instead
 of it. Do not sign the same keys through another signer at the same time.

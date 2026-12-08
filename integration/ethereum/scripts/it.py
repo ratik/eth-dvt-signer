@@ -3,7 +3,8 @@
 
 Runs inside the isolated environment (`scripts/env.sh`): Kurtosis and the devnet, the four signer
 nodes (containers on that environment's loopback), the gateway (`mpc-gateway`) and a validator
-client: Lighthouse's, or Teku's or Nimbus's with `IT_VC=teku|nimbus` (`run`, `run-r2`, `run-r3`;
+client: Lighthouse's, or Teku's, Nimbus's, Prysm's or Lodestar's with
+`IT_VC=teku|nimbus|prysm|lodestar` (`run`, `run-r2`, `run-r3`;
 the MEV, Gloas and GCP runs are Lighthouse's only). Python standard library only.
 
 Every wait is bounded and fails with its stage, so a failed run says where it failed:
@@ -108,7 +109,8 @@ def versions():
 VERSIONS = versions()
 # The validator client that signs through the gateway (`vc_start`).
 VC_CLIENTS = {"lighthouse": ("Lighthouse", "LIGHTHOUSE_IMAGE"), "teku": ("Teku", "TEKU_IMAGE"),
-              "nimbus": ("Nimbus", "NIMBUS_VC_IMAGE")}
+              "nimbus": ("Nimbus", "NIMBUS_VC_IMAGE"), "prysm": ("Prysm", "PRYSM_VC_IMAGE"),
+              "lodestar": ("Lodestar", "LODESTAR_IMAGE")}
 VC = os.environ.get("IT_VC", "lighthouse")
 if VC not in VC_CLIENTS:
     sys.exit(f"IT_VC={VC}: expected one of {', '.join(VC_CLIENTS)}")
@@ -713,7 +715,9 @@ def vc_start(key, *more, builder=False, image=None):
     - Lighthouse: one `web3signer` entry per key in `validator_definitions.yml`.
     - Teku: the keys listed on the command line (`--validators-external-signer-public-keys`).
     - Nimbus: the keys the gateway lists (`GET /api/v1/eth2/publicKeys`, `--web3-signer-url`),
-      which are the network's activated keys; doppelganger detection off, as in the others."""
+      which are the network's activated keys; doppelganger detection off, as in the others.
+    - Prysm and Lodestar: the keys listed on the command line, the chain's configuration from the
+      devnet's `config.yaml`; Prysm talks to the beacon node over its REST API, not gRPC."""
     if builder and VC != "lighthouse":
         raise Failure("validator-client", f"builder proposals are run with Lighthouse only, not {VC_LABEL}")
     datadir = workdir("vc")
@@ -753,6 +757,25 @@ def vc_start(key, *more, builder=False, image=None):
             f"--validators-proposer-default-fee-recipient {FUNDER_ADDRESS} "
             f"--metrics-enabled --metrics-interface 127.0.0.1 --metrics-port {VC_METRICS_PORT} "
             "--log-destination CONSOLE --log-color-enabled false --logging INFO")
+    elif VC == "prysm":
+        command = (
+            f"exec /validator --accept-terms-of-use --datadir {datadir} --wallet-dir {datadir}/wallet "
+            f"--chain-config-file {devnet['testnet_dir']}/config.yaml "
+            f"--beacon-rest-api-provider {devnet['beacon']} "
+            f"--validators-external-signer-url {signer} "
+            f"--validators-external-signer-public-keys {','.join(k for k, _ in keys)} "
+            f"--suggested-fee-recipient {FUNDER_ADDRESS} "
+            f"--monitoring-host 127.0.0.1 --monitoring-port {VC_METRICS_PORT} "
+            "--disable-log-colors --disable-ephemeral-log-file --verbosity info")
+    elif VC == "lodestar":
+        command = (
+            f"exec node /usr/app/packages/cli/bin/lodestar validator --dataDir {datadir} "
+            f"--paramsFile {devnet['testnet_dir']}/config.yaml --beaconNodes {devnet['beacon']} "
+            f"--externalSigner.url {signer} "
+            f"--externalSigner.pubkeys {','.join(k for k, _ in keys)} "
+            f"--suggestedFeeRecipient {FUNDER_ADDRESS} "
+            f"--metrics --metrics.address 127.0.0.1 --metrics.port {VC_METRICS_PORT} "
+            "--logFile none --logLevel info")
     else:
         # Nimbus refuses a data directory others can read, and takes options as `--name=value`.
         os.chmod(datadir, 0o700)
@@ -1329,6 +1352,11 @@ def migrated_refusals(key, blocks, attestations, chain):
             return
         request = json.loads(template["body"])
         change(request)
+        # Lodestar names the fork with the signing slot's epoch: move it to the changed duty's,
+        # or the fork would give the previous version there (`wrong_version`).
+        duty = request.get("beacon_block", {}).get("block_header") or request.get("attestation")
+        fork = (request.get("fork_info") or request["forkInfo"])["fork"]
+        fork["epoch"] = str(min(int(fork["epoch"]), int(duty["slot"]) // chain.slots_per_epoch))
         request["signingRoot"] = "0x" + roots.signing_root(request, roots.preset(False)).hex()
         status, answer = sign_via(proxy, f"/api/v1/eth2/sign/{key}", json.dumps(request))
         got = answer.get("refusal", {}).get("reason") if isinstance(answer, dict) else None

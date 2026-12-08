@@ -144,8 +144,8 @@ Details: [docs/tee.md](docs/tee.md) (GCP), [docs/ethereum-devnet.md](docs/ethere
   detects the rollback. The anchor tolerates one faulty node and lags by up to one record.
 - **Ethereum coverage.** Mainnet preset; the mainnet and Hoodi fork schedules, or a devnet's. No
   Phase 0 or Altair blocks, `BUILDER_REQUEST_AUTH`, builder bids or Heze. Voluntary exits and
-  deposits need the approvers. Lighthouse, Teku and Nimbus have run against the API on a devnet;
-  Prysm and Lodestar have not.
+  deposits need the approvers. Lighthouse, Teku, Nimbus, Prysm and Lodestar have run against the
+  API on a devnet.
 - **Availability costs.** Every node restarting at once (an R3 reconfiguration) costs the current
   epoch's attestations. Two nodes restarting together can stall consensus for seconds. Restart
   one node at a time.
