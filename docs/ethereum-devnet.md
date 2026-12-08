@@ -3,7 +3,7 @@
 A validator whose key comes from the network's DKG runs on a local proof-of-stake devnet.
 A stock validator client performs its duties: Lighthouse's by default, Teku's, Nimbus's, Prysm's
 or Lodestar's with `IT_VC` ([Other validator clients](#other-validator-clients-runs-x-to-z),
-[Prysm and Lodestar](#prysm-and-lodestar-runs-aa-and-ab)). Its only signing
+[Prysm and Lodestar](#prysm-and-lodestar-runs-aa-to-ac)). Its only signing
 backend is this signer's Web3Signer API, reached through `mpc-gateway`. No complete private key exists anywhere: the four
 nodes hold shares, and 3 of 4 sign each duty after consensus authorized it under slashing
 protection.
@@ -897,10 +897,11 @@ active period; the requests are every signing request of the client through the 
   which Nimbus does not send (the gateway's log now holds the root it computes), and a security
   check read a stored signature as JSON, which Teku takes as text.
 
-### Prysm and Lodestar (runs AA and AB)
+### Prysm and Lodestar (runs AA to AC)
 
-Runs AA and AB (2026-12-08) are runs X to Z with Prysm's and Lodestar's validator clients: mode
-`run`, the beacon node Lighthouse's, both runs at the same time on one host. Both clients take
+Runs AA to AC (2026-12-08) are runs X to Z with Prysm's and Lodestar's validator clients: mode
+`run`, the beacon node Lighthouse's. AA and AB ran at the same time on one host; AC, Lodestar
+again after the fix of the imported-history checks, ran alone. Both clients take
 the keys from the command line, the chain's configuration from the devnet's `config.yaml`, and
 talk to the beacon node over its REST API (Prysm's default is gRPC).
 
@@ -908,10 +909,11 @@ talk to the beacon node over its REST API (Prysm's default is gRPC).
 | --- | --- | --- | --- | --- | --- | --- |
 | AA | `20261208T085124Z` | Prysm 7.4.0 | 26 of 27 | 11 of 22 | 22 996, all signed | 13 / 363 |
 | AB | `20261208T093206Z` | Lodestar 2.0.0 | 27 of 27 | 28 of 28 | 2 478, all signed | 316 / 556 |
+| AC | `20261208T111209Z` | Lodestar 2.0.0 | 27 of 27 | 24 of 24 | 2 465, all signed | 315 / 551 |
 
-- **Every request of the clients was signed** in both runs, with no HTTP error, through every
+- **Every request of the clients was signed** in every run, with no HTTP error, through every
   scenario. The security checks passed. Two imported-history checks of run AB failed in the
-  integration's code (below). Work directories: `~/eth-mpc-it-pl/prysm/runs/` and
+  integration's code (below); in run AC all three passed. Work directories: `~/eth-mpc-it-pl/prysm/runs/` and
   `~/eth-mpc-it-pl/lodestar/runs/`.
 - **Lodestar's `fork_info`.** Lodestar v2.0.0 names the fork of every duty but an exit with the
   epoch of the signing slot, not the fork's activation epoch. The node refused it (`not_a_fork`).
@@ -938,7 +940,7 @@ talk to the beacon node over its REST API (Prysm's default is gRPC).
   failed in the integration's own code, not in the signer: they adapt a recorded request to an
   older slot and kept Lodestar's fork epoch, a later one, so the node refused the fork
   (`400 wrong_version`) before the floors. `it.py` now moves the fork's epoch to the changed
-  duty's. Not rerun. Such a failed check does not change a run's exit status (run AB: `0`).
+  duty's: in run AC each check got `412` with its reason. Such a failed check does not change a run's exit status (run AB: `0`).
 
 ## Troubleshooting
 

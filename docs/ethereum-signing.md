@@ -811,7 +811,7 @@ What the evidence is:
   were all accepted (27 of 27 epochs, 28 of 28 blocks), after the node accepted its form of
   `fork_info` ([Fork schedule](#fork-schedule)). Prysm's attestations were too (26 of 27 epochs),
   but 11 of its 22 blocks came too late on the devnet's 4 s slots
-  ([ethereum-devnet.md](ethereum-devnet.md#prysm-and-lodestar-runs-aa-and-ab)).
+  ([ethereum-devnet.md](ethereum-devnet.md#prysm-and-lodestar-runs-aa-to-ac)).
 
 The API has run on no public network. Compatibility is claimed for Lighthouse v8.3.2 (v8.3.3 for
 Gloas), Teku 26.10.3, Nimbus 26.10.2, Prysm 7.4.0 and Lodestar 2.0.0 on that devnet, before Gloas,
