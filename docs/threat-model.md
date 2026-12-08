@@ -98,5 +98,4 @@ atomic and durable once `sync` returns.
 - A consistent rewrite of one node's slashing records (tolerated as its one fault, L-30).
 - Client roles and rate limits: any client can spend consensus and storage (L-6).
 - Physical attacks on a sealed node's memory.
-- Not yet tested: our image's measured boot on an SNP server of our own; Prysm and Lodestar against
-  the API.
+- Not yet tested: our image's measured boot on an SNP server of our own.

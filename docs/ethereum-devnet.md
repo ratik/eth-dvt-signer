@@ -1,8 +1,9 @@
 # Ethereum devnet: a real validator signed by the MPC network
 
 A validator whose key comes from the network's DKG runs on a local proof-of-stake devnet.
-A stock validator client performs its duties: Lighthouse's by default, Teku's or Nimbus's with
-`IT_VC` ([Other validator clients](#other-validator-clients-runs-x-to-z)). Its only signing
+A stock validator client performs its duties: Lighthouse's by default, Teku's, Nimbus's, Prysm's
+or Lodestar's with `IT_VC` ([Other validator clients](#other-validator-clients-runs-x-to-z),
+[Prysm and Lodestar](#prysm-and-lodestar-runs-aa-and-ab)). Its only signing
 backend is this signer's Web3Signer API, reached through `mpc-gateway`. No complete private key exists anywhere: the four
 nodes hold shares, and 3 of 4 sign each duty after consensus authorized it under slashing
 protection.
@@ -131,8 +132,8 @@ IT_HOME=~/eth-mpc-it IT_VC=teku ./integration/ethereum/scripts/run.sh       # an
 ```
 
 - **`IT_VC`** is the validator client that signs through the gateway: `lighthouse` (default),
-  `teku` or `nimbus`, in `run`, `run-r2` and `run-r3`. `run-mev`, `run-gloas` and `run-gcp` use
-  Lighthouse only and refuse another. Images are pinned in `config/versions.env`.
+  `teku`, `nimbus`, `prysm` or `lodestar`, in `run`, `run-r2` and `run-r3`. `run-mev`,
+  `run-gloas` and `run-gcp` use Lighthouse only and refuse another. Images are pinned in `config/versions.env`.
 - **`IT_NAME`** names the isolated environment (its container, network and volume; default
   `eth-mpc-it`). Two runs on one host at the same time need two names and two `IT_HOME`s, for
   example `IT_NAME=eth-mpc-it-teku IT_HOME=~/eth-mpc-it-teku`.
@@ -896,6 +897,49 @@ active period; the requests are every signing request of the client through the 
   which Nimbus does not send (the gateway's log now holds the root it computes), and a security
   check read a stored signature as JSON, which Teku takes as text.
 
+### Prysm and Lodestar (runs AA and AB)
+
+Runs AA and AB (2026-12-08) are runs X to Z with Prysm's and Lodestar's validator clients: mode
+`run`, the beacon node Lighthouse's, both runs at the same time on one host. Both clients take
+the keys from the command line, the chain's configuration from the devnet's `config.yaml`, and
+talk to the beacon node over its REST API (Prysm's default is gRPC).
+
+| Run | Directory | Client | Attested epochs | Proposals canonical | Requests | p50 / p95 ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| AA | `20261208T085124Z` | Prysm 7.4.0 | 26 of 27 | 11 of 22 | 22 996, all signed | 13 / 363 |
+| AB | `20261208T093206Z` | Lodestar 2.0.0 | 27 of 27 | 28 of 28 | 2 478, all signed | 316 / 556 |
+
+- **Every request of the clients was signed** in both runs, with no HTTP error, through every
+  scenario. The security checks passed. Two imported-history checks of run AB failed in the
+  integration's code (below). Work directories: `~/eth-mpc-it-pl/prysm/runs/` and
+  `~/eth-mpc-it-pl/lodestar/runs/`.
+- **Lodestar's `fork_info`.** Lodestar v2.0.0 names the fork of every duty but an exit with the
+  epoch of the signing slot, not the fork's activation epoch. The node refused it (`not_a_fork`).
+  Lodestar then drops the attestation duty whose selection proof failed: in the first attempt
+  (`20261208T085333Z`, stopped) not one attestation was requested. The node now accepts this
+  form, at an epoch where the fork is in effect
+  ([ethereum-signing.md](ethereum-signing.md#fork-schedule)). For an exit, Lodestar sends
+  Capella's fork as scheduled, which the node still refuses; an exit goes through the approvers.
+- **Prysm's late blocks.** Before the migration, every block of the DKG key was canonical. After
+  it, Prysm's two keys included genesis validator 30, a member of the sync committee, and all 11
+  blocks of either key in the observed window came too late
+  (Lighthouse: `Block was broadcast too late`, 2.1 to 2.3 s into a 4 s slot) and were reorganized away. The gateway's log shows the order: in each such slot,
+  Prysm asked for sync committee selection proofs one after another first (new ones take 200 to
+  540 ms of consensus each), for the RANDAO reveal only 1.0 to 1.3 s into the slot, then for the
+  block. Lodestar, with the same key in the sync committee, asked for about one twelfth as many
+  selection proofs and every block was canonical. Not checked: a Prysm run alone on the host
+  (runs AA and AB shared its CPU), and mainnet's 12 s slots, where a validator rarely holds more
+  than one sync committee position. Prysm also missed the attestation of epoch 11, its first
+  active epoch.
+- **Requests.** Prysm sends aggregates as `AGGREGATE_AND_PROOF_V2` and asks for the same sync
+  committee selection proof many times (repeats are answered in about 12 ms: the p50 above).
+  Lodestar sends `signingRoot` and `AGGREGATE_AND_PROOF_V2`.
+- **Imported history (run AB).** Two of the three checks of the migrated key's imported floors
+  failed in the integration's own code, not in the signer: they adapt a recorded request to an
+  older slot and kept Lodestar's fork epoch, a later one, so the node refused the fork
+  (`400 wrong_version`) before the floors. `it.py` now moves the fork's epoch to the changed
+  duty's. Not rerun. Such a failed check does not change a run's exit status (run AB: `0`).
+
 ## Troubleshooting
 
 - **A run fails.** `failure.json` and the end of `run.log` name the stage that failed
@@ -912,7 +956,8 @@ active period; the requests are every signing request of the client through the 
 - **The validator client does not load the key.** Read `logs/vc.log`: the beacon node URL, and
   for Lighthouse the definition file and the testnet directory (`network-artifact`). The run
   waits for the key's first hex digits in the log: Lighthouse's `enabled validator`, Teku's
-  `Loaded N Validators`, Nimbus's `Dynamic remote validator attached`. Nimbus takes options only
+  `Loaded N Validators`, Nimbus's `Dynamic remote validator attached`, Prysm's
+  `Waiting for deposit` or another line with `pubkey=`, Lodestar's `Remote signers on URL`. Nimbus takes options only
   as `--name=value`.
 - **Signing errors.** Read `logs/gateway.jsonl` (the attempts per node) and `logs/gateway.log`,
   then `logs/signer-*.log` (`validator duty not signed`, with the error).

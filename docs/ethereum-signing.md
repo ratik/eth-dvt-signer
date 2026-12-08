@@ -251,6 +251,10 @@ and exits it is the epoch, and for proposer preferences the proposal slot.
 - **Exits.** From Deneb on, exits are signed with the Capella fork version (EIP-7044). Clients
   express this through `fork_info`. Lighthouse sends `{capella, capella, exit epoch}`, the only
   form the node accepts for an exit at or after Deneb ([Fork schedule](#fork-schedule)).
+  Lodestar v2.0.0 sends Capella's fork as the schedule has it (`{bellatrix, capella, capella
+  epoch}`), which the node refuses. Its `validator voluntary-exit` fails here anyway: it sends no
+  approvals (`403`). An exit goes through the approvers
+  ([administration.md](administration.md#voluntary-exits-and-deposits-p02)), whatever the client.
 - **Preset.** Mainnet only: `SLOTS_PER_EPOCH = 32` and the mainnet list and vector limits. A
   minimal-preset devnet is not supported: the node refuses its sizes and would compute its epochs
   wrongly.
@@ -489,14 +493,17 @@ time horizon is checked: the API (for new and already authorized duties), a lead
 | `DEPOSIT` | the network's genesis fork version as both versions, epoch 0, a zero genesis validators root (`compute_domain(DOMAIN_DEPOSIT)`) |
 | `VALIDATOR_REGISTRATION` | the same; the request carries none, and the API puts this one in |
 | `VOLUNTARY_EXIT` of an epoch at or after Deneb | Capella's version as both versions, the exit's epoch (EIP-7044, as Lighthouse sends it) |
-| Any other duty, and an earlier exit | the network's genesis validators root, and a fork of the schedule in one of two forms (see below); the version it gives at the duty's domain epoch (the `Epoch` column of [Duties](#duties)) must be the schedule's version at that epoch |
+| Any other duty, and an earlier exit | the network's genesis validators root, and a fork of the schedule in one of three forms (see below); the version it gives at the duty's domain epoch (the `Epoch` column of [Duties](#duties)) must be the schedule's version at that epoch |
 
-The two accepted forms of a fork:
+The three accepted forms of a fork:
 
 - as `fork_at_epoch` computes it: its version, the version before it, its activation epoch;
 - as the beacon state holds it on a network that started at a later fork, or after a
   blob-parameter-only fork: its version twice, with an epoch at which it is in effect. Lighthouse
-  sends the state's fork.
+  sends the state's fork;
+- its version and the version before it, as `fork_at_epoch` gives them, with the epoch of the
+  signing slot instead of the activation epoch, at which the fork is in effect. Lodestar v2.0.0
+  sends this form for every duty but an exit.
 
 So the duty's own epoch selects the fork, never the clock. Just before a fork, the old fork and
 the new one both give the old version. From the new fork's first slot on, only the new fork
@@ -799,9 +806,16 @@ What the evidence is:
   fork names' case for Nimbus's aggregates
   ([ethereum-devnet.md](ethereum-devnet.md#other-validator-clients-runs-x-to-z)).
 
-Prysm's and Lodestar's validator clients have not run against this API, and it has run on no
-public network. Compatibility is claimed for Lighthouse v8.3.2 (v8.3.3 for Gloas), Teku 26.10.3
-and Nimbus 26.10.2 on that devnet, before Gloas, and for the requests their code built there.
+- **Prysm and Lodestar.** Prysm 7.4.0's and Lodestar 2.0.0's validator clients ran the same
+  devnet run: every request signed, every scenario passed. Lodestar's attestations and blocks
+  were all accepted (27 of 27 epochs, 28 of 28 blocks), after the node accepted its form of
+  `fork_info` ([Fork schedule](#fork-schedule)). Prysm's attestations were too (26 of 27 epochs),
+  but 11 of its 22 blocks came too late on the devnet's 4 s slots
+  ([ethereum-devnet.md](ethereum-devnet.md#prysm-and-lodestar-runs-aa-and-ab)).
+
+The API has run on no public network. Compatibility is claimed for Lighthouse v8.3.2 (v8.3.3 for
+Gloas), Teku 26.10.3, Nimbus 26.10.2, Prysm 7.4.0 and Lodestar 2.0.0 on that devnet, before Gloas,
+and for the requests their code built there.
 
 ## Performance
 

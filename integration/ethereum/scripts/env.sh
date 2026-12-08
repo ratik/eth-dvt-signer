@@ -13,7 +13,8 @@
 #   IT_HOME   work directory on the host (default: ~/eth-mpc-it): bin/, target/, runs/, validation/
 #   IT_NAME   name of the environment's container, network and volume (default: eth-mpc-it); give
 #             each environment that runs at the same time on one host its own
-#   IT_VC     validator client of the run (`it.py`): lighthouse (default), teku or nimbus
+#   IT_VC     validator client of the run (`it.py`): lighthouse (default), teku, nimbus,
+#             prysm or lodestar
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

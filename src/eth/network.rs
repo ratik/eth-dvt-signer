@@ -577,12 +577,16 @@ impl Network {
                 version: hex_version(&fork.fork.current_version),
             })?;
         let expected = self.fork_of(index);
-        // The beacon state's own form on a network whose genesis is at a later fork (and after a
-        // blob-parameter-only fork): the version twice, at an epoch where it is in effect.
-        // Lighthouse sends the state's fork.
-        let state_form = fork.fork.previous_version == fork.fork.current_version
-            && self.index_at(fork.fork.epoch) == index;
-        if fork.fork != expected && !state_form {
+        // Two other forms, each at an epoch where the fork is in effect: the beacon state's own on
+        // a network whose genesis is at a later fork (and after a blob-parameter-only fork), the
+        // version twice (Lighthouse sends the state's fork); and the schedule's two versions at
+        // the signing slot's epoch instead of the fork's (Lodestar v2.0.0).
+        let in_effect = self.index_at(fork.fork.epoch) == index;
+        let state_form = fork.fork.previous_version == fork.fork.current_version && in_effect;
+        let signing_epoch_form = fork.fork.previous_version == expected.previous_version
+            && fork.fork.current_version == expected.current_version
+            && in_effect;
+        if fork.fork != expected && !state_form && !signing_epoch_form {
             return Err(WrongFork::NotAFork {
                 version: hex_version(&fork.fork.current_version),
                 previous: hex_version(&fork.fork.previous_version),
