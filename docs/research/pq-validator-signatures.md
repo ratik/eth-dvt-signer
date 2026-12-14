@@ -441,9 +441,10 @@ keyholder gets a sealed share and acknowledges it.
      (`cargo test --features test-hooks,pq --test e2e pq::`).
    - Not done: object storage as a second transport, if p2p is slow for a key of 2^18 leaves (to
      measure, §6.3).
-   - Shortcuts in the done part: key generation runs on the calling task, and `cpk` passes
-     through memory whole on the dealer and on each keyholder. Both must go before a key of
-     2^18 leaves (about 1 GB) is made.
+   - Key generation runs on a thread of its own, and `cpk` goes to the disk chunk by chunk, on
+     the dealer and on each keyholder: no node holds it in memory. Known limit: a node's
+     leanXMSS actor does one step at a time, so a dealer serves no other ceremony while it makes
+     a key.
 4. The dealer's attestation: the manifest digest in `REPORT_DATA`, checked with the existing
    `Policy` before a keyholder acknowledges.
 5. The preregistration signature by every quorum as the end-to-end test, and `vrf_seed`.

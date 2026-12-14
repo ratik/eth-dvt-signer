@@ -2,8 +2,8 @@
 //! from the executor (committed state only), submits this node's commands through consensus, and
 //! reads the dealer's files from it, and serves its own, over the leanXMSS p2p channel (`wire`).
 //!
-//! One read waits at a time, so a keyholder that fetches a key does nothing else here until it
-//! has it. This actor signs nothing.
+//! One step runs at a time: a keyholder that fetches a key, and a dealer that makes one, do
+//! nothing else here until it is done. This actor signs nothing.
 
 use super::{
     node::{Error, File, Node, PIECE, Source},
@@ -121,7 +121,7 @@ impl<C: Clock, S: Sender<PublicKey = PublicKey>> Source for Remote<'_, C, S> {
     }
 }
 
-pub struct Actor<E: Storage, S> {
+pub struct Actor<E: Storage + Spawner, S> {
     node: Node<E>,
     mailbox: mpsc::UnboundedReceiver<Message>,
     executor: executor::Client,
@@ -136,7 +136,7 @@ pub struct Actor<E: Storage, S> {
     ticks: u64,
 }
 
-impl<E: Storage, S: Sender<PublicKey = PublicKey>> Actor<E, S> {
+impl<E: Storage + Spawner, S: Sender<PublicKey = PublicKey>> Actor<E, S> {
     async fn run(mut self, clock: impl Clock, mut rng: impl CryptoRng) {
         while let Some(message) = self.mailbox.recv().await {
             match message {

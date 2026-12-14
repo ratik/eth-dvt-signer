@@ -18,13 +18,13 @@ use super::{
     dealing::{self, Manifest, Member, RecipientKey, Sealed},
     keyholder::Keyholder,
     state::{Ceremony, Command, Ready, Recipient, SignedManifest},
-    threshold::{self, Public, RECORD_LEN},
+    threshold::{self, Dealing, Public, RECORD_LEN},
     tprf::Share,
 };
 use crate::{dkg::CeremonyId, vault::Cipher};
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
-use commonware_runtime::{Blob as _, Storage};
+use commonware_runtime::{Blob as _, Spawner, Storage};
 use commonware_utils::ordered::Quorum as _;
 use rand_core::CryptoRng;
 use std::{collections::BTreeMap, future::Future};
@@ -85,7 +85,7 @@ pub enum Error {
     Storage(#[from] commonware_runtime::Error),
 }
 
-pub struct Node<E: Storage> {
+pub struct Node<E: Storage + Spawner> {
     context: E,
     /// The partition of the files; `<partition>-openings` holds the keyholders' records.
     partition: String,
@@ -102,7 +102,7 @@ fn name(ceremony: &CeremonyId, suffix: &str) -> Vec<u8> {
     format!("{ceremony}.{suffix}").into_bytes()
 }
 
-impl<E: Storage> Node<E> {
+impl<E: Storage + Spawner> Node<E> {
     pub fn new(context: E, partition: String, signer: PrivateKey, cipher: Option<Cipher>) -> Self {
         Self {
             context,
@@ -137,9 +137,8 @@ impl<E: Storage> Node<E> {
     /// same one again until the state shows it. `source` is where the dealer's files are; the
     /// dealer itself reads its own.
     ///
-    /// shortcut: key generation runs on the calling task and `cpk` passes through memory whole
-    /// (about 4 KB a leaf), on the dealer and on each keyholder; stream it and move key
-    /// generation to a thread when it is measured on real sizes.
+    /// The dealer's call returns when the key is made: the key is made on a thread of its own,
+    /// and `cpk` goes to the disk chunk by chunk, on the dealer and on a keyholder.
     pub async fn advance(
         &mut self,
         ceremony: &Ceremony,
@@ -180,9 +179,27 @@ impl<E: Storage> Node<E> {
             if let Some(signed) = self.dealt.get(id) {
                 return Ok(Some(Command::Manifest(signed.clone())));
             }
-            let mut cpk = Vec::new();
             let shape = (config.participants.len() as u8, config.threshold);
-            let dealt = threshold::deal(rng, shape.0, shape.1, config.log_leaves, &mut cpk)?;
+            let mut dealing = Dealing::new(rng, shape.0, shape.1, config.log_leaves)?;
+            let (partition, cpk) = (self.partition.clone(), name(id, "cpk"));
+            let len = (RECORD_LEN as u64) << config.log_leaves;
+            let made = self
+                .context
+                .child("deal")
+                .dedicated()
+                .spawn(move |context| async move {
+                    let (blob, _) = context.open(&partition, &cpk).await?;
+                    blob.resize(len).await?;
+                    let mut offset = 0;
+                    while let Some(chunk) = dealing.chunk() {
+                        let next = offset + chunk.len() as u64;
+                        blob.write_at(offset, chunk, Default::default()).await?;
+                        offset = next;
+                    }
+                    blob.sync().await?;
+                    Ok::<_, commonware_runtime::Error>(dealing.finish())
+                });
+            let dealt = made.await??;
             let members = config.participants.iter().zip(&recipients);
             let members = members
                 .map(|(identity, key)| Member {
@@ -198,7 +215,6 @@ impl<E: Storage> Node<E> {
             }
             self.put(&name(id, "public"), dealt.public.encode().to_vec())
                 .await?;
-            self.put(&name(id, "cpk"), cpk).await?;
             let signed = SignedManifest::sign(&self.signer, manifest);
             self.dealt.insert(id.clone(), signed.clone());
             return Ok(Some(Command::Manifest(signed)));
@@ -247,16 +263,23 @@ impl<E: Storage> Node<E> {
             return Err(Error::Dealer("public file"));
         }
         const CHUNK_LEN: usize = threshold::CHUNK_LEAVES * RECORD_LEN;
-        let mut cpk = Vec::with_capacity(public.leaves() as usize * RECORD_LEN);
+        let (blob, _) = self.context.open(&self.partition, &name(id, "cpk")).await?;
+        blob.resize(u64::from(public.leaves()) * RECORD_LEN as u64)
+            .await?;
+        let mut offset = 0;
         for index in 0..public.chunks() {
-            let chunk = source.read(id, File::Cpk, cpk.len() as u64, CHUNK_LEN as u32);
+            let chunk = source.read(id, File::Cpk, offset, CHUNK_LEN as u32);
             let chunk = chunk.await.ok_or(Error::Missing("cpk"))?;
             if !public.is_chunk(index, &chunk) {
                 return Err(Error::Dealer("cpk"));
             }
-            cpk.extend_from_slice(&chunk);
+            let next = offset + chunk.len() as u64;
+            blob.write_at(offset, chunk, Default::default()).await?;
+            offset = next;
         }
-        self.put(&name(id, "cpk"), cpk).await?;
+        blob.sync().await?;
+        drop(blob);
+        // The public file last: a node that has it has the whole `cpk`.
         self.put(&name(id, "public"), bytes).await
     }
 
@@ -312,7 +335,7 @@ impl<E: Storage> Node<E> {
 }
 
 /// A node serves what it stored: the dealer everything, a keyholder the public file and `cpk`.
-impl<E: Storage> Source for Node<E> {
+impl<E: Storage + Spawner> Source for Node<E> {
     async fn read(
         &self,
         ceremony: &CeremonyId,

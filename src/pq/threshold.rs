@@ -198,11 +198,98 @@ pub struct Dealt {
     pub shares: Vec<Share>,
 }
 
-/// Makes a key of `2^log_leaves` leaves for `t` of `n` parties, and writes `cpk` to `cpk`, one
-/// record of [`RECORD_LEN`] bytes per leaf, in order. The master key exists only inside this call.
+/// Key generation in steps, so that `cpk` never has to be in memory whole: [`Self::chunk`] until
+/// it gives `None`, then [`Self::finish`]. The master key exists only inside this value.
 ///
 /// shortcut: one thread, about 288 PRF evaluations per leaf; split the leaf range over threads
 /// when keygen time is measured.
+pub struct Dealing {
+    master: Master,
+    n: u8,
+    param: Digest,
+    surrogates: Vec<Digest>,
+    log_leaves: u8,
+    leaves: Vec<Digest>,
+    chunks: Vec<[u8; 32]>,
+}
+
+impl Dealing {
+    /// Starts a key of `2^log_leaves` leaves for `t` of `n` parties: all its randomness is drawn
+    /// here.
+    pub fn new(rng: &mut impl CryptoRng, n: u8, t: u8, log_leaves: u8) -> io::Result<Self> {
+        let invalid = |what| io::Error::new(io::ErrorKind::InvalidInput, what);
+        if log_leaves > MAX_LOG_LEAVES {
+            return Err(invalid("too many leaves"));
+        }
+        let master = Master::generate(rng, n, t).ok_or_else(|| invalid("threshold or parties"))?;
+        let mut random = || {
+            let mut value = [0; N];
+            rng.fill_bytes(&mut value);
+            value
+        };
+        let param = random();
+        let surrogates = (usize::from(log_leaves)..HEIGHT)
+            .map(|_| random())
+            .collect();
+        Ok(Self {
+            master,
+            n,
+            param,
+            surrogates,
+            log_leaves,
+            leaves: Vec::with_capacity(1 << log_leaves),
+            chunks: Vec::new(),
+        })
+    }
+
+    /// The next [`CHUNK_LEAVES`] records of `cpk`, [`RECORD_LEN`] bytes per leaf, in order.
+    /// `None` after the last.
+    pub fn chunk(&mut self) -> Option<Vec<u8>> {
+        let first = self.leaves.len();
+        let end = (first + CHUNK_LEAVES).min(1 << self.log_leaves);
+        if first == end {
+            return None;
+        }
+        let (master, param) = (&self.master, &self.param);
+        let mut bytes = vec![0; (end - first) * RECORD_LEN];
+        for (leaf, record) in (first as u32..).zip(bytes.as_chunks_mut::<RECORD_LEN>().0) {
+            let mut ends = [[0; N]; V];
+            for (chain, end) in ends.iter_mut().enumerate() {
+                let point = |position| Point {
+                    leaf,
+                    chain: chain as u8,
+                    position,
+                };
+                let mut value = master.eval(point(0));
+                for position in 1..=LAST {
+                    value = chain_step(param, leaf, chain, position - 1, &value);
+                    let stored = &mut record[slot(chain, position)];
+                    stored.copy_from_slice(&value);
+                    if position < LAST {
+                        for (byte, mask) in stored.iter_mut().zip(master.eval(point(position))) {
+                            *byte ^= mask;
+                        }
+                    }
+                }
+                *end = value;
+            }
+            self.leaves.push(xmss::leaf_hash(param, leaf, &ends));
+        }
+        self.chunks.push(Sha256::digest(&bytes).into());
+        Some(bytes)
+    }
+
+    /// The key, once every chunk is made.
+    pub fn finish(self) -> Dealt {
+        assert_eq!(self.leaves.len(), 1 << self.log_leaves, "chunks remain");
+        Dealt {
+            shares: (0..self.n).map(|index| self.master.share(index)).collect(),
+            public: Public::build(self.param, self.leaves, self.surrogates, self.chunks),
+        }
+    }
+}
+
+/// Makes a key of `2^log_leaves` leaves for `t` of `n` parties, and writes `cpk` to `cpk`.
 pub fn deal(
     rng: &mut impl CryptoRng,
     n: u8,
@@ -210,59 +297,11 @@ pub fn deal(
     log_leaves: u8,
     cpk: &mut impl io::Write,
 ) -> io::Result<Dealt> {
-    let invalid = |what| io::Error::new(io::ErrorKind::InvalidInput, what);
-    if log_leaves > MAX_LOG_LEAVES {
-        return Err(invalid("too many leaves"));
+    let mut dealing = Dealing::new(rng, n, t, log_leaves)?;
+    while let Some(chunk) = dealing.chunk() {
+        cpk.write_all(&chunk)?;
     }
-    let master = Master::generate(rng, n, t).ok_or_else(|| invalid("threshold or parties"))?;
-    let mut param = [0; N];
-    rng.fill_bytes(&mut param);
-
-    let mut leaves = Vec::with_capacity(1 << log_leaves);
-    let mut chunks = Vec::new();
-    let mut chunk = Sha256::new();
-    let mut record = [0; RECORD_LEN];
-    for leaf in 0..1u32 << log_leaves {
-        let mut ends = [[0; N]; V];
-        for (chain, end) in ends.iter_mut().enumerate() {
-            let point = |position| Point {
-                leaf,
-                chain: chain as u8,
-                position,
-            };
-            let mut value = master.eval(point(0));
-            for position in 1..=LAST {
-                value = chain_step(&param, leaf, chain, position - 1, &value);
-                let stored = &mut record[slot(chain, position)];
-                stored.copy_from_slice(&value);
-                if position < LAST {
-                    for (byte, mask) in stored.iter_mut().zip(master.eval(point(position))) {
-                        *byte ^= mask;
-                    }
-                }
-            }
-            *end = value;
-        }
-        cpk.write_all(&record)?;
-        chunk.update(record);
-        leaves.push(xmss::leaf_hash(&param, leaf, &ends));
-        if leaves.len() % CHUNK_LEAVES == 0 || leaves.len() == 1 << log_leaves {
-            chunks.push(chunk.finalize_reset().into());
-        }
-    }
-
-    let surrogates = (usize::from(log_leaves)..HEIGHT)
-        .map(|_| {
-            let mut node = [0; N];
-            rng.fill_bytes(&mut node);
-            node
-        })
-        .collect();
-
-    Ok(Dealt {
-        public: Public::build(param, leaves, surrogates, chunks),
-        shares: (0..n).map(|index| master.share(index)).collect(),
-    })
+    Ok(dealing.finish())
 }
 
 /// A keyholder's opening of `message` at `leaf` under `randomizer`, for `quorum`: its share of
