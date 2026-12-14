@@ -15,13 +15,18 @@ use super::{
     tprf::{self, Master, Parties, Point, Share},
     xmss::{self, Digest, HEIGHT, LAST, Message, N, PublicKey, Signature, V, chain_step, codeword},
 };
+use bytes::BufMut;
+use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
 use rand_core::CryptoRng;
-use std::io::{self, Write};
+use sha2::{Digest as _, Sha256};
+use std::io;
 
 /// Bytes of one leaf's record in `cpk`: for each chain, its values at positions 1, 2 and 3.
 pub const RECORD_LEN: usize = V * LAST as usize * N;
 /// The largest key: 2^20 leaves. The tree of the key's leaves is held in memory.
 pub const MAX_LOG_LEAVES: u8 = 20;
+/// Leaves of one chunk of `cpk`, the unit a node fetches and checks: about 250 KB.
+pub const CHUNK_LEAVES: usize = 64;
 
 /// Where the value of `chain` at `position` (1 to 3) is in a record.
 fn slot(chain: usize, position: u8) -> core::ops::Range<usize> {
@@ -29,7 +34,9 @@ fn slot(chain: usize, position: u8) -> core::ops::Range<usize> {
     at..at + N
 }
 
-/// The public tree of a dealt key: what the combiner needs for a signature's path.
+/// The public part of a dealt key: the tree, for a signature's path, and the hash of every chunk
+/// of `cpk`, for a node that fetches it. Its encoding is the file the dealer publishes.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Public {
     pub key: PublicKey,
     /// The nodes above the key's leaves: `levels[0]` the leaves, the last level one node.
@@ -37,12 +44,78 @@ pub struct Public {
     /// The sibling of that one node's ancestor at each level above: surrogate nodes, random
     /// values in place of the subtrees the key does not have.
     surrogates: Vec<Digest>,
+    /// SHA-256 of each [`CHUNK_LEAVES`] records of `cpk`, in order; the last chunk may be shorter.
+    chunks: Vec<[u8; 32]>,
 }
 
 impl Public {
+    /// The tree over `leaves`, a power of two of them, under `param`.
+    fn build(
+        param: Digest,
+        leaves: Vec<Digest>,
+        surrogates: Vec<Digest>,
+        chunks: Vec<[u8; 32]>,
+    ) -> Self {
+        let mut levels = vec![leaves];
+        while levels[levels.len() - 1].len() > 1 {
+            let level = levels.len();
+            let nodes = levels[level - 1]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+                .map(|(index, [left, right])| xmss::node(&param, level, index as u32, left, right))
+                .collect();
+            levels.push(nodes);
+        }
+        let top = levels.len() - 1;
+        let root = xmss::fold(&param, top, 0, levels[top][0], &surrogates);
+        Self {
+            key: PublicKey { root, param },
+            levels,
+            surrogates,
+            chunks,
+        }
+    }
+
     /// How many leaves the key has: it signs at leaves `0..leaves`.
     pub fn leaves(&self) -> u32 {
         self.levels[0].len() as u32
+    }
+
+    /// `log2` of [`Self::leaves`].
+    pub fn log_leaves(&self) -> u8 {
+        (self.levels.len() - 1) as u8
+    }
+
+    /// How many chunks `cpk` has.
+    pub fn chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Whether `bytes` are chunk `index` of this key's `cpk`: its length and hash are the
+    /// dealer's, and the chain ends of every record hash to the record's leaf. The masked values
+    /// of a record cannot be checked without opening its leaf.
+    pub fn is_chunk(&self, index: usize, bytes: &[u8]) -> bool {
+        let first = index * CHUNK_LEAVES;
+        let Some(leaves) = self.levels[0].get(first..) else {
+            return false;
+        };
+        let leaves = &leaves[..leaves.len().min(CHUNK_LEAVES)];
+        let (records, rest) = bytes.as_chunks::<RECORD_LEN>();
+        rest.is_empty()
+            && records.len() == leaves.len()
+            && self.chunks.get(index) == Some(&Sha256::digest(bytes).into())
+            && records
+                .iter()
+                .zip(leaves)
+                .enumerate()
+                .all(|(at, (record, leaf))| {
+                    let ends = core::array::from_fn(|chain| {
+                        record[slot(chain, LAST)].try_into().expect("a hash value")
+                    });
+                    xmss::leaf_hash(&self.key.param, (first + at) as u32, &ends) == *leaf
+                })
     }
 
     fn path(&self, leaf: u32) -> Option<[Digest; HEIGHT]> {
@@ -57,6 +130,56 @@ impl Public {
                 self.surrogates[level - real]
             }
         }))
+    }
+}
+
+/// `key | log2(leaves) | leaves | surrogates | chunk hashes`.
+impl Write for Public {
+    fn write(&self, buf: &mut impl BufMut) {
+        buf.put_slice(&self.key.to_bytes());
+        buf.put_u8((self.levels.len() - 1) as u8);
+        buf.put_slice(self.levels[0].as_flattened());
+        buf.put_slice(self.surrogates.as_flattened());
+        buf.put_slice(self.chunks.as_flattened());
+    }
+}
+
+impl EncodeSize for Public {
+    fn encode_size(&self) -> usize {
+        xmss::PUBLIC_KEY_LEN
+            + 1
+            + (self.levels[0].len() + self.surrogates.len()) * N
+            + self.chunks.len() * 32
+    }
+}
+
+/// Rebuilds the tree: a file whose leaves and surrogates do not give the key's root is refused.
+impl Read for Public {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let key = PublicKey::from_bytes(&<[u8; xmss::PUBLIC_KEY_LEN]>::read(buf)?);
+        let log_leaves = u8::read(buf)?;
+        if log_leaves > MAX_LOG_LEAVES {
+            return Err(CodecError::Invalid("Public", "too many leaves"));
+        }
+        let leaves = 1usize << log_leaves;
+        let mut hashes = |count: usize| -> Result<Vec<Digest>, CodecError> {
+            (0..count).map(|_| <Digest>::read(buf)).collect()
+        };
+        let leaves_hashes = hashes(leaves)?;
+        let surrogates = hashes(HEIGHT - usize::from(log_leaves))?;
+        let chunks = (0..leaves.div_ceil(CHUNK_LEAVES))
+            .map(|_| <[u8; 32]>::read(buf))
+            .collect::<Result<_, _>>()?;
+        let public = Self::build(key.param, leaves_hashes, surrogates, chunks);
+        if public.key != key {
+            return Err(CodecError::Invalid(
+                "Public",
+                "the tree does not give the root",
+            ));
+        }
+        Ok(public)
     }
 }
 
@@ -76,7 +199,7 @@ pub fn deal(
     n: u8,
     t: u8,
     log_leaves: u8,
-    cpk: &mut impl Write,
+    cpk: &mut impl io::Write,
 ) -> io::Result<Dealt> {
     let invalid = |what| io::Error::new(io::ErrorKind::InvalidInput, what);
     if log_leaves > MAX_LOG_LEAVES {
@@ -87,6 +210,8 @@ pub fn deal(
     rng.fill_bytes(&mut param);
 
     let mut leaves = Vec::with_capacity(1 << log_leaves);
+    let mut chunks = Vec::new();
+    let mut chunk = Sha256::new();
     let mut record = [0; RECORD_LEN];
     for leaf in 0..1u32 << log_leaves {
         let mut ends = [[0; N]; V];
@@ -110,37 +235,23 @@ pub fn deal(
             *end = value;
         }
         cpk.write_all(&record)?;
+        chunk.update(record);
         leaves.push(xmss::leaf_hash(&param, leaf, &ends));
+        if leaves.len() % CHUNK_LEAVES == 0 || leaves.len() == 1 << log_leaves {
+            chunks.push(chunk.finalize_reset().into());
+        }
     }
 
-    let mut levels = vec![leaves];
-    for level in 1..=usize::from(log_leaves) {
-        let below = &levels[level - 1];
-        let nodes = below
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .enumerate()
-            .map(|(index, [left, right])| xmss::node(&param, level, index as u32, left, right))
-            .collect();
-        levels.push(nodes);
-    }
-    let surrogates: Vec<Digest> = (usize::from(log_leaves)..HEIGHT)
+    let surrogates = (usize::from(log_leaves)..HEIGHT)
         .map(|_| {
             let mut node = [0; N];
             rng.fill_bytes(&mut node);
             node
         })
         .collect();
-    let top = levels[usize::from(log_leaves)][0];
-    let root = xmss::fold(&param, log_leaves.into(), 0, top, &surrogates);
 
     Ok(Dealt {
-        public: Public {
-            key: PublicKey { root, param },
-            levels,
-            surrogates,
-        },
+        public: Public::build(param, leaves, surrogates, chunks),
         shares: (0..n).map(|index| master.share(index)).collect(),
     })
 }

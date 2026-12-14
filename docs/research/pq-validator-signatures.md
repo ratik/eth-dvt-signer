@@ -399,6 +399,26 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
 8. Measurements of §6.3 on a GCP confidential VM, after the tests on the remote server. The VM
    exists only during the run.
 
+### 5.1 The dealer ceremony, in steps
+
+It follows the import of a key (`src/import`): a public manifest goes through consensus, each
+keyholder gets a sealed share and acknowledges it.
+
+1. Done (`src/pq/dealing.rs`): the dealer's package. The manifest; the public file (the tree and
+   the hash of every 64-leaf chunk of `cpk`), which a receiver checks against the key's root; a
+   share sealed to a keyholder's key of this ceremony with HPKE in PSK mode, the PSK an ML-KEM-768
+   secret.
+2. The state machine: an approved command starts the ceremony (keyholders, dealer, leaves); each
+   keyholder publishes its recipient key; the dealer publishes the manifest; the keyholders
+   acknowledge; with all n acknowledgments the key and its leaf counter (`src/pq/leaves.rs`) are
+   installed.
+3. The actors: the dealer makes the key in its enclave, serves the public file and the chunks over
+   HTTP and sends the sealed shares; a keyholder fetches and checks them, opens and stores its
+   share, and acknowledges.
+4. The dealer's attestation: the manifest digest in `REPORT_DATA`, checked with the existing
+   `Policy` before a keyholder acknowledges.
+5. The preregistration signature by every quorum as the end-to-end test, and `vrf_seed`.
+
 ## 6. Open questions
 
 ### 6.1 Settled on 2026-12-14

@@ -8,6 +8,8 @@
 //! contexts do not combine.
 
 use super::xmss::{Digest, N};
+use bytes::BufMut;
+use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
 use rand_core::CryptoRng;
 use sha3::{
     Shake256,
@@ -153,9 +155,21 @@ pub struct Share {
     from: Vec<Key>,
 }
 
+/// Without the keys.
+impl core::fmt::Debug for Share {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Share({} of {} of {})", self.index, self.t, self.n)
+    }
+}
+
 impl Share {
     pub fn index(&self) -> u8 {
         self.index
+    }
+
+    /// The parties and the threshold of the key: `(n, t)`.
+    pub fn shape(&self) -> (u8, u8) {
+        (self.n, self.t)
     }
 
     /// Whether `quorum` is `t` of the `n` parties and this party is one of them.
@@ -190,6 +204,54 @@ impl Share {
             );
         }
         Some(out)
+    }
+}
+
+/// `index | n | t | k_S for every set without index, in the order of the sets | k_{index,j} |
+/// k_{j,index}`. The sets are not written: `n`, `t` and `index` give them.
+impl Write for Share {
+    fn write(&self, buf: &mut impl BufMut) {
+        buf.put_slice(&[self.index, self.n, self.t]);
+        let keys = self.keys.iter().map(|(_, key)| key);
+        for key in keys.chain(&self.to).chain(&self.from) {
+            buf.put_slice(key);
+        }
+    }
+}
+
+impl EncodeSize for Share {
+    fn encode_size(&self) -> usize {
+        3 + 32 * (self.keys.len() + self.to.len() + self.from.len())
+    }
+}
+
+impl Read for Share {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let [index, n, t] = <[u8; 3]>::read(buf)?;
+        if !(2 <= t && t <= n && n <= MAX_PARTIES && index < n) {
+            return Err(CodecError::Invalid("Share", "index, parties or threshold"));
+        }
+        let mut share = Self {
+            index,
+            n,
+            t,
+            keys: Vec::new(),
+            to: Vec::new(),
+            from: Vec::new(),
+        };
+        // Into `share` at once, so that an error drops, and so zeroizes, what was read.
+        for set in sets(n, t - 1).filter(|set| set & (1 << index) == 0) {
+            share.keys.push((set, Key::read(buf)?));
+        }
+        for _ in 0..n {
+            share.to.push(Key::read(buf)?);
+        }
+        for _ in 0..n {
+            share.from.push(Key::read(buf)?);
+        }
+        Ok(share)
     }
 }
 
