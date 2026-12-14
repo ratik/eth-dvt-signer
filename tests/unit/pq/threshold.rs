@@ -149,3 +149,32 @@ fn five_of_seven_signs() {
         std::fs::write(path, lines.join("\n")).unwrap();
     }
 }
+
+/// A measurement, not a check: makes a key of the default size as the dealer does, `cpk` to a
+/// file, and prints the time and this process's peak memory (Linux).
+/// `cargo test --release --features pq --lib key_generation_at_full_size -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement: minutes, and 1 GB in TMPDIR"]
+fn key_generation_at_full_size() {
+    use std::io::Write as _;
+    let path = std::env::temp_dir().join("pq-bench.cpk");
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    let start = std::time::Instant::now();
+    let mut dealing = Dealing::new(&mut StdRng::seed_from_u64(7), 7, 5, 18).unwrap();
+    while let Some(chunk) = dealing.chunk() {
+        file.write_all(&chunk).unwrap();
+    }
+    file.flush().unwrap();
+    let chunks = start.elapsed();
+    let dealt = dealing.finish();
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let peak = status.lines().find(|line| line.starts_with("VmHWM"));
+    println!(
+        "5 of 7, 2^18 leaves: chunks {chunks:?}, with the tree {:?}; cpk {} bytes, public file {} bytes; {}",
+        start.elapsed(),
+        std::fs::metadata(&path).unwrap().len(),
+        dealt.public.encode_size(),
+        peak.unwrap_or("VmHWM unknown"),
+    );
+    std::fs::remove_file(path).unwrap();
+}

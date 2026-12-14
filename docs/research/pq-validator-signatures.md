@@ -549,6 +549,11 @@ On a GCP confidential VM, after the tests on the remote server:
 
 - Keygen time and memory for 2^18 leaves, 3-of-4 and 5-of-7 (`cpk` is written to disk as it is
   made, not held in memory).
+  Measured outside a TEE on the remote server (2026-12-14, release build, one thread, the ignored
+  test `key_generation_at_full_size`): 5-of-7, 2^18 leaves in 49 minutes, peak memory 15 MB,
+  `cpk` 1,019,215,872 bytes, public file 4.8 MB. The time is the PRF: 35 keys for 5-of-7, six
+  for 3-of-4. Too slow on one thread: split the leaf range over threads before a ceremony of
+  this size.
 - Transfer time of `cpk` to the nodes.
 - Signing on a WAN against the attestation deadline: three round trips, the search for `R`, and
   the repeat of the search by each keyholder.
