@@ -428,9 +428,19 @@ keyholder gets a sealed share and acknowledges it.
      the epochs' channels): a node reads a file of a ceremony from another node in pieces of at
      most 512 KiB, and each read waits 10 s. `main` starts the actor; a test runs a ceremony over
      the simulated network of four whole nodes and signs with the installed key.
-   - Not done: an API to start a ceremony and to see one (the test submits through the
-     executor's client), and `mpc-admin` cannot draft the start for the approvers. Object storage
-     as a second transport, if p2p is slow for a key of 2^18 leaves (to measure, §6.3).
+   - Done: the API. `POST /pq/start` starts a ceremony (protected), and
+     `GET /pq/status/{ceremony_id}` shows one. The approvers' operation is `pq-start`:
+
+     ```sh
+     mpc-admin --nodes ... draft pq-start --output start.json --request \
+       '{"ceremony_id": "approved.pq-1", "participants": ["0x..", ..], "dealer": "0x..", "log_leaves": 18}'
+     ```
+
+     then `sign` and `submit`, as for every protected operation. The threshold is the
+     committee's. A test starts a ceremony this way on four real processes
+     (`cargo test --features test-hooks,pq --test e2e pq::`).
+   - Not done: object storage as a second transport, if p2p is slow for a key of 2^18 leaves (to
+     measure, §6.3).
    - Shortcuts in the done part: key generation runs on the calling task, and `cpk` passes
      through memory whole on the dealer and on each keyholder. Both must go before a key of
      2^18 leaves (about 1 GB) is made.

@@ -299,3 +299,57 @@ fn only_the_start_needs_approvals() {
             .is_err()
     );
 }
+
+/// The approvers' operation `pq-start`: the request gives the command, with the committee's
+/// threshold, and the command says what it does.
+#[test]
+fn the_start_is_drafted_from_its_request() {
+    let (_, config) = ceremony();
+    let keys: Vec<_> = config
+        .participants
+        .iter()
+        .map(crate::admin::format_key)
+        .collect();
+    let request = serde_json::json!({
+        "ceremony_id": config.id.to_string(),
+        "participants": keys,
+        "dealer": crate::admin::format_key(&config.dealer),
+        "log_leaves": config.log_leaves,
+    });
+    let command = crate::admin::command("pq-start", &request).unwrap();
+    let expected = crate::types::Command::Pq(Box::new(Command::Start(config.clone())));
+    assert_eq!(command, expected);
+    assert_eq!(crate::admin::endpoint("pq-start"), Some("/pq/start"));
+    let description = crate::admin::describe(&command);
+    assert!(description.contains("approved.pq-1") && description.contains("3 of 4"));
+
+    let mut bad = request.clone();
+    bad["log_leaves"] = serde_json::json!(256);
+    assert!(crate::admin::command("pq-start", &bad).is_err());
+    bad = request;
+    bad["dealer"] = serde_json::json!("0x00");
+    assert!(crate::admin::command("pq-start", &bad).is_err());
+}
+
+#[test]
+fn the_status_shows_how_far_a_ceremony_is() {
+    let (state, _, config, _) = applied(8);
+    let status = state.get(&config.id).unwrap().status();
+    assert_eq!(status["ceremony_id"], "approved.pq-1");
+    assert_eq!(
+        status["recipients"],
+        serde_json::json!([true, true, true, true])
+    );
+    assert_eq!(
+        status["ready"],
+        serde_json::json!([true, true, false, false])
+    );
+    assert_eq!(status["installed"], false);
+    assert!(status["manifest_digest"].is_string() && status["public_key"].is_null());
+
+    let (state, ..) = applied(10);
+    let status = state.get(&config.id).unwrap().status();
+    assert_eq!(status["installed"], true);
+    assert_eq!(status["leaves_remaining"], 2);
+    assert_eq!(status["public_key"].as_str().unwrap().len(), 2 + 72);
+}

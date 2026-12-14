@@ -56,6 +56,36 @@ pub struct Config {
 }
 
 impl Config {
+    /// A ceremony of `participants` with the committee's threshold (`n - f`).
+    pub fn new(
+        id: CeremonyId,
+        participants: Set<PublicKey>,
+        dealer: PublicKey,
+        log_leaves: u8,
+    ) -> Self {
+        Self {
+            id,
+            threshold: participants.quorum::<Faults>() as u8,
+            participants,
+            dealer,
+            log_leaves,
+        }
+    }
+
+    /// What the approvers of the ceremony's start read before they sign.
+    pub fn describe(&self) -> String {
+        format!(
+            "start the leanXMSS dealer ceremony {}: a new post-quantum validator key of 2^{} \
+             leaves, {} of {} keyholders; node {} makes it and sees the whole key while it \
+             does, so its trusted execution environment is trusted for this key",
+            self.id,
+            self.log_leaves,
+            self.threshold,
+            self.participants.len(),
+            crate::admin::format_key(&self.dealer),
+        )
+    }
+
     /// Whether `committee` can run this ceremony.
     fn check(&self, committee: &Set<PublicKey>) -> Result<(), Refusal> {
         if &self.participants != committee {
@@ -356,6 +386,28 @@ impl Ceremony {
 
     pub fn manifest(&self) -> Option<&Manifest> {
         self.manifest.as_ref()
+    }
+
+    /// The ceremony as the API shows it (`GET /pq/status/{ceremony_id}`).
+    pub fn status(&self) -> serde_json::Value {
+        let config = &self.config;
+        let installed = self.installed();
+        serde_json::json!({
+            "ceremony_id": config.id.to_string(),
+            "number": self.number,
+            "height": self.height,
+            "threshold": config.threshold,
+            "participants": config.participants.iter().map(crate::admin::format_key).collect::<Vec<_>>(),
+            "dealer": crate::admin::format_key(&config.dealer),
+            "log_leaves": config.log_leaves,
+            // By share index: who published its key, and who acknowledged its share.
+            "recipients": self.recipients.iter().map(Option::is_some).collect::<Vec<_>>(),
+            "manifest_digest": self.manifest.as_ref().map(|manifest| format!("0x{}", hex::encode(manifest.digest()))),
+            "ready": (0..self.recipients.len() as u8).map(|index| self.is_ready(index)).collect::<Vec<_>>(),
+            "installed": installed.is_some(),
+            "public_key": installed.map(|(key, _)| format!("0x{}", hex::encode(key.to_bytes()))),
+            "leaves_remaining": installed.map(|(_, leaves)| leaves.remaining()),
+        })
     }
 
     /// The key and its leaf counter, once installed.

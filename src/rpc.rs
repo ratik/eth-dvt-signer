@@ -448,6 +448,10 @@ pub fn router(
             "/eth/registration-policy",
             get(registration_policy).post(set_registration_policy),
         );
+    #[cfg(feature = "pq")]
+    let router = router
+        .route("/pq/start", post(pq_start))
+        .route("/pq/status/{ceremony_id}", get(pq_status));
     #[cfg(feature = "dev-api")]
     let router = router
         .route("/sign", coordinates(post(sign)))
@@ -2170,6 +2174,58 @@ async fn set_registration_policy(
         StatusCode::ACCEPTED,
         Json(serde_json::json!({ "transaction_id": id, "digest": digest })),
     ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// leanXMSS dealer ceremonies (research, `pq`; docs/research/pq-validator-signatures.md)
+
+/// `POST /pq/start`: start a leanXMSS dealer ceremony (protected: the body's `authorization`; the
+/// rest is `ceremony_id`, `participants`, `dealer` and `log_leaves`, as `mpc-admin draft pq-start`
+/// took them). The ceremony then runs by itself; `GET /pq/status/{ceremony_id}` shows it.
+#[cfg(feature = "pq")]
+async fn pq_start(
+    State(api): State<Api>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let mut body: serde_json::Value = json_body(&body, "request")?;
+    let authorization = match body
+        .as_object_mut()
+        .and_then(|object| object.remove("authorization"))
+    {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            serde_json::from_value::<AuthorizationJson>(value)
+                .map_err(|err| (StatusCode::BAD_REQUEST, format!("authorization: {err}")))?,
+        ),
+    };
+    let command = crate::admin::command("pq-start", &body)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    let Command::Pq(start) = &command else {
+        unreachable!("the command of pq-start");
+    };
+    let ceremony = start.ceremony().to_string();
+    let endorsement = authorize(&api, &command, authorization).await?;
+    api.client
+        .submit_pq(start.as_ref().clone(), Some(endorsement))
+        .map_err(unavailable)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "ceremony_id": ceremony })),
+    ))
+}
+
+/// `GET /pq/status/{ceremony_id}`: a leanXMSS dealer ceremony as committed on this node.
+#[cfg(feature = "pq")]
+async fn pq_status(
+    State(api): State<Api>,
+    Path(ceremony_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = parse_id(ceremony_id)?;
+    let ceremony = api.client.pq_ceremony(id.clone()).await;
+    match ceremony.map_err(unavailable)? {
+        Some(ceremony) => Ok(Json(ceremony.status())),
+        None => Err((StatusCode::NOT_FOUND, format!("no leanXMSS ceremony {id}"))),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

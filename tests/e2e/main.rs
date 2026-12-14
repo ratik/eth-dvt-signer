@@ -27,6 +27,8 @@ mod import;
 mod lag;
 mod lifecycle;
 mod limits;
+#[cfg(feature = "pq")]
+mod pq;
 mod readiness;
 mod reconfigure;
 mod recovery;

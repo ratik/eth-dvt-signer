@@ -419,6 +419,11 @@ const SIGN_ENDPOINT: &str = "/api/v1/eth2/sign/{public_key}";
 
 /// The endpoint of `kind` (a template for `sign-exit` and `sign-deposit`).
 pub fn endpoint(kind: &str) -> Option<&'static str> {
+    // Research (`pq`): the start of a leanXMSS dealer ceremony.
+    #[cfg(feature = "pq")]
+    if kind == "pq-start" {
+        return Some("/pq/start");
+    }
     KINDS
         .iter()
         .find(|(name, _)| *name == kind)
@@ -678,6 +683,22 @@ pub fn command(kind: &str, body: &serde_json::Value) -> Result<Command, String> 
                     .map_err(|err| format!("registration policy: {err}"))?;
             let policy = crate::eth::registration::Policy::from_json(&json)?;
             Ok(Command::SetRegistrationPolicy(Box::new(policy)))
+        }
+        #[cfg(feature = "pq")]
+        "pq-start" => {
+            let log_leaves = body["log_leaves"]
+                .as_u64()
+                .and_then(|leaves| u8::try_from(leaves).ok())
+                .ok_or("log_leaves: a number below 256 is required")?;
+            let config = crate::pq::state::Config::new(
+                CeremonyId::new(field(body, "ceremony_id")?.to_string())
+                    .map_err(|err| err.to_string())?,
+                identities(body, "participants")?,
+                parse_key(field(body, "dealer")?)?,
+                log_leaves,
+            );
+            let start = crate::pq::state::Command::Start(config);
+            Ok(Command::Pq(Box::new(start)))
         }
         other => Err(format!(
             "unknown operation {other} (reconfigure, reshare, activate, activate-batch, \
@@ -1037,6 +1058,11 @@ pub fn history_overview(body: &serde_json::Value) -> Result<Vec<String>, String>
 pub fn describe(command: &Command) -> String {
     let validator = |key: &[u8; 48]| format!("0x{}", hex::encode(key));
     match command {
+        #[cfg(feature = "pq")]
+        Command::Pq(command) => match command.as_ref() {
+            crate::pq::state::Command::Start(config) => config.describe(),
+            other => format!("{other:?}"),
+        },
         Command::Reconfigure(change) => format!(
             "replace consensus voter {} with {} (start epoch {})",
             format_key(&change.remove),
