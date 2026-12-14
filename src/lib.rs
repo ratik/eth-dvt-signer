@@ -20,6 +20,9 @@ pub mod gateway;
 pub mod hooks;
 pub mod import;
 pub mod peers;
+/// Threshold leanXMSS: research code, never in a deployment.
+#[cfg(feature = "pq")]
+pub mod pq;
 pub mod readiness;
 pub mod rpc;
 pub mod signer;

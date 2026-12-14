@@ -23,6 +23,9 @@ dev-api = []
 # Fuzzing entry points (`src/fuzzing.rs`) for the `fuzz/` crate and `fuzzing::tests`.
 # Never enable it in a deployment.
 fuzzing = []
+# Post-quantum validator signatures (`src/pq`, docs/research/pq-validator-signatures.md): threshold
+# leanXMSS. Research code, not reviewed: never enable it in a deployment.
+pq = ["dep:sha3"]
 
 [dependencies]
 commonware-actor = "=2026.10.0"
@@ -72,6 +75,8 @@ sha2 = "=0.11.1"
 object_store = { version = "0.14.2", default-features = false, features = ["aws", "gcp", "fs"] }
 unicode-normalization = "=0.1.26"
 zeroize = "=1.9.1"
+# Keccak-256 and SHAKE256 of leanXMSS (`pq`). Already in the tree through commonware.
+sha3 = { version = "=0.11.0", optional = true }
 # Sealed vaults (`vault`, docs/tee.md): items and secrets under a data key that Cloud KMS releases to
 # an attested image; attestation tokens checked by clients (`attestation`). Crates already in the
 # tree through `hpke` and `object_store`.
@@ -134,4 +139,11 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.salsa20]
+opt-level = 3
+
+# A leanXMSS signature tries about 130,000 randomizers, one Keccak permutation each.
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.sha3]
 opt-level = 3

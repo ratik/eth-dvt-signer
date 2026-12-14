@@ -203,8 +203,10 @@ Proposal: a signing scheme per validator key, not a separate PQ mode of the node
 - Threshold leanXMSS with `F_hash`, dealer keygen, partial evaluation, combine.
 - One parameter set (§2.3) behind a version tag in `params`. No generic hash: a changed set in the
   spec is a new tag.
-- Test: every combined signature verifies with `lean_xmss::verify` from leanVM, the code the `pq`
-  branch pins (git dev dependency at a fixed revision).
+- Our own `verify` (the coordinator needs it to reject a bad combination). Tests: it accepts a
+  signature made by `py-lean-pq 0.23.0b3` (a fixture), and `py-lean-pq` accepts ours (a script).
+  `lean_xmss` is not a dependency: it is not on crates.io, and a git dependency would enter the
+  `Cargo.lock` of the measured image.
 - Cluster size: `F_hash` limits us to small clusters. Proposal: support 3-of-4 and 5-of-7, and
   refuse larger PQ ceremonies. BLS keys keep `MAX_PARTICIPANTS = 64`.
 
@@ -378,7 +380,7 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
 ## 5. Order of work
 
 1. Fix the commit-reveal messages and the session limit per leaf (§4.4).
-2. `src/pq`: dealer keygen, partials, combine, test against `lean_xmss::verify` (§2.3).
+2. `src/pq`: dealer keygen, partials, combine, tests against `py-lean-pq` (§4.1).
 3. Measure `cpk` size and keygen time for 3-of-4 and 5-of-7. Choose key lifetime and leaf layout.
 4. Leaf allocation in the state machine and the anchor.
 5. Signing (commit, reveal, open) in the coordinator and keyholder.
@@ -402,7 +404,9 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
 - **Cluster shapes:** 3-of-4 and 5-of-7 only, for now.
 - **Review:** there is no reviewer yet. Items marked [ours] stay marked until one reads them.
 
-### 6.2 Proposed, not decided
+### 6.2 Accepted on 2026-12-14
+
+The proposal in each part below is accepted. The alternatives stay for the record.
 
 #### How PRAWNS maps onto leanXMSS **[ours]**
 
