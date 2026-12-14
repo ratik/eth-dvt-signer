@@ -1,0 +1,500 @@
+# Post-quantum validator signatures: threshold leanXMSS in eth-mpc-signer
+
+Research note, 2026-12-14. Branch `feat/pq-validator-signatures`. Nothing here is built yet.
+
+Sources:
+
+- [ethresear.ch/t/26391](https://ethresear.ch/t/distributed-validator-middlewares-and-post-quantum-signatures/26391),
+  "Distributed validator middlewares and post-quantum signatures" (Obol, 2026-12-10).
+- [ObolNetwork/pqdv](https://github.com/ObolNetwork/pqdv): `docs/prawns.md`, `docs/leansig.md`,
+  `docs/dv-architecture.md`.
+- consensus-specs, branch `pq` at `b4e9a9b` (2026-12-12): `specs/_features/pq/validator.md`,
+  `beacon-chain.md`.
+- `py-lean-pq 0.23.0b3`, the library that branch pins: `crates/lean_xmss` (`lib.rs`, `hash.rs`,
+  `wots.rs` in full, `scheme.rs` and `tree.rs` in part). The leanXMSS specification
+  ([leanXMSS.pdf](https://github.com/leanEthereum/leanVM/releases/download/doc-latest/leanXMSS.pdf),
+  as of 2026-12-14), steps 4 to 9 and the costs. See §2.3.
+
+- PRAWNS: Boneh, Bünz, D., Litchev, Nazirkhanova, "Threshold Hash-Based Signatures from Threshold
+  PRFs", ePrint 2026/2142, version of 2026-09-21. Read in full except the lattice proofs (§4.1, App. A).
+- Kondi, Kumar, ePrint 2026/2194 (see §2.1).
+
+Statements marked **[ours]** are our reasoning, not a source.
+
+## 1. What changes
+
+Ethereum's planned post-quantum validator signature is leanXMSS: a stateful hash-based signature.
+
+- A key is a Merkle tree of one-time keys (leaves). The validator chooses the leaf for each
+  signature. The spec says it MUST NOT sign two different messages at the same leaf. The record of
+  used leaves must survive restarts and move with the key. A key has a limited number of leaves and
+  must rotate when they are used up.
+- If one leaf signs two different messages, anyone can forge a third (Obol estimates about 2^62
+  hashes for a typical pair). This is worse than BLS: reuse gives a forgery, not only a slashing.
+- Partial signatures cannot be added, so BLS threshold signing does not carry over. Kondi-Kumar show
+  that black-box threshold signing of hash-based signatures is insecure. PRAWNS avoids this result
+  by doing the work at key generation.
+- The parameter set moves. The `pq` branch now has one tree of height 32 over Keccak-256 with a
+  1,894 B signature (§2.3). Earlier sets in the last three months: 2,404 B (EIP-8450, two layers),
+  1,556 B, and the Poseidon set of the leanSig crate (2,536 B), which the `pq` branch does not use.
+
+## 2. PRAWNS: what the paper says
+
+- **Context-aware threshold PRF (§2).** `Eval(sk_i, x, ec)` takes an evaluation context. Shares
+  for the same `x` under different contexts cannot be combined. The message is the context. Without
+  it the scheme is insecure (Remark 3: about 1.5t shares over three messages give a signature).
+- **Keygen is a dealer (§3.1).** The dealer runs the threshold PRF keygen, sets the chain starts
+  `x_i = F(msk, (i, 0))`, builds the chains, sets `pk` from the top row, and publishes the
+  combiner's key `cpk[i,j] = y[i,j] XOR F(msk, (i,j))` (top row in the clear). `cpk` holds no
+  secret: the combiner is untrusted. Size: ℓ x (d-1) values per one-time key (Remark 2).
+- **Signing (§3.1).** Party k computes the cut `P(m)` and sends `Eval(sk_k, (i, j_i), m)` for each
+  chain. The combiner unmasks `cpk` and outputs a standard Winternitz signature. Verification does
+  not change. For XMSS (§3.4) the same is done per leaf, `cpk` is linear in the number of leaves,
+  and the combiner builds the Merkle paths from `cpk`.
+- **Honest rule and threshold (§1, Fig. 3).** The only guarantee: an honest party gives shares for
+  at most one message per one-time key. Without coordination between signers, security needs
+  t > (n+f)/2. With n = 3f+1 and t = 2f+1 (our `n - f`) this holds. If signers coordinate so that a
+  key signs only one message, the condition is not needed (§1, end).
+- **Theorem 3.1:** adaptive security of the one-time scheme, if the threshold PRF is adaptively
+  secure, P is collision resistant and cover-free, f is second-preimage resistant on (d-1)-iterates,
+  and H is target collision resistant. XMSS, XMSS-MT and the rest are argued in prose (§3.4), not
+  proven.
+- **Randomizer (Remark 4, §3.4).** With a keyed message hash `P(k', m)` (needed when P is only eTCR,
+  to halve its output), the randomizer must not be chosen by one party or by the combiner: they could
+  bias it. Two ways: a threshold VRF with a proof of correct evaluation (2 rounds), or commit-reveal
+  among the t signers (3 rounds).
+- **Two threshold PRFs:**
+  - `F_hash` (§5): replicated keys. Party i holds `k_S` for every (t-1)-set S without i:
+    C(n-1, t-1) keys (3 for 3-of-4, 15 for 5-of-7, 84 for 7-of-10). Plus pairwise mask keys for
+    context awareness. Adaptively secure in the ROM (Thm. 5.1). Hash only.
+  - `F_lat` (§4): Shamir shares over an LWR PRF. Scales (30-of-40 given as practical). Statically
+    secure only (Poly-LWR). Being Shamir-based, it allows resharing, changing n and t, and proactive
+    refresh with standard protocols (§6).
+- **Eval takes the quorum J** in both constructions (§4). The quorum must be fixed before shares are
+  requested. A share for one quorum does not combine with shares for another.
+- **No robustness (§4).** A party that sends a bad share is not detected. The paper points to
+  leveled homomorphic signatures or a NIZK per share as fixes.
+- **DKG is open (§6).** It needs the one-way function f inside MPC to build `cpk`. "Not impractical
+  for small n" per their ref. [35].
+- **XMSS-MT (§3.4):** a hybrid. When the signers move to the next XMSS tree, an MPC builds that
+  tree's `cpk`, and the used tree's `cpk` is erased. `cpk` is then kept for one tree only.
+
+### 2.1 Kondi-Kumar
+
+"A Black-Box Impossibility Result for Threshold Signing Standard Hash-Based Signatures",
+2026-09-23. Read: §1-2, §5-6. Not read: §3-4 (extractability proofs).
+
+- **Model (Def. 5.1–5.2):** a key generation protocol where every party uses the hash only as a
+  black box, and the output is a public key plus shared signing state. The corrupted set is random
+  and passive. Schemes: W-OTS, W-OTS+ (with checksum), XMSS, SPHINCS+.
+- **Theorem 5.1:** with n = m + k parties (k constant) and m the extraction size (ℓ for W-OTS+,
+  ℓ + h for XMSS), m corruptions forge. Hence no black-box DKG for n > 67 (W-OTS+, w=16) or about
+  n > 87 (XMSS).
+- **Small n (Thm. 6.1, Table 1):** m-1 of m corrupted parties forge with probability > 2^-22 for
+  m = 4 (about 2^32 work), > 2^-28 for m = 3, > 2^-45 for m = 2 (W-OTS+ with w = 16, ℓ1 = 64).
+  This is the number Obol quotes.
+- **Not covered:** a trusted dealer (PRAWNS is named as such a scheme, p. 3, and set aside), MPC
+  that evaluates the hash inside the circuit, leaf reuse. There are no positive constructions.
+- **Target-sum encodings** (leanXMSS) are not treated: the analysis is for W-OTS+ with checksum
+  chains. **[ours]** The argument probably carries over. Unproven.
+
+What it means for us **[ours]**:
+- The attacks need all but one (or all but a constant number) of the parties corrupted, far above
+  our f. The result rules out "cheap" dealerless keygen where each party hashes its own chain parts;
+  it does not threaten a 3-of-4 cluster with one faulty node.
+- A dealer in a TEE is outside the theorem. Its security is the enclave's: the dealer must not leak
+  its hash inputs (chain starts).
+- A dealerless keygen, if we ever build one, must hash inside MPC (the expensive path Obol took).
+
+### 2.2 From Obol (not in the papers)
+
+- Dealerless keygen measured at about 1.11 MB per leaf per operator for 3-of-4. A 3-year key
+  (about 312k leaves) is about 347 GB per operator.
+- In a 3f+1 cluster, f+1 corrupt operators can forge (2 of 4, 3 of 7), not 2f+1 as with BLS
+  (`dv-architecture.md`). **[ours]** Check: with c corrupt parties, two quorums of t with disjoint
+  honest parts exist when 2(t - c) <= n - c, that is c >= 2t - n. For t = 2f+1, n = 3f+1 this is
+  c >= f+1. Our consensus does not help here: f+1 faults also break consensus safety, so two roots
+  can be committed for one leaf. With BLS, f+1 faults give a slashable double vote; with XMSS they
+  give a forgery.
+
+### 2.3 leanXMSS as the `pq` branch has it (read 2026-12-14)
+
+From the code and the specification named in Sources, not from Obol.
+
+| | |
+|---|---|
+| Tree | one tree of height 32, 2^32 leaf indices, one signature each |
+| Hash value | 18 bytes |
+| Hash | `Th(P, A, x)` = first 18 bytes of Keccak-256(`P | A | x`). `P` is an 18-byte public parameter, `A` the 22-byte compressed address of FIPS 205 |
+| One-time key | WOTS+C: 72 chains, positions 0 to 3, target sum 147 |
+| Public key | 36 B: root, then `P` |
+| Message | 36 B: the signing root, then 4 zero bytes |
+| Signature | 1,894 B: leaf index, randomizer `R` (18 B), 72 chain values, 32 path nodes |
+| Verification | 112 Keccak permutations |
+
+- Chain `i` of leaf `e`: `C[i][m+1] = Th(A(CHAIN, e, i, m), C[i][m])`. The leaf is `Th` over the 72
+  chain ends. Tree nodes are `Th` over two children.
+- Digest: `D = Keccak-256(R | P | root | FRAME | M | BE32(e))`. Its first 18 bytes give 72 two-bit
+  digits. `D` is a codeword when the digits sum to 147. The signature opens chain `i` at the
+  position of digit `i`.
+- A digest is a codeword with probability about 2^-17. The reference signer tries `R = R0 + c` for
+  c = 0, 1, ... and takes the least c that works: about 130,000 trials, one permutation each.
+  `R0` is a secret PRF of the message and the leaf. The verifier accepts any `R` that gives a
+  codeword.
+- A single signer derives every secret from one 32-byte seed with SHAKE256. The verifier sees none
+  of this.
+- Pruning (specification, step 8): a key may cover a range of leaves a..b only. A node above no
+  leaf of the range is a surrogate node, a pseudo-random value. Verification does not change. The
+  specification names distributed validators as a user of this: they "compute a key in MPC at a
+  cost per one-time key".
+- Leaf choice (`validator.md`): the validator chooses `leaf_index` and must never sign at one leaf
+  twice. `XMSSLeafCounter`, a plain counter, is "a minimal example". `beacon-chain.md` at this
+  commit has no rule on which leaf a message may use. When the 2^32 leaves are used, "the
+  validator must rotate its key".
+- The text of EIP-8530 at the commit the branch links still says that a leaf is derived from the
+  slot and the message type and that verifiers reject other leaves. The branch code does not do
+  this (Obol: changed 2026-12-05). This can move again.
+- Deposits are not signed. The deposit carries the XMSS public key and a VRF root. Before the
+  deposit the validator preregisters: it signs the binding of its public key to the withdrawal
+  credentials and the VRF root "at a new leaf".
+- VRF tree: depth 32, one leaf per slot, SHAKE256, derived from a 32-byte `vrf_seed` that is
+  independent of the XMSS key. The RANDAO reveal is the slot's secret and its Merkle branch. The
+  VRF root cannot be changed.
+- No selection proofs (aggregators are assigned). No sync committees (EIP-8390).
+- Reference verifier: `lean_xmss::verify` in
+  [leanEthereum/leanVM](https://github.com/leanEthereum/leanVM) `crates/lean_xmss`. It works
+  without std, is MIT or Apache-2.0, and is not on crates.io.
+- Devnets: [ethpandaops/pq-devnets](https://github.com/ethpandaops/pq-devnets) has devnet-0 to
+  devnet-4; the pq-devnet-4 configuration was added 2026-12-12. Which spec commit it runs: not
+  checked.
+
+What it means for us **[ours]**:
+
+- `cpk` per leaf: positions 1 and 2 masked and the ends in clear, 72 x 3 x 18 = 3,888 B.
+- One attestation per epoch is about 82,000 leaves a year at 12-second slots; the other duties add
+  little. 2^18 leaves are about 3 years, and their `cpk` is about 1.02 GB per validator per node.
+- The dealer makes a pruned key over leaves 0 to 2^18 - 1. It has no seed, so the surrogate nodes
+  are random values. The key cannot be extended later: when the leaves are used, the validator needs
+  a new key.
+- A dense counter in the replicated state (§4.3) is the spec's own example, kept in consensus.
+- Grinding is public work for the coordinator: about 130,000 permutations per signature.
+- Keygen work per leaf: 288 PRF points, each one hash per `F_hash` key (6 keys for 3-of-4, 35 for
+  5-of-7), plus 216 chain steps and the leaf. That is about 2,000 hashes per leaf for 3-of-4 and
+  10,000 for 5-of-7: 5 x 10^8 and 2.7 x 10^9 hashes for 2^18 leaves, minutes on one core. Estimate,
+  not measured.
+
+## 3. Mode: per-key scheme, not a node mode
+
+Proposal: a signing scheme per validator key, not a separate PQ mode of the node.
+
+- The fork will have a period where BLS and XMSS validators exist together. One cluster must sign
+  for both. A node-wide mode would need two clusters.
+- `CeremonyConfig` gets a scheme field: `Bls12381` (today) or `LeanXmss { params }`. The keyholder,
+  storage and slashing code branch on the key's scheme.
+- All PQ code is behind a cargo feature `pq`, off by default, until the spec and the parameters are
+  fixed. With the feature off, the build and the wire format stay as they are.
+- PQ transport and PQ consensus identities (ML-KEM, ML-DSA from commonware) are a separate,
+  cluster-wide change. They do not depend on this work and wait for a commonware release.
+
+## 4. New work, by area
+
+### 4.1 Crypto library (`src/pq/`)
+
+- Threshold leanXMSS with `F_hash`, dealer keygen, partial evaluation, combine.
+- One parameter set (§2.3) behind a version tag in `params`. No generic hash: a changed set in the
+  spec is a new tag.
+- Test: every combined signature verifies with `lean_xmss::verify` from leanVM, the code the `pq`
+  branch pins (git dev dependency at a fixed revision).
+- Cluster size: `F_hash` limits us to small clusters. Proposal: support 3-of-4 and 5-of-7, and
+  refuse larger PQ ceremonies. BLS keys keep `MAX_PARTICIPANTS = 64`.
+
+### 4.2 Key generation: dealer in the TEE **[ours]**
+
+PRAWNS keygen is a dealer by design (§2); a DKG is an open problem in the paper. Dealerless MPC
+keygen costs hours and hundreds of GB per key. We already trust the TEE with shares. Proposal: run
+the paper's dealer inside an attested enclave.
+
+- One keyholder enclave is the dealer for a key (chosen by consensus). It draws `msk`, builds the
+  tree and `cpk`, sends each keyholder its PRF keys over an attested channel, publishes the public
+  key and `cpk` hash through consensus, and deletes `msk`.
+- Other keyholders accept their keys only from an enclave whose measurement is the expected one.
+- Cost: local hashing only, seconds to minutes per key (estimate, not measured).
+- What we lose: during keygen one enclave holds the whole key. This is the trust model of a trusted
+  dealer, limited by the TEE. The same applies to Obol's dealer option.
+- Our DKG decision for BLS (Feldman-Desmedt, no dealer) does not change.
+- Decision (2026-12-14): the TEE dealer is the first step, a dealerless keygen (hash inside MPC) is
+  the next one. What keeps that step small:
+  - Both produce the same output: `pk`, `cpk`, and each party's `F_hash` keys. Signing, leaf state
+    and storage do not see how the key was made.
+  - `LeanXmss` parameters carry `keygen: TeeDealer`, shown with the key (as `origin` is today), so an
+    operator always sees which trust model a key has.
+  - A key made by a dealer stays a dealer key. Moving to DKG means a new validator key. The natural
+    moment is the rotation when the leaves run out.
+- What needs a TEE: only the dealer, and only during keygen. Sealing stays optional per node for
+  signing, as with BLS: a plain keyholder holds one party's PRF keys, as it holds one BLS share
+  today. A keyholder checks the dealer's attestation; it need not be sealed itself. A dealer on a
+  plain node is allowed for tests only and is marked `keygen: PlainDealer`: its operator saw the
+  whole key, and its commitments (§4.4, option 3) prove nothing.
+- **[ours]** Optional hardening of the dealer: every keyholder sends a random contribution, and the
+  dealer derives each `k_S` from all of them. A weak RNG in the dealer enclave then does not give
+  weak keys. The dealer still sees `msk`.
+- Size of `cpk`: ℓ x (d-1) masked hash values per leaf (Remark 2), plus the chain ends. With the
+  parameters of §2.3 that is 3,888 B per leaf, about 1.02 GB for 2^18 leaves, per validator
+  **[ours, arithmetic only]**. Options for keeping and moving it: §6.2.
+- The paper's XMSS-MT hybrid (build the next tree's `cpk` when needed) does not apply: the `pq`
+  branch has one tree (§2.3). The dealer makes the whole leaf range at keygen and forgets `msk`.
+
+### 4.3 Leaf allocation in the replicated state **[ours]**
+
+This is where our design is stronger than a middleware.
+
+- The state machine assigns the leaf. The same block that applies the slashing rules to a duty also
+  assigns `(validator, leaf)` from one counter per validator. The spec does not tie a leaf to a duty
+  (§2.3), so there are no regions. All nodes agree on the leaf through consensus.
+- The authorization that a keyholder signs becomes `(validator, root, leaf)`. Two different roots at
+  one leaf cannot be committed.
+- The anchor's marks get the leaf counters. A whole-network rollback is stopped as today.
+- A node restored from a backup syncs the leaf state from consensus. It does not need Obol's
+  two-epoch wait.
+- The VC needs no leaf state. It sends a duty and gets a signature, as with BLS.
+
+### 4.4 Signing
+
+Decision (2026-12-14): ρ comes from commit-reveal now. A threshold VRF can replace it later, when an
+audited post-quantum library exists.
+
+1. Coordinator fixes a quorum J of t keyholders (Eval depends on J, §2).
+2. Commit: each keyholder in J draws `r_i` and sends `c_i = H(r_i, validator, leaf, root, J)`.
+3. Reveal: the coordinator sends all t commitments. Each keyholder then sends `r_i`.
+4. Open: the coordinator sends all t reveals. Each keyholder checks them against the commitments,
+   sets the seed `H(r_1..r_t)`, takes the first counter whose encoding is valid (the target sum),
+   which gives ρ, writes `(leaf, root, ρ)`, and sends `Eval(sk, J, (i, j_i), ec)` for the cut.
+5. Coordinator combines, verifies the signature, returns it.
+
+That is three round trips after the consensus commit. ρ must not be chosen by the coordinator or by
+the consensus leader (Remark 4): a chosen ρ lets it bias the message hash. So ρ cannot simply be
+proposed in a block. With one honest keyholder in J, ρ is unbiased, except by aborts (below).
+
+Keyholder rule: before it sends opening shares, the keyholder writes `(leaf, root, ρ)` durably and
+refuses any other `(root, ρ)` at that leaf. This is the paper's honest rule (one message per
+one-time key), where the message includes ρ: two values of ρ for one root give two cuts, which is
+the same as two messages **[ours]**. A retry with the same `(root, ρ)` and another quorum is
+allowed. With t = 2f+1 > (n+f)/2 this is enough while at most f keyholders are faulty. The rule does
+not depend on how ρ was made.
+
+Failures **[ours]**:
+- A session that stops before any keyholder opens (step 4) leaves the leaf unused. A new session
+  gives a new ρ. A party that sees the reveals and then stops the session gets one more draw of ρ,
+  so each stopped session costs about one bit of the randomizer's security. The keyholder limits the
+  commit sessions per leaf (a small constant) and then refuses the leaf.
+- A bad opening share does not lose the leaf. The coordinator asks another quorum J' to open the
+  same `(root, ρ)`, which the keyholder rule allows. With at most f faulty keyholders, a quorum of
+  t = n - f honest ones exists. A keyholder outside J did not see the commit-reveal, so it needs
+  proof that ρ is honest: commitments and reveals are signed by the keyholders, and a reveal's
+  signature covers the set of t commitments. The signed transcript goes with the open request.
+- The leaf is lost only if more than f keyholders fail after the first opening. The coordinator
+  then asks consensus for a new leaf for the same root. The slashing rules see the same root, so
+  this is a retry, not a second vote.
+
+#### Finding the keyholder that sent a bad share
+
+How serious it is **[ours]**: a bad opening share is a liveness fault only. It gives the attacker no
+key material: the honest shares are for the recorded cut, which becomes public anyway. The key is
+not compromised, so a bad share is no reason to generate a new key. A new key means a new validator
+key on chain, and a rule "bad share, new key" would let one faulty node force a rotation. The
+response is the one for a faulty node: mark it, leave it out of quorums, replace it (§4.6). A new key
+is needed only when the key itself is in doubt: more than f keyholders faulty, or two cuts opened
+at one leaf.
+
+The cost can also be removed for small clusters: a keyholder may send, in one message, its shares
+for every quorum it belongs to (3 for 3-of-4, 15 for 5-of-7, each ℓ hash values). The paper's
+security game counts shares per point and context, whatever the quorum (§4), and the value at that
+point is public after signing. The combiner then tries the quorums locally: no second round, and
+the quorums that fail name the faulty keyholder at once.
+
+The paper's PRFs are not robust (§2): the combiner sees only that the signature fails. Options,
+cheapest first. All except the NIZK are **[ours]** and unproven.
+
+1. **Exclusion.** The retry above already narrows it: if J fails and J' succeeds, the fault is in
+   J \ J'. For 3-of-4 that is one keyholder. This is a suspicion (the coordinator may also lie), kept
+   as a per-keyholder counter and a metric. No new cryptography. First version.
+2. **Signed shares.** Every share is signed by the keyholder's identity key (the Ed25519 key every
+   node has, sealed or plain). This needs no TEE. A
+   share then is evidence that can be shown to others. Needed by options 3 and 4.
+3. **Dispute opening against dealer commitments.** At keygen the dealer also publishes, per leaf, a
+   Merkle root over `H(F(k_S, x))` for every key `k_S` and position x. This costs one root per leaf
+   and is free for a TEE dealer (inside MPC it would mean more hashing). When a combination fails,
+   each keyholder of J opens its share into the per-key values `F(k_S, x)` for the cut. Each value
+   is checked against the commitment. A value that does not match, under the keyholder's signature,
+   proves the fault of that keyholder to anyone. The valid values also give the signature without
+   the masks, so the dispute completes the signing. The values are opened only for the recorded
+   `(leaf, root, ρ)`, so the context masks are not needed for them (to prove).
+4. **Dispute opening without commitments.** The same opening, checked by the other holders of each
+   key (`k_S` has n-t+1 holders, a pairwise mask key has two). A mismatch blames a pair, not one
+   keyholder. Weaker than 3; useful only for a key without dealer commitments.
+5. **NIZK per share** (the paper's suggestion, §4): a hash-based proof that the share is computed
+   from committed keys. Individual blame with no dispute round, but it needs a STARK prover inside
+   the signing path and an audited library. Not planned.
+6. **Leveled homomorphic signatures** (paper, §4): only for `F_lat`.
+
+Decision (2026-12-14): we do not identify the keyholder for now. The first version only signs past
+a bad share (another quorum, or shares for all quorums). Options 1-6 stay here for later. Known
+cost: the commitments of option 3 cannot be added to an existing key, so a key made now can only
+get options 1, 2 and 4.
+
+Room for a threshold VRF, without building it now:
+- ρ is in the signature and the verifier does not care how it was made. The change does not touch
+  the validator public key, `cpk`, the PRF keys, the keyholder rule, or the leaf state.
+- `LeanXmss` parameters carry `randomizer: CommitReveal`, and the signing messages carry the same
+  tag. A VRF is a new value of this enum, changed per key through consensus (as a share generation
+  is today), plus a ceremony that deals VRF key shares. No trait or plug-in layer until a second
+  variant exists.
+- With a VRF, steps 2-3 become one round, and a bad ρ share is caught by its proof.
+
+### 4.5 Duties and API
+
+- Types from the consensus-specs `pq` branch. That branch removes selection proofs. VRF outputs
+  (RANDAO) come from a separate shake256 tree whose secrets every keyholder can compute: not a
+  threshold operation.
+- The Web3Signer API has no PQ types yet. We add them behind `pq` and follow any upstream proposal.
+- Unlike Obol's design, the VC needs no new endpoint: leaf choice is ours (§4.3).
+
+### 4.6 Lifecycle
+
+- Key rotation when the leaves run out: a new keygen and a new validator key.
+- Resharing (R1) and refresh: possible with `F_lat` (Shamir, §6), not with `F_hash`.
+- Replacing a lost keyholder (R2) with `F_hash` **[ours]**: party i's keys are the `k_S` with
+  i ∉ S, and each is held by n-t+1 parties; its pairwise mask keys are held by the other party of
+  each pair. So the remaining enclaves can give the new node all of node i's keys over attested
+  channels. The old node's copy cannot be revoked: the same as R2 without refresh.
+- Import of an existing XMSS key: the dealer path with the key given as input.
+
+### 4.7 Transport
+
+Keygen sends PRF keys between nodes. Today the p2p channel uses X25519. Traffic recorded now could
+be decrypted later. PQ keygen needs a PQ key exchange (commonware ML-KEM, not released yet). Until
+then, encrypt the key transfer inside the attested channel with ML-KEM ourselves, or wait.
+
+## 5. Order of work
+
+1. Fix the commit-reveal messages and the session limit per leaf (§4.4).
+2. `src/pq`: dealer keygen, partials, combine, test against `lean_xmss::verify` (§2.3).
+3. Measure `cpk` size and keygen time for 3-of-4 and 5-of-7. Choose key lifetime and leaf layout.
+4. Leaf allocation in the state machine and the anchor.
+5. Signing (commit, reveal, open) in the coordinator and keyholder.
+6. PQ duty types and Web3Signer endpoints.
+7. Devnet: a pq-devnet that runs the same `py-lean-pq` version. Tests run on the remote server, as
+   for every run.
+8. Measurements of §6.3 on a GCP confidential VM, after the tests on the remote server. The VM
+   exists only during the run.
+
+## 6. Open questions
+
+### 6.1 Settled on 2026-12-14
+
+- **Parameter set and verifier:** §2.3.
+- **Leaf layout:** a dense counter in the replicated state. A key covers leaves 0 to 2^18 - 1 by
+  default; the number of leaves is a parameter of the ceremony. The first leaf signs the
+  preregistration.
+- **Key delivery:** ML-KEM-768 together with X25519. `aws_lc_rs::kem::ML_KEM_768` is in the pinned
+  `aws-lc-rs 1.19.0` (checked in its source). The recipient's KEM key is signed by its identity
+  key. The attestation signatures themselves (ECDSA, RSA) are not post-quantum; we cannot fix that.
+- **Cluster shapes:** 3-of-4 and 5-of-7 only, for now.
+- **Review:** there is no reviewer yet. Items marked [ours] stay marked until one reads them.
+
+### 6.2 Proposed, not decided
+
+#### How PRAWNS maps onto leanXMSS **[ours]**
+
+A single signer derives everything from one seed. The verifier never sees the seed, so each
+derivation can be replaced. This table is our own specification and needs the review.
+
+| What | Reference signer | Proposal | Alternative |
+|---|---|---|---|
+| Chain start, position 0 | SHAKE256 of the seed | `F(msk, (e, i, 0))` | none |
+| Positions 1 and 2 | recomputed from the start | `cpk[e][i][m] = C[i][m] XOR F(msk, (e, i, m))` | none |
+| Position 3, the chain end | recomputed | in clear in `cpk` (the paper's top row) | masked too: same size, no gain |
+| Hash inside `F_hash` | not present | SHAKE256 of `tag, k_S, e, i, m` with our own tag. The scheme keeps Keccak-256 for public values and SHAKE256 for secrets; we do the same | BLAKE3: faster, but a second hash assumption, and keygen time is minutes either way |
+| Context of a share | not present | the 32-byte digest `D`: it binds `R`, `P`, root, message and leaf | the same fields unhashed |
+| `P` | from the seed | 18 random bytes from the dealer | none |
+| Surrogate nodes | SHAKE256 of the seed | random values from the dealer | none |
+| `R0` | secret PRF of message and leaf | from commit-reveal (§4.4) | threshold VRF, later |
+| `R` | `R0 + c`, least c | the same rule. A keyholder repeats the search (about 130,000 hashes) and refuses an `R` that is not the least | accept any codeword: the coordinator then chooses among about 2^15 values of `R` |
+
+Three rows carry a real choice: the hash inside `F_hash`, the context, and the least-c rule.
+
+#### `cpk`: keeping and moving it
+
+`cpk` is not secret: positions 1 and 2 are masked and the ends are public. No option needs
+encryption.
+
+| | How | For | Against |
+|---|---|---|---|
+| A (proposal) | Every node keeps the whole `cpk` in one flat file; the record of leaf `e` is at offset `e` x 3,888. The dealer serves it in chunks over plain HTTP. A Merkle root over the chunks is in the ceremony record. | No new service. Signing reads one record from the local disk. A node repairs a bad chunk from any peer. | About 1 GB per validator on every node |
+| B | A bucket in object storage; nodes fetch records when they sign | Nodes keep little | A new dependency in the signing path: no bucket, no signature |
+| C | Small messages over the p2p channels | No HTTP | Slow, and it loads the channels that consensus uses |
+
+- A receiver can check: each chunk against the root, and the ends against the leaf, the tree and
+  `pk`.
+- A receiver cannot check the masked values. A wrong one gives an invalid signature at that leaf: a
+  missed duty, not a forgery.
+- End-to-end check: the ceremony ends with the preregistration signature, which the validator needs
+  anyway. Every quorum opens it (the same `(root, R)` at the same leaf, which the keyholder rule
+  allows): 4 quorums for 3-of-4, 21 for 5-of-7. This tests every keyholder's keys once.
+
+#### Dealer ceremony
+
+Proposal, the least new machinery:
+
+1. The config is a `CeremonyConfig` with `scheme: LeanXmss`, a `dealer` (one of the participants)
+   and the number of leaves. The approvers approve it as they approve a BLS ceremony today. Naming
+   the dealer is a trust decision, so people make it, not consensus.
+2. The dealer is that node, and it runs keygen inside its enclave. It must be a TEE node. The other
+   keyholders need not be.
+3. Each keyholder sends the dealer a fresh ML-KEM and X25519 public key, signed by its identity key.
+4. The dealer makes the key and one record: `pk`, the VRF root, the `cpk` chunk root, the hashes of
+   the recipients' keys and the ceremony id. Its attestation carries the hash of the record in
+   `REPORT_DATA`.
+5. Each keyholder verifies the attestation with the existing `Policy`, fetches and checks `cpk`,
+   decrypts its `F_hash` keys and signs an acknowledgment.
+6. The key is installed when all n acknowledgments are in the state and the preregistration
+   signature verifies. Otherwise the ceremony is aborted. `msk` was never stored, so a new ceremony
+   makes a new key. This is strict, as the BLS DKG is.
+7. The dealer erases `msk` and the other keyholders' keys and keeps its own.
+
+Alternative: a separate dealer VM from a dealer-only image. It has a smaller trusted base and no
+long-lived state, but it needs a new image, a new measurement in the policy and its own deployment.
+The output is the same, so it can come later without a change to the keys.
+
+Known limit of both: during the ceremony the dealer's TEE is trusted fully. If it is broken then,
+the whole key is lost and nobody sees it.
+
+#### VRF seed
+
+The deposit needs a VRF root, and the root cannot be changed (§2.3), so keygen must make it.
+
+- Proposal: the dealer makes `vrf_seed` and sends it to every keyholder with its keys. Each node
+  can then make the validator's RANDAO reveals alone. One corrupt node learns the reveals early. It
+  cannot forge a signature or cause a slashing. Obol takes the same position.
+- Alternative: a threshold VRF tree. It needs 2^32 leaves of the PRAWNS kind or MPC. Too large.
+- The tree has 2^32 leaves. Building the root is about 2^33 SHAKE256 calls, about an hour of CPU by
+  Obol's estimate. Which levels a node stores: to decide when it is built.
+
+### 6.3 To measure, after a first version exists
+
+On a GCP confidential VM, after the tests on the remote server:
+
+- Keygen time and memory for 2^18 leaves, 3-of-4 and 5-of-7 (`cpk` is written to disk as it is
+  made, not held in memory).
+- Transfer time of `cpk` to the nodes.
+- Signing on a WAN against the attestation deadline: three round trips, the search for `R`, and
+  the repeat of the search by each keyholder.
+
+### 6.4 Later
+
+- Web3Signer or beacon-API types for PQ duties.
+- Import of an existing XMSS key through the dealer path.
+- Dealerless keygen (hash inside MPC), a threshold VRF for `R0`, identification of a faulty
+  keyholder.
+- A separate dealer image.
+- `F_lat` instead of `F_hash` for larger clusters and resharing.
