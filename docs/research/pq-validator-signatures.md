@@ -415,9 +415,20 @@ keyholder gets a sealed share and acknowledges it.
    stands. Each keyholder acknowledges the manifest, signed. With all n acknowledgments the key is
    installed with its leaf counter. Not there yet: a deadline or an abort (a ceremony that stops
    stays unfinished, and its id is spent), and any use of the installed key by duties.
-3. The actors: the dealer makes the key in its enclave, serves the public file and the chunks over
-   HTTP and sends the sealed shares; a keyholder fetches and checks them, opens and stores its
-   share, and acknowledges.
+3. The actors, in two parts.
+   - Done (`src/pq/node.rs`): what a node does when the ceremony changes in the committed state.
+     A keyholder makes and publishes its key; the dealer makes the threshold key, writes the
+     public file, `cpk` and the sealed shares, and publishes the manifest; a keyholder fetches the
+     public file and `cpk` from a source, checks them against the manifest, opens its share,
+     stores it (sealed with the vault's cipher, if there is one) and acknowledges. A test runs a
+     whole ceremony of four nodes against the state machine and signs with the installed key.
+   - Not done: the link to the engine (the executor tells the node about ceremonies, the node
+     submits its commands) and the transport behind the source. The p2p channels above the fixed
+     ones belong to the consensus epochs, and a p2p message is at most 1 MiB, so the transport
+     needs a decision: messages on the DKG channel, or HTTP between nodes.
+   - Shortcuts in the done part: key generation runs on the calling task, and `cpk` passes
+     through memory whole on the dealer and on each keyholder. Both must go before a key of
+     2^18 leaves (about 1 GB) is made.
 4. The dealer's attestation: the manifest digest in `REPORT_DATA`, checked with the existing
    `Policy` before a keyholder acknowledges.
 5. The preregistration signature by every quorum as the end-to-end test, and `vrf_seed`.

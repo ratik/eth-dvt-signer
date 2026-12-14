@@ -344,6 +344,16 @@ impl Ceremony {
         self.recipients.iter().map(Option::as_ref).collect()
     }
 
+    /// The key of the keyholder `index`, once it is in the state.
+    pub fn recipient(&self, index: u8) -> Option<&RecipientPublic> {
+        self.recipients.get(usize::from(index))?.as_ref()
+    }
+
+    /// Whether the keyholder `index` acknowledged.
+    pub fn is_ready(&self, index: u8) -> bool {
+        self.ready & (1 << index) != 0
+    }
+
     pub fn manifest(&self) -> Option<&Manifest> {
         self.manifest.as_ref()
     }
@@ -353,7 +363,7 @@ impl Ceremony {
         Some((self.manifest.as_ref()?.key, self.leaves.as_ref()?))
     }
 
-    fn recipient(&mut self, recipient: &Recipient) -> Outcome {
+    fn publish(&mut self, recipient: &Recipient) -> Outcome {
         let index = self
             .config
             .index_of(&recipient.participant)
@@ -541,7 +551,7 @@ impl State {
             .ok_or(Refusal::Unknown)?;
         match command {
             Command::Start(_) => unreachable!("handled above"),
-            Command::Recipient(recipient) => ceremony.recipient(recipient),
+            Command::Recipient(recipient) => ceremony.publish(recipient),
             Command::Manifest(signed) => ceremony.deal(signed),
             Command::Ready(ready) => ceremony.ready(ready),
         }

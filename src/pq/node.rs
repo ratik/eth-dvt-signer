@@ -1,0 +1,317 @@
+//! One node's side of a dealer ceremony: what it does when the ceremony changes in the committed
+//! state ([`Node::advance`]), and the files and the share it keeps.
+//!
+//! - A keyholder makes its key for the ceremony and publishes it.
+//! - The dealer, once every key is published, makes the threshold key, writes the public file,
+//!   `cpk` and one sealed share per keyholder, and publishes the manifest.
+//! - A keyholder, once the manifest is committed, fetches the public file and `cpk` from a
+//!   [`Source`] and checks them against the manifest, opens and stores its share, and
+//!   acknowledges.
+//!
+//! A keyholder's key for a ceremony lives in memory only. A node that restarts during a ceremony
+//! cannot finish it ([`Error::Lost`]): the ceremony is run again.
+//!
+//! Not here: the link to the engine and the transport behind [`Source`]
+//! (docs/research/pq-validator-signatures.md, §5.1).
+
+use super::{
+    dealing::{self, Manifest, Member, RecipientKey, Sealed},
+    keyholder::Keyholder,
+    state::{Ceremony, Command, Ready, Recipient, SignedManifest},
+    threshold::{self, Public, RECORD_LEN},
+    tprf::Share,
+};
+use crate::{dkg::CeremonyId, vault::Cipher};
+use commonware_codec::{Copying, DecodeExt as _, Encode as _};
+use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+use commonware_runtime::{Blob as _, Storage};
+use commonware_utils::ordered::Quorum as _;
+use rand_core::CryptoRng;
+use std::{collections::BTreeMap, future::Future};
+use zeroize::Zeroizing;
+
+/// Where a keyholder gets the dealer's files. `None`: not there (yet).
+pub trait Source {
+    /// The encoded public file.
+    fn public(&self, ceremony: &CeremonyId) -> impl Future<Output = Option<Vec<u8>>>;
+    /// Chunk `index` of `cpk`.
+    fn chunk(&self, ceremony: &CeremonyId, index: usize) -> impl Future<Output = Option<Vec<u8>>>;
+    /// The encoded sealed share of the keyholder `index`.
+    fn sealed(&self, ceremony: &CeremonyId, index: u8) -> impl Future<Output = Option<Vec<u8>>>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("this node has no key for the ceremony: it restarted, or the published key is not its")]
+    Lost,
+    #[error("the dealer's {0} is not available")]
+    Missing(&'static str),
+    #[error("the dealer's {0} does not match the manifest")]
+    Dealer(&'static str),
+    #[error("the stored share cannot be read")]
+    Share,
+    #[error(transparent)]
+    Dealing(#[from] dealing::Error),
+    #[error("key generation: {0}")]
+    Deal(#[from] std::io::Error),
+    #[error("storage: {0}")]
+    Storage(#[from] commonware_runtime::Error),
+}
+
+pub struct Node<E: Storage> {
+    context: E,
+    /// The partition of the files; `<partition>-openings` holds the keyholders' records.
+    partition: String,
+    signer: PrivateKey,
+    /// The vault's cipher: with one, the share is sealed at rest.
+    cipher: Option<Cipher>,
+    /// This node's key for each ceremony it takes part in.
+    keys: BTreeMap<CeremonyId, RecipientKey>,
+    /// The manifests this node dealt.
+    dealt: BTreeMap<CeremonyId, SignedManifest>,
+}
+
+fn name(ceremony: &CeremonyId, suffix: &str) -> Vec<u8> {
+    format!("{ceremony}.{suffix}").into_bytes()
+}
+
+impl<E: Storage> Node<E> {
+    pub fn new(context: E, partition: String, signer: PrivateKey, cipher: Option<Cipher>) -> Self {
+        Self {
+            context,
+            partition,
+            signer,
+            cipher,
+            keys: BTreeMap::new(),
+            dealt: BTreeMap::new(),
+        }
+    }
+
+    async fn put(&self, name: &[u8], bytes: Vec<u8>) -> Result<(), Error> {
+        let (blob, _) = self.context.open(&self.partition, name).await?;
+        blob.resize(bytes.len() as u64).await?;
+        blob.write_at(0, bytes, Default::default()).await?;
+        blob.sync().await?;
+        Ok(())
+    }
+
+    /// The `len` bytes at `offset` of a file, or all of it. `None` if they are not there.
+    async fn get(&self, name: &[u8], range: Option<(u64, usize)>) -> Option<Vec<u8>> {
+        let (blob, size) = self.context.open(&self.partition, name).await.ok()?;
+        let (offset, len) = range.unwrap_or((0, size as usize));
+        if size == 0 || offset + len as u64 > size {
+            return None;
+        }
+        let read = blob.read_at(offset, len, Default::default()).await.ok()?;
+        Some(read.coalesce().as_ref().to_vec())
+    }
+
+    /// What this node submits next for `ceremony`, as committed: at most one command, and the
+    /// same one again until the state shows it. `source` is where the dealer's files are; the
+    /// dealer itself reads its own.
+    ///
+    /// shortcut: key generation runs on the calling task and `cpk` passes through memory whole
+    /// (about 4 KB a leaf), on the dealer and on each keyholder; stream it and move key
+    /// generation to a thread when it is measured on real sizes.
+    pub async fn advance(
+        &mut self,
+        ceremony: &Ceremony,
+        source: &impl Source,
+        rng: &mut impl CryptoRng,
+    ) -> Result<Option<Command>, Error> {
+        let config = &ceremony.config;
+        let id = &config.id;
+        let me = self.signer.public_key();
+        let Some(index) = config.participants.index(&me) else {
+            return Ok(None);
+        };
+        let index = index.get() as u8;
+        if ceremony.installed().is_some() {
+            return Ok(None);
+        }
+
+        match (ceremony.recipient(index), self.keys.get(id)) {
+            (None, None) => {
+                self.keys.insert(id.clone(), RecipientKey::generate()?);
+            }
+            (None, Some(_)) => {}
+            (Some(published), Some(key)) if published == key.public() => {}
+            (Some(_), _) => return Err(Error::Lost),
+        }
+        let key = &self.keys[id];
+        if ceremony.recipient(index).is_none() {
+            let recipient = Recipient::sign(&self.signer, config, key.public().clone());
+            return Ok(Some(Command::Recipient(recipient)));
+        }
+
+        let is_dealer = config.dealer == me;
+        let Some(manifest) = ceremony.manifest() else {
+            let recipients = ceremony.recipients();
+            let (true, Some(recipients)) = (is_dealer, recipients) else {
+                return Ok(None);
+            };
+            if let Some(signed) = self.dealt.get(id) {
+                return Ok(Some(Command::Manifest(signed.clone())));
+            }
+            let mut cpk = Vec::new();
+            let shape = (config.participants.len() as u8, config.threshold);
+            let dealt = threshold::deal(rng, shape.0, shape.1, config.log_leaves, &mut cpk)?;
+            let members = config.participants.iter().zip(&recipients);
+            let members = members
+                .map(|(identity, key)| Member {
+                    identity: identity.clone(),
+                    recipient: key.digest(),
+                })
+                .collect();
+            let manifest = Manifest::new(id.clone(), config.threshold, members, &dealt.public);
+            for (share, recipient) in dealt.shares.iter().zip(recipients) {
+                let sealed = dealing::seal(share, &manifest, recipient)?;
+                let name = name(id, &format!("sealed.{}", share.index()));
+                self.put(&name, sealed.encode().to_vec()).await?;
+            }
+            self.put(&name(id, "public"), dealt.public.encode().to_vec())
+                .await?;
+            self.put(&name(id, "cpk"), cpk).await?;
+            let signed = SignedManifest::sign(&self.signer, manifest);
+            self.dealt.insert(id.clone(), signed.clone());
+            return Ok(Some(Command::Manifest(signed)));
+        };
+
+        if ceremony.is_ready(index) {
+            return Ok(None);
+        }
+        if self.get(&name(id, "share"), None).await.is_none() {
+            let sealed = if is_dealer {
+                self.sealed(id, index).await
+            } else {
+                self.fetch(manifest, source).await?;
+                source.sealed(id, index).await
+            };
+            let sealed = sealed.ok_or(Error::Missing("sealed share"))?;
+            let sealed = Sealed::decode(Copying(&sealed)).map_err(|_| Error::Dealer("share"))?;
+            let share = dealing::open(&sealed, manifest, index, key)?;
+            let plaintext = Zeroizing::new(share.encode().to_vec());
+            let stored = match &self.cipher {
+                Some(cipher) => cipher.seal(&self.share_aad(id), &plaintext),
+                None => plaintext.to_vec(),
+            };
+            self.put(&name(id, "share"), stored).await?;
+        }
+        Ok(Some(Command::Ready(Ready::sign(&self.signer, manifest))))
+    }
+
+    /// Fetches the public file and `cpk` from `source`, checks them against `manifest` and
+    /// stores them.
+    async fn fetch(&self, manifest: &Manifest, source: &impl Source) -> Result<(), Error> {
+        let id = &manifest.ceremony;
+        let bytes = source.public(id).await;
+        let bytes = bytes.ok_or(Error::Missing("public file"))?;
+        let public = Public::decode(Copying(&bytes)).map_err(|_| Error::Dealer("public file"))?;
+        if !manifest.describes(&public) {
+            return Err(Error::Dealer("public file"));
+        }
+        let mut cpk = Vec::with_capacity(public.leaves() as usize * RECORD_LEN);
+        for index in 0..public.chunks() {
+            let chunk = source.chunk(id, index).await;
+            let chunk = chunk.ok_or(Error::Missing("cpk"))?;
+            if !public.is_chunk(index, &chunk) {
+                return Err(Error::Dealer("cpk"));
+            }
+            cpk.extend_from_slice(&chunk);
+        }
+        self.put(&name(id, "cpk"), cpk).await?;
+        self.put(&name(id, "public"), bytes).await
+    }
+
+    fn share_aad(&self, ceremony: &CeremonyId) -> Vec<u8> {
+        format!("{}/{ceremony}.share", self.partition).into_bytes()
+    }
+
+    /// This node as a keyholder of the installed key of `ceremony`. `None` if the key is not
+    /// installed or this node has no share of it.
+    pub async fn keyholder(
+        &self,
+        ceremony: &Ceremony,
+    ) -> Result<Option<Keyholder<E::Blob>>, Error> {
+        let Some((key, _)) = ceremony.installed() else {
+            return Ok(None);
+        };
+        let id = &ceremony.config.id;
+        let Some(stored) = self.get(&name(id, "share"), None).await else {
+            return Ok(None);
+        };
+        let plaintext = match &self.cipher {
+            Some(cipher) => cipher
+                .open(&self.share_aad(id), &stored)
+                .ok_or(Error::Share)?,
+            None => Zeroizing::new(stored),
+        };
+        let share = Share::decode(Copying(&plaintext)).map_err(|_| Error::Share)?;
+        let partition = format!("{}-openings", self.partition);
+        Ok(Some(
+            Keyholder::init(&self.context, &partition, key, share)
+                .await
+                .map_err(|error| match error {
+                    super::keyholder::Error::Storage(error) => Error::Storage(error),
+                    _ => Error::Share,
+                })?,
+        ))
+    }
+
+    /// The public file of `ceremony`, as this node stored it: what a combiner signs with.
+    pub async fn public_file(&self, ceremony: &CeremonyId) -> Option<Public> {
+        let bytes = self.get(&name(ceremony, "public"), None).await?;
+        Public::decode(Copying(&bytes)).ok()
+    }
+
+    /// The record of `leaf` in this node's copy of `cpk`.
+    pub async fn record(&self, ceremony: &CeremonyId, leaf: u32) -> Option<Box<[u8; RECORD_LEN]>> {
+        let offset = u64::from(leaf) * RECORD_LEN as u64;
+        let bytes = self
+            .get(&name(ceremony, "cpk"), Some((offset, RECORD_LEN)))
+            .await?;
+        Some(Box::new(bytes.try_into().ok()?))
+    }
+}
+
+/// A node serves what it stored: the dealer everything, a keyholder the public file and `cpk`.
+impl<E: Storage> Source for Node<E> {
+    async fn public(&self, ceremony: &CeremonyId) -> Option<Vec<u8>> {
+        self.get(&name(ceremony, "public"), None).await
+    }
+
+    async fn chunk(&self, ceremony: &CeremonyId, index: usize) -> Option<Vec<u8>> {
+        let public = self.public_file(ceremony).await?;
+        let first = index.checked_mul(threshold::CHUNK_LEAVES)?;
+        let leaves = (public.leaves() as usize).checked_sub(first)?;
+        let len = leaves.min(threshold::CHUNK_LEAVES) * RECORD_LEN;
+        let range = ((first * RECORD_LEN) as u64, len);
+        self.get(&name(ceremony, "cpk"), Some(range)).await
+    }
+
+    async fn sealed(&self, ceremony: &CeremonyId, index: u8) -> Option<Vec<u8>> {
+        self.get(&name(ceremony, &format!("sealed.{index}")), None)
+            .await
+    }
+}
+
+/// No source: for the dealer, which reads its own files.
+pub struct Nowhere;
+
+impl Source for Nowhere {
+    async fn public(&self, _: &CeremonyId) -> Option<Vec<u8>> {
+        None
+    }
+
+    async fn chunk(&self, _: &CeremonyId, _: usize) -> Option<Vec<u8>> {
+        None
+    }
+
+    async fn sealed(&self, _: &CeremonyId, _: u8) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/pq/node.rs"]
+mod tests;
