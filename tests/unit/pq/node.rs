@@ -13,22 +13,22 @@ const MESSAGE: xmss::Message = [0x42; xmss::MESSAGE_LEN];
 
 type TestNode = Node<deterministic::Context>;
 
-/// A source that serves the dealer's files with one byte of chunk 0 changed.
+/// A source that serves the dealer's files with one byte of each chunk of `cpk` changed.
 struct Tampered<'a>(&'a TestNode);
 
 impl Source for Tampered<'_> {
-    async fn public(&self, ceremony: &CeremonyId) -> Option<Vec<u8>> {
-        self.0.public(ceremony).await
-    }
-
-    async fn chunk(&self, ceremony: &CeremonyId, index: usize) -> Option<Vec<u8>> {
-        let mut chunk = self.0.chunk(ceremony, index).await?;
-        chunk[0] ^= 1;
-        Some(chunk)
-    }
-
-    async fn sealed(&self, ceremony: &CeremonyId, index: u8) -> Option<Vec<u8>> {
-        self.0.sealed(ceremony, index).await
+    async fn read(
+        &self,
+        ceremony: &CeremonyId,
+        file: File,
+        offset: u64,
+        len: u32,
+    ) -> Option<Vec<u8>> {
+        let mut bytes = self.0.read(ceremony, file, offset, len).await?;
+        if file == File::Cpk {
+            bytes[0] ^= 1;
+        }
+        Some(bytes)
     }
 }
 

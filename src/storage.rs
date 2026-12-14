@@ -692,6 +692,10 @@ pub struct Applied {
     pub reconfigured: Option<EpochRecord>,
     /// The builder registration policy the block set, if it set one (the last, if several).
     pub registration_policy: Option<RegistrationPolicy>,
+    /// The leanXMSS dealer ceremonies as the block's commands left them, in order (one that
+    /// several commands changed is here several times).
+    #[cfg(feature = "pq")]
+    pub pq: Vec<crate::pq::state::Ceremony>,
 }
 
 /// In-memory replicated state mirrored to disk.
@@ -925,6 +929,12 @@ impl<E: Context> Store<E> {
             pq,
             height,
         })
+    }
+
+    /// Every threshold leanXMSS dealer ceremony, as committed.
+    #[cfg(feature = "pq")]
+    pub fn pq_ceremonies(&self) -> impl Iterator<Item = &crate::pq::state::Ceremony> {
+        self.pq.iter()
     }
 
     /// The threshold leanXMSS dealer ceremony `id`, as committed.
@@ -1161,6 +1171,8 @@ impl<E: Context> Store<E> {
         let mut generations = Vec::new();
         let mut reconfigured = None;
         let mut policy_set = None;
+        #[cfg(feature = "pq")]
+        let mut pq_changed = Vec::new();
         let effects = transactions
             .iter()
             .map(|transaction| {
@@ -1496,6 +1508,7 @@ impl<E: Context> Store<E> {
                                 key(PQ_CEREMONY_PREFIX, ceremony.number, 0),
                                 Value::PqCeremony(Box::new(ceremony.clone())),
                             );
+                            pq_changed.push(ceremony.clone());
                         }
                         Effect::Pq(outcome)
                     }
@@ -1549,6 +1562,8 @@ impl<E: Context> Store<E> {
             generations,
             reconfigured,
             registration_policy: policy_set,
+            #[cfg(feature = "pq")]
+            pq: pq_changed,
         })
     }
 

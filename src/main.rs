@@ -705,6 +705,8 @@ fn main() {
             cipher,
             vault,
         } = node_keys(&args, &kind, peers.as_ref()).await;
+        #[cfg(feature = "pq")]
+        let pq_keys = (signer.clone(), cipher.clone());
         let share_key_public = share_key.as_ref().map(|key| *key.public());
         let tls_spki = tls
             .as_ref()
@@ -848,6 +850,8 @@ fn main() {
                     .spawn(move |_| engine::drain(receiver));
             }
         }
+        #[cfg(feature = "pq")]
+        let pq_channel = network.register(eth_dvt_signer::pq::actor::CHANNEL, quota);
         let network_handle = network.start();
 
         let node = opened.start(channels).await;
@@ -858,6 +862,17 @@ fn main() {
                 std::process::exit(start_exit(&err));
             }
         };
+
+        // The leanXMSS dealer ceremonies of this node (research, `pq`).
+        #[cfg(feature = "pq")]
+        let pq_handles = eth_dvt_signer::pq::actor::start(
+            context.child("pq"),
+            "registry",
+            pq_keys.0,
+            pq_keys.1,
+            node.client.clone(),
+            pq_channel,
+        );
 
         let router = rpc::router(
             node.client,
@@ -874,6 +889,8 @@ fn main() {
             },
         );
         let mut handles = vec![network_handle, node.handle];
+        #[cfg(feature = "pq")]
+        handles.extend(pq_handles);
         if !args.no_http {
             let listener = ::tokio::net::TcpListener::bind(http)
                 .await

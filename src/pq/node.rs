@@ -30,14 +30,41 @@ use rand_core::CryptoRng;
 use std::{collections::BTreeMap, future::Future};
 use zeroize::Zeroizing;
 
-/// Where a keyholder gets the dealer's files. `None`: not there (yet).
-pub trait Source {
+/// Bytes of one read at most: what fits a p2p message with room to spare.
+pub const PIECE: u32 = 512 * 1024;
+const _: () = assert!(threshold::CHUNK_LEAVES * RECORD_LEN <= PIECE as usize);
+
+/// A file of a ceremony that a node serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum File {
     /// The encoded public file.
-    fn public(&self, ceremony: &CeremonyId) -> impl Future<Output = Option<Vec<u8>>>;
-    /// Chunk `index` of `cpk`.
-    fn chunk(&self, ceremony: &CeremonyId, index: usize) -> impl Future<Output = Option<Vec<u8>>>;
-    /// The encoded sealed share of the keyholder `index`.
-    fn sealed(&self, ceremony: &CeremonyId, index: u8) -> impl Future<Output = Option<Vec<u8>>>;
+    Public,
+    Cpk,
+    /// The encoded sealed share of the keyholder of this index. Only the dealer has it.
+    Sealed(u8),
+}
+
+impl File {
+    fn name(self, ceremony: &CeremonyId) -> Vec<u8> {
+        match self {
+            Self::Public => name(ceremony, "public"),
+            Self::Cpk => name(ceremony, "cpk"),
+            Self::Sealed(index) => name(ceremony, &format!("sealed.{index}")),
+        }
+    }
+}
+
+/// Where a keyholder gets the dealer's files.
+pub trait Source {
+    /// The bytes of `file` from `offset`: `len` of them, or fewer at the end of the file. `None`
+    /// if the file or the offset is not there (yet).
+    fn read(
+        &self,
+        ceremony: &CeremonyId,
+        file: File,
+        offset: u64,
+        len: u32,
+    ) -> impl Future<Output = Option<Vec<u8>>> + Send;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,13 +122,13 @@ impl<E: Storage> Node<E> {
         Ok(())
     }
 
-    /// The `len` bytes at `offset` of a file, or all of it. `None` if they are not there.
+    /// The bytes of a file from `offset`, `len` of them or fewer at its end; all of it without a
+    /// range. `None` if the file or the offset is not there.
     async fn get(&self, name: &[u8], range: Option<(u64, usize)>) -> Option<Vec<u8>> {
         let (blob, size) = self.context.open(&self.partition, name).await.ok()?;
         let (offset, len) = range.unwrap_or((0, size as usize));
-        if size == 0 || offset + len as u64 > size {
-            return None;
-        }
+        let rest = size.checked_sub(offset).filter(|rest| *rest > 0)?;
+        let len = len.min(usize::try_from(rest).unwrap_or(usize::MAX));
         let read = blob.read_at(offset, len, Default::default()).await.ok()?;
         Some(read.coalesce().as_ref().to_vec())
     }
@@ -182,10 +209,10 @@ impl<E: Storage> Node<E> {
         }
         if self.get(&name(id, "share"), None).await.is_none() {
             let sealed = if is_dealer {
-                self.sealed(id, index).await
+                self.read(id, File::Sealed(index), 0, PIECE).await
             } else {
                 self.fetch(manifest, source).await?;
-                source.sealed(id, index).await
+                source.read(id, File::Sealed(index), 0, PIECE).await
             };
             let sealed = sealed.ok_or(Error::Missing("sealed share"))?;
             let sealed = Sealed::decode(Copying(&sealed)).map_err(|_| Error::Dealer("share"))?;
@@ -204,16 +231,26 @@ impl<E: Storage> Node<E> {
     /// stores them.
     async fn fetch(&self, manifest: &Manifest, source: &impl Source) -> Result<(), Error> {
         let id = &manifest.ceremony;
-        let bytes = source.public(id).await;
-        let bytes = bytes.ok_or(Error::Missing("public file"))?;
+        let len = Public::encoded_len(manifest.log_leaves);
+        let mut bytes = Vec::with_capacity(len);
+        while bytes.len() < len {
+            let want = (len - bytes.len()).min(PIECE as usize);
+            let piece = source.read(id, File::Public, bytes.len() as u64, want as u32);
+            let piece = piece.await.ok_or(Error::Missing("public file"))?;
+            if piece.len() != want {
+                return Err(Error::Dealer("public file"));
+            }
+            bytes.extend_from_slice(&piece);
+        }
         let public = Public::decode(Copying(&bytes)).map_err(|_| Error::Dealer("public file"))?;
         if !manifest.describes(&public) {
             return Err(Error::Dealer("public file"));
         }
+        const CHUNK_LEN: usize = threshold::CHUNK_LEAVES * RECORD_LEN;
         let mut cpk = Vec::with_capacity(public.leaves() as usize * RECORD_LEN);
         for index in 0..public.chunks() {
-            let chunk = source.chunk(id, index).await;
-            let chunk = chunk.ok_or(Error::Missing("cpk"))?;
+            let chunk = source.read(id, File::Cpk, cpk.len() as u64, CHUNK_LEN as u32);
+            let chunk = chunk.await.ok_or(Error::Missing("cpk"))?;
             if !public.is_chunk(index, &chunk) {
                 return Err(Error::Dealer("cpk"));
             }
@@ -276,22 +313,15 @@ impl<E: Storage> Node<E> {
 
 /// A node serves what it stored: the dealer everything, a keyholder the public file and `cpk`.
 impl<E: Storage> Source for Node<E> {
-    async fn public(&self, ceremony: &CeremonyId) -> Option<Vec<u8>> {
-        self.get(&name(ceremony, "public"), None).await
-    }
-
-    async fn chunk(&self, ceremony: &CeremonyId, index: usize) -> Option<Vec<u8>> {
-        let public = self.public_file(ceremony).await?;
-        let first = index.checked_mul(threshold::CHUNK_LEAVES)?;
-        let leaves = (public.leaves() as usize).checked_sub(first)?;
-        let len = leaves.min(threshold::CHUNK_LEAVES) * RECORD_LEN;
-        let range = ((first * RECORD_LEN) as u64, len);
-        self.get(&name(ceremony, "cpk"), Some(range)).await
-    }
-
-    async fn sealed(&self, ceremony: &CeremonyId, index: u8) -> Option<Vec<u8>> {
-        self.get(&name(ceremony, &format!("sealed.{index}")), None)
-            .await
+    async fn read(
+        &self,
+        ceremony: &CeremonyId,
+        file: File,
+        offset: u64,
+        len: u32,
+    ) -> Option<Vec<u8>> {
+        let range = (offset, len.min(PIECE) as usize);
+        self.get(&file.name(ceremony), Some(range)).await
     }
 }
 
@@ -299,15 +329,7 @@ impl<E: Storage> Source for Node<E> {
 pub struct Nowhere;
 
 impl Source for Nowhere {
-    async fn public(&self, _: &CeremonyId) -> Option<Vec<u8>> {
-        None
-    }
-
-    async fn chunk(&self, _: &CeremonyId, _: usize) -> Option<Vec<u8>> {
-        None
-    }
-
-    async fn sealed(&self, _: &CeremonyId, _: u8) -> Option<Vec<u8>> {
+    async fn read(&self, _: &CeremonyId, _: File, _: u64, _: u32) -> Option<Vec<u8>> {
         None
     }
 }

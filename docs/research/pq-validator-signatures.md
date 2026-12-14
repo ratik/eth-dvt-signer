@@ -422,10 +422,15 @@ keyholder gets a sealed share and acknowledges it.
      public file and `cpk` from a source, checks them against the manifest, opens its share,
      stores it (sealed with the vault's cipher, if there is one) and acknowledges. A test runs a
      whole ceremony of four nodes against the state machine and signs with the installed key.
-   - Not done: the link to the engine (the executor tells the node about ceremonies, the node
-     submits its commands) and the transport behind the source. The p2p channels above the fixed
-     ones belong to the consensus epochs, and a p2p message is at most 1 MiB, so the transport
-     needs a decision: messages on the DKG channel, or HTTP between nodes.
+   - Done (`src/pq/actor.rs`, `src/pq/wire.rs`): the link to the node. The executor sends the
+     actor every ceremony of the state and each change; the actor submits the node's commands
+     through consensus. Files travel over a p2p channel of their own (number 2^64 - 2, far from
+     the epochs' channels): a node reads a file of a ceremony from another node in pieces of at
+     most 512 KiB, and each read waits 10 s. `main` starts the actor; a test runs a ceremony over
+     the simulated network of four whole nodes and signs with the installed key.
+   - Not done: an API to start a ceremony and to see one (the test submits through the
+     executor's client), and `mpc-admin` cannot draft the start for the approvers. Object storage
+     as a second transport, if p2p is slow for a key of 2^18 leaves (to measure, §6.3).
    - Shortcuts in the done part: key generation runs on the calling task, and `cpk` passes
      through memory whole on the dealer and on each keyholder. Both must go before a key of
      2^18 leaves (about 1 GB) is made.

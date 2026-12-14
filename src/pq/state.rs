@@ -561,6 +561,10 @@ impl State {
         self.ceremonies.get(id)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &Ceremony> {
+        self.ceremonies.values()
+    }
+
     /// Puts back a ceremony read from disk.
     pub fn restore(&mut self, ceremony: Ceremony) {
         self.ceremonies.insert(ceremony.config.id.clone(), ceremony);

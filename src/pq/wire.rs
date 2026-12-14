@@ -1,0 +1,125 @@
+//! Messages of the leanXMSS p2p channel: a node reads a file of a ceremony from another node,
+//! piece by piece. The sender is authenticated by p2p. Nothing here is secret: `cpk` and the
+//! public file are public, and a share is sealed to its keyholder.
+
+use super::node::{File, PIECE};
+use crate::dkg::CeremonyId;
+use bytes::BufMut;
+use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// Read `len` bytes of `file` from `offset` (`node::Source::read`).
+    Request {
+        /// Chosen by the requester; the response repeats it.
+        id: u64,
+        ceremony: CeremonyId,
+        file: File,
+        offset: u64,
+        len: u32,
+    },
+    /// The bytes, or `None` if the node does not have them.
+    Response { id: u64, bytes: Option<Vec<u8>> },
+}
+
+impl Write for File {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::Public => buf.put_slice(&[0, 0]),
+            Self::Cpk => buf.put_slice(&[1, 0]),
+            Self::Sealed(index) => buf.put_slice(&[2, *index]),
+        }
+    }
+}
+
+impl Read for File {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        match <[u8; 2]>::read(buf)? {
+            [0, 0] => Ok(Self::Public),
+            [1, 0] => Ok(Self::Cpk),
+            [2, index] => Ok(Self::Sealed(index)),
+            [tag, _] => Err(CodecError::InvalidEnum(tag)),
+        }
+    }
+}
+
+impl Write for Message {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::Request {
+                id,
+                ceremony,
+                file,
+                offset,
+                len,
+            } => {
+                0u8.write(buf);
+                id.write(buf);
+                ceremony.write(buf);
+                file.write(buf);
+                offset.write(buf);
+                len.write(buf);
+            }
+            Self::Response { id, bytes } => {
+                1u8.write(buf);
+                id.write(buf);
+                match bytes {
+                    Some(bytes) => {
+                        1u8.write(buf);
+                        (bytes.len() as u32).write(buf);
+                        buf.put_slice(bytes);
+                    }
+                    None => 0u8.write(buf),
+                }
+            }
+        }
+    }
+}
+
+impl Read for Message {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        match u8::read(buf)? {
+            0 => Ok(Self::Request {
+                id: u64::read(buf)?,
+                ceremony: CeremonyId::read(buf)?,
+                file: File::read(buf)?,
+                offset: u64::read(buf)?,
+                len: u32::read(buf)?,
+            }),
+            1 => {
+                let id = u64::read(buf)?;
+                let bytes = match u8::read(buf)? {
+                    0 => None,
+                    1 => {
+                        let len = u32::read(buf)? as usize;
+                        if len > PIECE as usize || len > buf.remaining() {
+                            return Err(CodecError::InvalidLength(len));
+                        }
+                        let mut bytes = vec![0; len];
+                        buf.copy_to_slice(&mut bytes);
+                        Some(bytes)
+                    }
+                    tag => return Err(CodecError::InvalidEnum(tag)),
+                };
+                Ok(Self::Response { id, bytes })
+            }
+            tag => Err(CodecError::InvalidEnum(tag)),
+        }
+    }
+}
+
+impl EncodeSize for Message {
+    fn encode_size(&self) -> usize {
+        1 + 8
+            + match self {
+                Self::Request { ceremony, .. } => ceremony.encode_size() + 2 + 8 + 4,
+                Self::Response { bytes, .. } => {
+                    1 + bytes.as_ref().map_or(0, |bytes| 4 + bytes.len())
+                }
+            }
+    }
+}

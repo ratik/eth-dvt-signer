@@ -78,6 +78,15 @@ impl Public {
         }
     }
 
+    /// Bytes of the encoded public file of a key of `2^log_leaves` leaves.
+    pub fn encoded_len(log_leaves: u8) -> usize {
+        let leaves = 1usize << log_leaves.min(MAX_LOG_LEAVES);
+        xmss::PUBLIC_KEY_LEN
+            + 1
+            + (leaves + HEIGHT - usize::from(log_leaves.min(MAX_LOG_LEAVES))) * N
+            + leaves.div_ceil(CHUNK_LEAVES) * 32
+    }
+
     /// How many leaves the key has: it signs at leaves `0..leaves`.
     pub fn leaves(&self) -> u32 {
         self.levels[0].len() as u32

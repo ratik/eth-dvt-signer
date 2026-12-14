@@ -239,6 +239,8 @@ pub async fn start_network_with(
     let mut handles = Vec::new();
     for (index, signer) in signers.into_iter().enumerate() {
         let control = oracle.control(signer.public_key());
+        #[cfg(feature = "pq")]
+        let pq_signer = signer.clone();
         let opened = engine::open(
             context.child("node").with_attribute("index", index),
             engine::Config {
@@ -305,6 +307,19 @@ pub async fn start_network_with(
             ),
         };
         let node = opened.start(channels).await.expect("node refused to start");
+        // The leanXMSS actor, as `main` starts it.
+        #[cfg(feature = "pq")]
+        handles.extend(eth_dvt_signer::pq::actor::start(
+            context.child("pq").with_attribute("index", index),
+            &format!("node-{index}"),
+            pq_signer,
+            None,
+            node.client.clone(),
+            control
+                .register(eth_dvt_signer::pq::actor::CHANNEL, quota)
+                .await
+                .unwrap(),
+        ));
         clients.push(node.client);
         dkg.push(node.dkg);
         coordinators.push(node.signer);

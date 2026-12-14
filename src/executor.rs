@@ -267,6 +267,24 @@ pub enum Message {
         config: CeremonyConfig,
         response: oneshot::Sender<StartReceipt>,
     },
+    /// A command of a leanXMSS dealer ceremony (`pq::state`), with the approvals its start needs.
+    #[cfg(feature = "pq")]
+    SubmitPq {
+        command: Box<crate::pq::state::Command>,
+        endorsement: Option<Endorsement>,
+    },
+    /// Send every leanXMSS dealer ceremony of the state to `watcher` now, and from then on each
+    /// one a block changes, and a tick after each block.
+    #[cfg(feature = "pq")]
+    WatchPq {
+        watcher: mpsc::UnboundedSender<crate::pq::actor::Message>,
+    },
+    /// The leanXMSS dealer ceremony `id`, as committed.
+    #[cfg(feature = "pq")]
+    PqCeremony {
+        id: CeremonyId,
+        response: oneshot::Sender<Option<crate::pq::state::Ceremony>>,
+    },
     /// A dealer log of this node (sent by the DKG actor, no answer).
     SubmitLog {
         round: u64,
@@ -425,6 +443,47 @@ pub struct Client {
 }
 
 impl Client {
+    /// Submit a command of a leanXMSS dealer ceremony. Its start is protected: without
+    /// `endorsement`, honest voters refuse it.
+    #[cfg(feature = "pq")]
+    pub fn submit_pq(
+        &self,
+        command: crate::pq::state::Command,
+        endorsement: Option<Endorsement>,
+    ) -> Result<(), Stopped> {
+        let command = Box::new(command);
+        self.sender
+            .send(Message::SubmitPq {
+                command,
+                endorsement,
+            })
+            .map_err(|_| Stopped)
+    }
+
+    /// Tell `watcher` about the leanXMSS dealer ceremonies: all of them now, then every change.
+    #[cfg(feature = "pq")]
+    pub fn watch_pq(
+        &self,
+        watcher: mpsc::UnboundedSender<crate::pq::actor::Message>,
+    ) -> Result<(), Stopped> {
+        self.sender
+            .send(Message::WatchPq { watcher })
+            .map_err(|_| Stopped)
+    }
+
+    /// The leanXMSS dealer ceremony `id`, as committed.
+    #[cfg(feature = "pq")]
+    pub async fn pq_ceremony(
+        &self,
+        id: CeremonyId,
+    ) -> Result<Option<crate::pq::state::Ceremony>, Stopped> {
+        let (response, receiver) = oneshot::channel();
+        self.sender
+            .send(Message::PqCeremony { id, response })
+            .map_err(|_| Stopped)?;
+        receiver.await.map_err(|_| Stopped)
+    }
+
     /// Submit a signing authorization and wait until it is finalized and durably applied. This
     /// only authorizes: signatures are collected by `signer::coordinator`.
     pub async fn submit(&self, request: SignRequest) -> Result<Receipt, Stopped> {
@@ -832,6 +891,9 @@ pub struct Executor<E: CryptoRng + Spawner + Context, S: Sender> {
     retention: Retention,
     /// This node's DKG actor, told about every finalized block and ceremony change.
     dkg: mpsc::UnboundedSender<dkg::actor::Message>,
+    /// This node's leanXMSS actor, once it asked (`Message::WatchPq`).
+    #[cfg(feature = "pq")]
+    pq: Option<mpsc::UnboundedSender<crate::pq::actor::Message>>,
     /// Transactions this node submitted that no finalized block contains yet, if it is a follower
     /// (gossiped again until one does, [REGOSSIP_BLOCKS]); `None` on a voter.
     unfinalized: Option<HashMap<Digest, Transaction>>,
@@ -885,6 +947,8 @@ impl<E: CryptoRng + Spawner + Context, S: Sender> Executor<E, S> {
             marshal,
             retention,
             dkg,
+            #[cfg(feature = "pq")]
+            pq: None,
             unfinalized: follower.then(HashMap::new),
             close,
             stopped,
@@ -1222,6 +1286,25 @@ impl<E: CryptoRng + Spawner + Context, S: Sender> Executor<E, S> {
                 Message::SubmitLog { round, log } => {
                     self.submit(Command::DealerLog { round, log });
                 }
+                #[cfg(feature = "pq")]
+                Message::SubmitPq {
+                    command,
+                    endorsement,
+                } => {
+                    self.submit(endorse(Command::Pq(command), endorsement));
+                }
+                #[cfg(feature = "pq")]
+                Message::WatchPq { watcher } => {
+                    for ceremony in self.store.pq_ceremonies() {
+                        let ceremony = ceremony.clone();
+                        let _ = watcher.send(crate::pq::actor::Message::Ceremony(ceremony));
+                    }
+                    self.pq = Some(watcher);
+                }
+                #[cfg(feature = "pq")]
+                Message::PqCeremony { id, response } => {
+                    let _ = response.send(self.store.pq_ceremony(&id).cloned());
+                }
                 Message::Authorization {
                     ceremony,
                     nonce,
@@ -1516,6 +1599,13 @@ impl<E: CryptoRng + Spawner + Context, S: Sender> Executor<E, S> {
             height,
             digest: block.digest(),
         });
+        #[cfg(feature = "pq")]
+        if let Some(watcher) = &self.pq {
+            for ceremony in applied.pq {
+                let _ = watcher.send(crate::pq::actor::Message::Ceremony(ceremony));
+            }
+            let _ = watcher.send(crate::pq::actor::Message::Tick);
+        }
         // The anchor's records against this chain: confirmed (the keyholder signs), or rolled back
         // (stop: the network finalizes what it had finalized differently, or below it).
         if let Some(watch) = &mut self.anchor {
