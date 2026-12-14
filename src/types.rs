@@ -143,6 +143,9 @@ pub enum Command {
     /// Register many imported keys, all or none: each as `RegisterImportedKey` would. One set of
     /// approvals and one administrative nonce for the whole batch.
     RegisterImportedKeys(Box<BatchRegistration>),
+    /// A command of a threshold leanXMSS dealer ceremony (`pq::state`). Its start is protected.
+    #[cfg(feature = "pq")]
+    Pq(Box<crate::pq::state::Command>),
 }
 
 impl Command {
@@ -155,6 +158,8 @@ impl Command {
     pub fn is_protected(&self) -> bool {
         match self {
             Self::Duty(request) => request.duty.kind().needs_approval(),
+            #[cfg(feature = "pq")]
+            Self::Pq(command) => command.is_protected(),
             _ => matches!(
                 self,
                 Self::Reconfigure(_)
@@ -184,6 +189,8 @@ impl Command {
                 .iter()
                 .map(|manifest| &manifest.ceremony)
                 .collect(),
+            #[cfg(feature = "pq")]
+            Self::Pq(command) if command.is_protected() => vec![command.ceremony()],
             _ => Vec::new(),
         }
     }
@@ -648,6 +655,11 @@ impl Write for Command {
                 18u8.write(buf);
                 batch.write(buf);
             }
+            #[cfg(feature = "pq")]
+            Self::Pq(command) => {
+                19u8.write(buf);
+                command.write(buf);
+            }
         }
     }
 }
@@ -773,6 +785,8 @@ impl Read for Command {
             18 => Ok(Self::RegisterImportedKeys(Box::new(
                 BatchRegistration::read(buf)?,
             ))),
+            #[cfg(feature = "pq")]
+            19 => Ok(Self::Pq(Box::new(crate::pq::state::Command::read(buf)?))),
             tag => Err(Error::InvalidEnum(tag)),
         }
     }
@@ -822,6 +836,8 @@ impl EncodeSize for Command {
             Self::SetRegistrationPolicy(policy) => policy.encode_size(),
             Self::ActivateValidators(batch) => batch.encode_size(),
             Self::RegisterImportedKeys(batch) => batch.encode_size(),
+            #[cfg(feature = "pq")]
+            Self::Pq(command) => command.encode_size(),
         }
     }
 }

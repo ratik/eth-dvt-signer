@@ -9,6 +9,7 @@
 pub mod dealing;
 pub mod keyholder;
 pub mod leaves;
+pub mod state;
 pub mod threshold;
 pub mod tprf;
 pub mod xmss;

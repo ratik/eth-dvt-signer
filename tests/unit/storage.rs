@@ -3243,6 +3243,62 @@ mod validator {
     }
 }
 
+/// A whole leanXMSS dealer ceremony goes through blocks and a restart: the installed key and its
+/// leaf counter are in the state both times.
+#[cfg(feature = "pq")]
+#[test]
+fn a_pq_ceremony_survives_restart() {
+    use crate::pq::state::{self, Progress, Refusal};
+    deterministic::Runner::default().start(|mut context| async move {
+        let (signers, config) = state::tests::ceremony();
+        let committee = config.participants.clone();
+        let mut commands: Vec<_> = state::tests::commands(&signers, &config)
+            .into_iter()
+            .map(|command| tx(Command::Pq(Box::new(command))))
+            .collect();
+        let last = commands.split_off(9);
+        let mut store = Store::init(context.child("first"), "node", committee.clone())
+            .await
+            .unwrap();
+        let block = Sha256::hash(&[b"block"]);
+
+        // Out of order first: an acknowledgment of a ceremony that has not started.
+        let applied = store
+            .apply_block(1, &block, &last, &mut context)
+            .await
+            .unwrap();
+        assert_eq!(applied.effects, vec![Effect::Pq(Err(Refusal::Unknown))]);
+        assert!(store.pq_ceremony(&config.id).is_none());
+
+        let applied = store
+            .apply_block(2, &block, &commands, &mut context)
+            .await
+            .unwrap();
+        assert_eq!(applied.effects[0], Effect::Pq(Ok(Progress::Started)));
+        assert_eq!(applied.effects[8], Effect::Pq(Ok(Progress::Ready(2))));
+        drop(store);
+
+        // Restart between the third and the last acknowledgment.
+        let mut store = Store::init(context.child("second"), "node", committee.clone())
+            .await
+            .unwrap();
+        assert!(store.pq_ceremony(&config.id).unwrap().installed().is_none());
+        let applied = store
+            .apply_block(3, &block, &last, &mut context)
+            .await
+            .unwrap();
+        assert_eq!(applied.effects, vec![Effect::Pq(Ok(Progress::Installed))]);
+        let installed = store.pq_ceremony(&config.id).unwrap().clone();
+        assert_eq!(installed.installed().unwrap().1.remaining(), 2);
+        drop(store);
+
+        let store = Store::init(context.child("third"), "node", committee)
+            .await
+            .unwrap();
+        assert_eq!(store.pq_ceremony(&config.id), Some(&installed));
+    });
+}
+
 fn epoch_key(seed: u64) -> PublicKey {
     use commonware_cryptography::Signer as _;
     commonware_cryptography::ed25519::PrivateKey::from_seed(seed).public_key()

@@ -408,10 +408,13 @@ keyholder gets a sealed share and acknowledges it.
    the hash of every 64-leaf chunk of `cpk`), which a receiver checks against the key's root; a
    share sealed to a keyholder's key of this ceremony with HPKE in PSK mode, the PSK an ML-KEM-768
    secret.
-2. The state machine: an approved command starts the ceremony (keyholders, dealer, leaves); each
-   keyholder publishes its recipient key; the dealer publishes the manifest; the keyholders
-   acknowledge; with all n acknowledgments the key and its leaf counter (`src/pq/leaves.rs`) are
-   installed.
+2. Done (`src/pq/state.rs`, command `Pq`, tag 19): the state machine. An approved command starts
+   the ceremony (keyholders = the committee, 3 of 4 or 5 of 7, a dealer among them, the number of
+   leaves). Each keyholder publishes its recipient key, signed; a first key stands. The dealer
+   publishes the manifest, signed; it must name the keyholders and their keys, and the first one
+   stands. Each keyholder acknowledges the manifest, signed. With all n acknowledgments the key is
+   installed with its leaf counter. Not there yet: a deadline or an abort (a ceremony that stops
+   stays unfinished, and its id is spent), and any use of the installed key by duties.
 3. The actors: the dealer makes the key in its enclave, serves the public file and the chunks over
    HTTP and sends the sealed shares; a keyholder fetches and checks them, opens and stores its
    share, and acknowledges.

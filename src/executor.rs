@@ -1791,6 +1791,14 @@ impl<E: CryptoRng + Spawner + Context, S: Sender> Executor<E, S> {
                     epoch = record.epoch,
                     "applied reconfiguration"
                 ),
+                #[cfg(feature = "pq")]
+                (Command::Pq(command), Effect::Pq(outcome)) => info!(
+                    height,
+                    id = transaction.id,
+                    ceremony = %command.ceremony(),
+                    outcome = ?outcome,
+                    "applied a leanXMSS ceremony command"
+                ),
                 _ => unreachable!("one effect per command"),
             }
         }

@@ -122,6 +122,9 @@ const REGISTRATION_PREFIX: u8 = 10;
 /// `(validator, sequence number)`: the policy terms of an authorized Gloas preference or envelope
 /// (`Bound::sequence`).
 const BOUND_PREFIX: u8 = 11;
+/// `(number, 0)`: threshold leanXMSS dealer ceremonies (`pq::state`).
+#[cfg(feature = "pq")]
+const PQ_CEREMONY_PREFIX: u8 = 12;
 /// `16 + duty kind`, `(validator, period)`: authorized roots of non-slashable duties.
 const BOUNDED_PREFIX: u8 = 16;
 
@@ -173,6 +176,9 @@ enum Value {
     /// The policy terms of an authorized Gloas preference or envelope (stored under its validator
     /// and sequence number).
     Bound(Root, Bound),
+    /// A threshold leanXMSS dealer ceremony (stored under its number).
+    #[cfg(feature = "pq")]
+    PqCeremony(Box<crate::pq::state::Ceremony>),
 }
 
 fn write_optional_u64(value: Option<u64>, buf: &mut impl BufMut) {
@@ -409,6 +415,11 @@ impl Write for Value {
                 bound.period.write(buf);
                 bound.terms.write(buf);
             }
+            #[cfg(feature = "pq")]
+            Self::PqCeremony(ceremony) => {
+                19u8.write(buf);
+                ceremony.write(buf);
+            }
         }
     }
 }
@@ -533,6 +544,10 @@ impl Read for Value {
             17 => Ok(Self::RegistrationPolicy(Box::new(
                 RegistrationPolicy::read(buf)?,
             ))),
+            #[cfg(feature = "pq")]
+            19 => Ok(Self::PqCeremony(Box::new(
+                crate::pq::state::Ceremony::read(buf)?,
+            ))),
             tag => Err(CodecError::InvalidEnum(tag)),
         }
     }
@@ -568,6 +583,8 @@ impl EncodeSize for Value {
             Self::Registration(..) => 32 + u64::SIZE + 20 + 2 * u64::SIZE,
             Self::RegistrationPolicy(policy) => policy.encode_size(),
             Self::Bound(_, bound) => 32 + 1 + u64::SIZE + bound.terms.encode_size(),
+            #[cfg(feature = "pq")]
+            Self::PqCeremony(ceremony) => ceremony.encode_size(),
         }
     }
 }
@@ -652,6 +669,9 @@ pub enum Effect {
     Reconfigure(Box<EpochRecord>),
     /// The builder registration policy is now this one (its digest).
     RegistrationPolicy(commonware_cryptography::sha256::Digest),
+    /// The outcome of a command of a threshold leanXMSS dealer ceremony.
+    #[cfg(feature = "pq")]
+    Pq(crate::pq::state::Outcome),
 }
 
 /// Result of applying a block, once it is durably committed.
@@ -692,6 +712,9 @@ pub struct Store<E: Context> {
     administration: Option<Administration>,
     /// The builder registration policy in force (`eth::registration`).
     registration_policy: Option<RegistrationPolicy>,
+    /// Threshold leanXMSS dealer ceremonies.
+    #[cfg(feature = "pq")]
+    pq: crate::pq::state::State,
     height: u64,
 }
 
@@ -812,6 +835,8 @@ impl<E: Context> Store<E> {
         let mut protection = Protection::default();
         let mut admin = AdminRecord::default();
         let mut policy = None;
+        #[cfg(feature = "pq")]
+        let mut pq = crate::pq::state::State::default();
         let mut height = 0;
         for stored in metadata.keys() {
             match (parse(stored), metadata.get_value(stored)) {
@@ -874,6 +899,12 @@ impl<E: Context> Store<E> {
                 ((BOUND_PREFIX, id, sequence), Some(Value::Bound(root, bound))) => {
                     protection.restore_bound(id, *root, Bound { sequence, ..*bound });
                 }
+                #[cfg(feature = "pq")]
+                ((PQ_CEREMONY_PREFIX, number, 0), Some(Value::PqCeremony(ceremony)))
+                    if ceremony.number == number =>
+                {
+                    pq.restore(ceremony.as_ref().clone());
+                }
                 // Read above.
                 ((EPOCH_PREFIX, _, 0), Some(Value::Epoch(_))) => {}
                 (parsed, _) => return Err(Error::Corrupt(format!("{parsed:?}"))),
@@ -890,8 +921,16 @@ impl<E: Context> Store<E> {
             admin,
             administration: None,
             registration_policy: policy,
+            #[cfg(feature = "pq")]
+            pq,
             height,
         })
+    }
+
+    /// The threshold leanXMSS dealer ceremony `id`, as committed.
+    #[cfg(feature = "pq")]
+    pub fn pq_ceremony(&self, id: &crate::dkg::CeremonyId) -> Option<&crate::pq::state::Ceremony> {
+        self.pq.get(id)
     }
 
     /// The builder registration policy in force (`eth::registration`); none: no registration
@@ -1445,6 +1484,20 @@ impl<E: Context> Store<E> {
                         self.registration_policy = Some(policy.as_ref().clone());
                         policy_set = Some(policy.as_ref().clone());
                         Effect::RegistrationPolicy(policy.digest())
+                    }
+                    #[cfg(feature = "pq")]
+                    Command::Pq(command) => {
+                        let committee = &self.epochs.current().committee;
+                        let outcome = self.pq.apply(command, committee, height);
+                        if outcome.is_ok()
+                            && let Some(ceremony) = self.pq.get(command.ceremony())
+                        {
+                            metadata.put_value(
+                                key(PQ_CEREMONY_PREFIX, ceremony.number, 0),
+                                Value::PqCeremony(Box::new(ceremony.clone())),
+                            );
+                        }
+                        Effect::Pq(outcome)
                     }
                     Command::Admin(_) => {
                         unreachable!(
