@@ -284,6 +284,15 @@ the same as two messages **[ours]**. A retry with the same `(root, ρ)` and anot
 allowed. With t = 2f+1 > (n+f)/2 this is enough while at most f keyholders are faulty. The rule does
 not depend on how ρ was made.
 
+Built (`src/pq/keyholder.rs`): the record is one file per key with a fixed-size record per leaf,
+synced before the opening is returned. The keyholder takes the seed, not ρ, and searches for ρ
+itself, so ρ is never the coordinator's choice. A record that is neither empty nor the requested
+pair refuses: an interrupted write costs the leaf. Known limit **[ours]**: the record is local. If
+the disks of more than f keyholders are rolled back, they can open a second ρ for a root that
+consensus already assigned to the leaf. The anchor does not cover this file yet. The leaf counter
+(`src/pq/leaves.rs`) exists as a type; the state machine does not use it until a key can be
+installed (the dealer ceremony).
+
 Failures **[ours]**:
 - A session that stops before any keyholder opens (step 4) leaves the leaf unused. A new session
   gives a new ρ. A party that sees the reveals and then stops the session gets one more draw of ρ,

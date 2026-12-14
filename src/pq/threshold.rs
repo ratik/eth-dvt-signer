@@ -7,9 +7,9 @@
 //! share at the position the message digest opens, with the digest as the context; the combiner
 //! xors the shares and unmasks.
 //!
-//! What this module does not do, and its caller must (docs/research/pq-validator-signatures.md,
-//! §4.4): a keyholder writes `(leaf, message, randomizer)` durably before it calls [`open`], and
-//! never opens a second message or randomizer at a leaf.
+//! A keyholder opens through `keyholder::Keyholder` only, which records `(leaf, message,
+//! randomizer)` durably first and never opens a second pair at a leaf
+//! (docs/research/pq-validator-signatures.md, §4.4).
 
 use super::{
     tprf::{self, Master, Parties, Point, Share},
@@ -150,9 +150,9 @@ pub fn deal(
 /// end, which is public). `None` if the digest is not a codeword or the keyholder is not in
 /// `quorum`.
 ///
-/// The caller has recorded `(leaf, message, randomizer)` durably and opens nothing else at
-/// `leaf`: openings of two digests at one leaf let anyone forge at that leaf.
-pub fn open(
+/// Not public: openings of two digests at one leaf let anyone forge at that leaf, and
+/// `keyholder::Keyholder::open` is what prevents them.
+pub(super) fn open(
     share: &Share,
     key: &PublicKey,
     quorum: Parties,
