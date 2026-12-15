@@ -66,10 +66,28 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
     });
     let (_, signed) = network.get(1, &signature);
     assert_eq!(signed["leaf"], 1);
-    // 1,894 bytes of hex, and the same signature from another node.
-    assert_eq!(signed["signature"].as_str().unwrap().len(), 2 + 2 * 1894);
+    // 2,264 bytes of hex, and the same signature from another node.
+    assert_eq!(signed["signature"].as_str().unwrap().len(), 2 + 2 * 2264);
     assert_eq!(network.get(3, &signature).1, signed);
     assert_eq!(network.get(0, &status).1["leaves_remaining"], 126);
+
+    // Every node makes the validator's RANDAO reveal alone: the same proof, under the root of
+    // the ceremony. The tree of this test has 2^10 slots.
+    let proofs: Vec<Value> = network
+        .all()
+        .into_iter()
+        .map(|node| network.get(node, &format!("/pq/vrf/{CEREMONY}/700")).1)
+        .collect();
+    assert!(proofs.windows(2).all(|pair| pair[0] == pair[1]));
+    let bytes = |hex: &Value| -> eth_dvt_signer::pq::vrf::Node {
+        let hex = hex.as_str().unwrap().trim_start_matches("0x");
+        hex::decode(hex).unwrap().try_into().unwrap()
+    };
+    let proof = proofs[0]["proof"].as_array().unwrap();
+    let proof: Vec<_> = proof.iter().map(bytes).collect();
+    let root = bytes(&installed[0]["vrf_root"]);
+    assert!(eth_dvt_signer::pq::vrf::verify(&root, 700, &proof));
+    assert_eq!(network.get(0, &format!("/pq/vrf/{CEREMONY}/1024")).0, 404);
 }
 
 /// Nodes 0 to 2 are sealed (the fake `gcp-tdx` platform), node 3 is plain, and every node has the

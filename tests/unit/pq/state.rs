@@ -438,7 +438,7 @@ fn the_status_shows_how_far_a_ceremony_is() {
     let status = state.get(&config.id).unwrap().status();
     assert_eq!(status["installed"], true);
     assert_eq!(status["leaves_remaining"], 1);
-    assert_eq!(status["public_key"].as_str().unwrap().len(), 2 + 72);
+    assert_eq!(status["public_key"].as_str().unwrap().len(), 2 + 80);
 }
 
 #[test]

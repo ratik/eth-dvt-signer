@@ -68,7 +68,7 @@ pub fn check_message(manifest: &[u8; 32]) -> xmss::Message {
     message
 }
 
-/// The message a key signs for a 32-byte signing root given as 0x-hex: the root, then four zero
+/// The message a key signs for a 32-byte signing root given as 0x-hex: the root, then eight zero
 /// bytes, as the `pq` branch of the consensus specs has it.
 pub fn message_of(signing_root: &str) -> Option<xmss::Message> {
     let root: [u8; 32] = crate::import::unhex_array(signing_root)?;

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The VRF tree functions of the consensus-specs `pq` branch (validator.md and beacon-chain.md at
-b4e9a9b), copied with the depth as a parameter: `vrf_reference.py SEED_HEX DEPTH SLOT` prints the
-root, then the proof of SLOT, one 36-byte value in hex per line. Standard library only. The
+4aa9b2e5d), copied with the depth as a parameter: `vrf_reference.py SEED_HEX DEPTH SLOT` prints the
+root, then the proof of SLOT, one 40-byte value in hex per line. Standard library only. The
 values in tests/unit/pq/vrf.rs come from it."""
 import hashlib
 import sys
@@ -12,7 +12,7 @@ VRF_SECRET_BATCH_SIZE = 2**10
 
 
 def shake256(data):
-    return hashlib.shake_256(data).digest(36)
+    return hashlib.shake_256(data).digest(40)
 
 
 def uint_to_bytes(n):
@@ -21,9 +21,9 @@ def uint_to_bytes(n):
 
 def compute_vrf_secret(vrf_seed, index):
     batch = index // VRF_SECRET_BATCH_SIZE
-    offset = 36 * (index % VRF_SECRET_BATCH_SIZE)
+    offset = 40 * (index % VRF_SECRET_BATCH_SIZE)
     data = VRF_SECRET_DOMAIN + vrf_seed + uint_to_bytes(batch)
-    secrets = hashlib.shake_256(data).digest(offset + 36)
+    secrets = hashlib.shake_256(data).digest(offset + 40)
     return secrets[offset:]
 
 

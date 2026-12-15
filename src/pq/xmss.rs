@@ -1,5 +1,6 @@
-//! leanXMSS as the consensus-specs `pq` branch has it (`py-lean-pq 0.23.0b3`): one XMSS tree of
-//! height 32 over WOTS+C one-time keys, hashed with Keccak-256 truncated to 18 bytes. The public
+//! leanXMSS as the consensus-specs `pq` branch has it (`py-lean-pq 0.24.0b1`, from 2026-12-15;
+//! until then 18-byte hashes): one XMSS tree of
+//! height 32 over WOTS+C one-time keys, hashed with Keccak-256 truncated to 20 bytes. The public
 //! side only: hashes, the message digest and its codeword, and verification. See
 //! docs/research/pq-validator-signatures.md, §2.3.
 
@@ -9,26 +10,26 @@ use sha3::{
 };
 
 /// Bytes of a hash value.
-pub const N: usize = 18;
+pub const N: usize = 20;
 /// A hash value: a chain value, a leaf or a tree node.
 pub type Digest = [u8; N];
 /// Chains of a one-time key, one per two-bit digit of the message digest.
-pub const V: usize = 72;
+pub const V: usize = 8 * N / 2;
 /// The last position of a chain; positions are `0..=LAST`.
 pub const LAST: u8 = 3;
 /// What the digits of a codeword sum to.
-pub const TARGET_SUM: u32 = 147;
+pub const TARGET_SUM: u32 = 160;
 /// Height of the tree.
 pub const HEIGHT: usize = 32;
-/// Bytes of a message: a signing root and four zero bytes.
-pub const MESSAGE_LEN: usize = 36;
+/// Bytes of a message: a signing root and eight zero bytes.
+pub const MESSAGE_LEN: usize = 40;
 pub type Message = [u8; MESSAGE_LEN];
 pub const PUBLIC_KEY_LEN: usize = 2 * N;
 pub const SIGNATURE_LEN: usize = 4 + N + V * N + HEIGHT * N;
-const _: () = assert!(PUBLIC_KEY_LEN == 36 && SIGNATURE_LEN == 1894);
+const _: () = assert!(V == 80 && PUBLIC_KEY_LEN == 40 && SIGNATURE_LEN == 2264);
 
 /// FIPS 205's pure framing of the scheme's context: `0 | len | context`.
-const FRAME: [u8; 28] = *b"\x00\x1aleanXMSS:n18:h32:w4v72T147";
+const FRAME: [u8; 20] = *b"\x00\x12leanXMSS:h32w4T160";
 /// Randomizers a signer tries at most.
 const MAX_TRIALS: u64 = 1 << 32;
 
@@ -127,8 +128,8 @@ impl PublicKey {
     pub fn from_bytes(bytes: &[u8; PUBLIC_KEY_LEN]) -> Self {
         let (root, param) = bytes.split_at(N);
         Self {
-            root: root.try_into().expect("18 bytes"),
-            param: param.try_into().expect("18 bytes"),
+            root: root.try_into().expect("N bytes"),
+            param: param.try_into().expect("N bytes"),
         }
     }
 
@@ -202,7 +203,7 @@ impl Signature {
     }
 
     pub fn from_bytes(bytes: &[u8; SIGNATURE_LEN]) -> Self {
-        let digest = |at: usize| -> Digest { bytes[at..at + N].try_into().expect("18 bytes") };
+        let digest = |at: usize| -> Digest { bytes[at..at + N].try_into().expect("N bytes") };
         Self {
             leaf: u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes")),
             randomizer: digest(4),

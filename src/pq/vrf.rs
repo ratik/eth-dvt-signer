@@ -1,6 +1,6 @@
 //! The validator's VRF tree of the consensus-specs `pq` branch (`validator.md`, "VRF tree";
 //! `beacon-chain.md`, `compute_vrf_leaf`, `is_valid_vrf_proof`): a Merkle tree of SHAKE256
-//! (36-byte output) with one leaf per slot, derived from a 32-byte seed. Its root goes into the
+//! (40-byte output) with one leaf per slot, derived from a 32-byte seed. Its root goes into the
 //! deposit and never changes; the proof for a slot is the proposer's RANDAO reveal.
 //!
 //! The tree has 2^32 leaves. [`Tree`] keeps the nodes from [`CUT`] levels above the leaves up
@@ -15,7 +15,7 @@ use sha3::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const NODE_LEN: usize = 36;
+pub const NODE_LEN: usize = 40;
 pub type Node = [u8; NODE_LEN];
 pub type Seed = [u8; 32];
 /// `VRF_TREE_DEPTH`.

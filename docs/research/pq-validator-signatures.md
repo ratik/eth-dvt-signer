@@ -8,9 +8,10 @@ Sources:
   "Distributed validator middlewares and post-quantum signatures" (Obol, 2026-12-10).
 - [ObolNetwork/pqdv](https://github.com/ObolNetwork/pqdv): `docs/prawns.md`, `docs/leansig.md`,
   `docs/dv-architecture.md`.
-- consensus-specs, branch `pq` at `b4e9a9b` (2026-12-12): `specs/_features/pq/validator.md`,
+- consensus-specs, branch `pq` at `b4e9a9b` (2026-12-12), and again at `4aa9b2e5d` (2026-12-15,
+  the 160-bit sizes, §2.3): `specs/_features/pq/validator.md`,
   `beacon-chain.md`.
-- `py-lean-pq 0.23.0b3`, the library that branch pins: `crates/lean_xmss` (`lib.rs`, `hash.rs`,
+- `py-lean-pq 0.23.0b3`, the library that branch pinned until 2026-12-15 (now `0.24.0b1`): `crates/lean_xmss` (`lib.rs`, `hash.rs`,
   `wots.rs` in full, `scheme.rs` and `tree.rs` in part). The leanXMSS specification
   ([leanXMSS.pdf](https://github.com/leanEthereum/leanVM/releases/download/doc-latest/leanXMSS.pdf),
   as of 2026-12-14), steps 4 to 9 and the costs. See §2.3.
@@ -35,7 +36,7 @@ Ethereum's planned post-quantum validator signature is leanXMSS: a stateful hash
   that black-box threshold signing of hash-based signatures is insecure. PRAWNS avoids this result
   by doing the work at key generation.
 - The parameter set moves. The `pq` branch now has one tree of height 32 over Keccak-256 with a
-  1,894 B signature (§2.3). Earlier sets in the last three months: 2,404 B (EIP-8450, two layers),
+  2,264 B signature (§2.3; 1,894 B until 2026-12-15). Earlier sets in the last three months: 2,404 B (EIP-8450, two layers),
   1,556 B, and the Poseidon set of the leanSig crate (2,536 B), which the `pq` branch does not use.
 
 ## 2. PRAWNS: what the paper says
@@ -117,28 +118,38 @@ What it means for us **[ours]**:
   can be committed for one leaf. With BLS, f+1 faults give a slashable double vote; with XMSS they
   give a forgery.
 
-### 2.3 leanXMSS as the `pq` branch has it (read 2026-12-14)
+### 2.3 leanXMSS as the `pq` branch has it (read 2026-12-14, sizes of 2026-12-15)
+
+The parameters changed on 2026-12-15 (consensus-specs `4aa9b2e5d`, `py-lean-pq 0.24.0b1`, leanVM
+`f8e8dad18`): hash values of 20 bytes in place of 18, so 80 chains in place of 72, target sum 160
+in place of 147, 40-byte keys and messages in place of 36, a signature of 2,264 B in place of
+1,894, the context string `leanXMSS:h32w4T160`, and 40-byte VRF nodes. Nothing else in the
+verifier changed. `src/pq` follows since the same day: it verifies the branch's known-answer
+test, and `py-lean-pq 0.24.0b1` accepts a threshold signature of ours. The table below has the
+new values. The measurements of §6.3 were taken with the old ones: `cpk` is now 4,800 B per leaf
+(1.26 GB for 2^18 leaves) and each hash step works on values 11% longer; not measured again.
 
 From the code and the specification named in Sources, not from Obol.
 
 | | |
 |---|---|
 | Tree | one tree of height 32, 2^32 leaf indices, one signature each |
-| Hash value | 18 bytes |
-| Hash | `Th(P, A, x)` = first 18 bytes of Keccak-256(`P | A | x`). `P` is an 18-byte public parameter, `A` the 22-byte compressed address of FIPS 205 |
-| One-time key | WOTS+C: 72 chains, positions 0 to 3, target sum 147 |
-| Public key | 36 B: root, then `P` |
-| Message | 36 B: the signing root, then 4 zero bytes |
-| Signature | 1,894 B: leaf index, randomizer `R` (18 B), 72 chain values, 32 path nodes |
-| Verification | 112 Keccak permutations |
+| Hash value | 20 bytes |
+| Hash | `Th(P, A, x)` = first 20 bytes of Keccak-256(`P | A | x`). `P` is a 20-byte public parameter, `A` the 22-byte compressed address of FIPS 205 |
+| One-time key | WOTS+C: 80 chains, positions 0 to 3, target sum 160 |
+| Public key | 40 B: root, then `P` |
+| Message | 40 B: the signing root, then 8 zero bytes |
+| Signature | 2,264 B: leaf index (4 B, little endian), randomizer `R` (20 B), 80 chain values, 32 path nodes |
+| Verification | 114 Keccak-256 calls, 126 permutations |
 
 - Chain `i` of leaf `e`: `C[i][m+1] = Th(A(CHAIN, e, i, m), C[i][m])`. The leaf is `Th` over the 72
   chain ends. Tree nodes are `Th` over two children.
-- Digest: `D = Keccak-256(R | P | root | FRAME | M | BE32(e))`. Its first 18 bytes give 72 two-bit
-  digits. `D` is a codeword when the digits sum to 147. The signature opens chain `i` at the
+- Digest: `D = Keccak-256(R | P | root | FRAME | M | BE32(e))`. Its first 20 bytes give 80 two-bit
+  digits. `D` is a codeword when the digits sum to 160. The signature opens chain `i` at the
   position of digit `i`.
-- A digest is a codeword with probability about 2^-17. The reference signer tries `R = R0 + c` for
-  c = 0, 1, ... and takes the least c that works: about 130,000 trials, one permutation each.
+- A digest is a codeword with probability about 2^-16.4 (2^-17 with the old set). The reference
+  signer tries `R = R0 + c` for c = 0, 1, ... and takes the least c that works: about 84,000
+  trials, one permutation each (130,000 with the old set, the figure used below in this note).
   `R0` is a secret PRF of the message and the leaf. The verifier accepts any `R` that gives a
   codeword.
 - A single signer derives every secret from one 32-byte seed with SHAKE256. The verifier sees none
@@ -170,9 +181,9 @@ From the code and the specification named in Sources, not from Obol.
 
 What it means for us **[ours]**:
 
-- `cpk` per leaf: positions 1 and 2 masked and the ends in clear, 72 x 3 x 18 = 3,888 B.
+- `cpk` per leaf: positions 1 and 2 masked and the ends in clear, 80 x 3 x 20 = 4,800 B.
 - One attestation per epoch is about 82,000 leaves a year at 12-second slots; the other duties add
-  little. 2^18 leaves are about 3 years, and their `cpk` is about 1.02 GB per validator per node.
+  little. 2^18 leaves are about 3 years, and their `cpk` is about 1.26 GB per validator per node.
 - The dealer makes a pruned key over leaves 0 to 2^18 - 1. It has no seed, so the surrogate nodes
   are random values. The key cannot be extended later: when the leaves are used, the validator needs
   a new key.
@@ -204,7 +215,7 @@ Proposal: a signing scheme per validator key, not a separate PQ mode of the node
 - One parameter set (§2.3) behind a version tag in `params`. No generic hash: a changed set in the
   spec is a new tag.
 - Our own `verify` (the coordinator needs it to reject a bad combination). Tests: it accepts a
-  signature made by `py-lean-pq 0.23.0b3` (a fixture), and `py-lean-pq` accepts ours (a script).
+  signature made by the reference library (a fixture: the branch's known-answer test), and `py-lean-pq` accepts ours (a script).
   `lean_xmss` is not a dependency: it is not on crates.io, and a git dependency would enter the
   `Cargo.lock` of the measured image.
 - Cluster size: `F_hash` limits us to small clusters. Proposal: support 3-of-4 and 5-of-7, and
@@ -241,7 +252,7 @@ the paper's dealer inside an attested enclave.
   dealer derives each `k_S` from all of them. A weak RNG in the dealer enclave then does not give
   weak keys. The dealer still sees `msk`.
 - Size of `cpk`: ℓ x (d-1) masked hash values per leaf (Remark 2), plus the chain ends. With the
-  parameters of §2.3 that is 3,888 B per leaf, about 1.02 GB for 2^18 leaves, per validator
+  parameters of §2.3 that is 4,800 B per leaf, about 1.26 GB for 2^18 leaves, per validator
   **[ours, arithmetic only]**. Options for keeping and moving it: §6.2.
 - The paper's XMSS-MT hybrid (build the next tree's `cpk` when needed) does not apply: the `pq`
   branch has one tree (§2.3). The dealer makes the whole leaf range at keygen and forgets `msk`.
@@ -312,7 +323,7 @@ Failures **[ours]**:
 `src/pq/signing.rs`, `state::Command::Sign`. What it does, and where it differs from the steps
 above (the session and the openings):
 
-- **The leaf.** A protected command gives a 36-byte message (a signing root and four zero
+- **The leaf.** A protected command gives a 40-byte message (a signing root and eight zero
   bytes) the next leaf of an installed key: `mpc-admin draft pq-sign` with `ceremony_id` and
   `signing_root`, then `sign` and `submit`. A message that has a leaf keeps it. No rule of a
   validator's duties checks the message, so the approvers do. The state keeps the leaf of
@@ -416,6 +427,33 @@ Room for a threshold VRF, without building it now:
 - The Web3Signer API has no PQ types yet. We add them behind `pq` and follow any upstream proposal.
 - Unlike Obol's design, the VC needs no new endpoint: leaf choice is ours (§4.3).
 
+What a validator signs with its XMSS key (`validator.md` at `4aa9b2e5d`, read 2026-12-15). Each is
+`xmss_sign(leaf, compute_signing_root(object, domain))`, and the signing root is the 32-byte one
+of today with eight zero bytes after it:
+
+| Duty | Object | Domain | Same object as our Gloas duty |
+|---|---|---|---|
+| Block proposal | `BeaconBlock` | `DOMAIN_BEACON_PROPOSER` | yes (the header's root) |
+| Attestation | `AttestationData`, sent as a `SingleAttestation` | `DOMAIN_BEACON_ATTESTER` | yes |
+| PTC vote | `PayloadAttestationData` | `DOMAIN_PTC_ATTESTER` | yes |
+| Proposer preferences | `ProposerPreferences` | `DOMAIN_PROPOSER_PREFERENCES` | yes |
+| Aggregate | `AggregateAndProof`: no selection proof, an `Attestation` without a signature, a STARK `proof` of up to 2^20 bytes | `DOMAIN_AGGREGATE_AND_PROOF` | no: a new container |
+
+- Not signed any more: the RANDAO reveal (a VRF proof), selection proofs (aggregators are
+  assigned), sync committee messages (removed), deposits. A self-built payload's bid carries a
+  zero signature.
+- Signed outside the duties, for a system contract, with no format in the specs yet: the
+  preregistration (§6.4) and the voluntary exit (EIP-8531).
+- The branch does not redefine `AttestationData`, `BeaconBlockHeader`, `PayloadAttestationData`
+  or `ProposerPreferences`, and it builds on Heze, which does not either: `src/eth` has them.
+  The slashing conditions of proposals and attestations are the old ones.
+- A deposit names an XMSS key as 48 bytes: eight zero bytes, then the 40-byte key
+  (`XMSS_DEPOSIT_PREFIX`). A compressed BLS key never starts with a zero byte, so the 48-byte
+  form can stand for a leanXMSS validator wherever a validator key stands today.
+
+Built: `GET /pq/vrf/{ceremony_id}/{slot}` gives the RANDAO reveal of a slot, the VRF proof,
+which a node makes alone from its copy of the seed. Not built: the duties above (§5, step 6).
+
 ### 4.6 Lifecycle
 
 - Key rotation when the leaves run out: a new keygen and a new validator key.
@@ -515,7 +553,7 @@ keyholder gets a sealed share and acknowledges it.
    - Done: the check. With the manifest the dealer gives the record and the path of leaf 0,
      which the state checks against the key. With its acknowledgment each keyholder gives its
      opening of one message at leaf 0 for every quorum it is in (3 for 3-of-4, 15 for 5-of-7,
-     1,296 bytes each); it finds the randomizer itself, from a base the manifest fixes. With
+     1,600 bytes each); it finds the randomizer itself, from a base the manifest fixes. With
      all n acknowledgments the state combines the signature of every quorum (4 or 21) and
      installs the key only if all verify; otherwise the ceremony has failed for good. The
      counter of an installed key starts at leaf 1. The state does not say who was wrong: a
@@ -590,7 +628,7 @@ encryption.
 
 | | How | For | Against |
 |---|---|---|---|
-| A (proposal) | Every node keeps the whole `cpk` in one flat file; the record of leaf `e` is at offset `e` x 3,888. The dealer serves it in chunks over plain HTTP. A Merkle root over the chunks is in the ceremony record. | No new service. Signing reads one record from the local disk. A node repairs a bad chunk from any peer. | About 1 GB per validator on every node |
+| A (proposal) | Every node keeps the whole `cpk` in one flat file; the record of leaf `e` is at offset `e` x 4,800. The dealer serves it in chunks over plain HTTP. A Merkle root over the chunks is in the ceremony record. | No new service. Signing reads one record from the local disk. A node repairs a bad chunk from any peer. | About 1 GB per validator on every node |
 | B | A bucket in object storage; nodes fetch records when they sign | Nodes keep little | A new dependency in the signing path: no bucket, no signature |
 | C | Small messages over the p2p channels | No HTTP | Slow, and it loads the channels that consensus uses |
 
@@ -648,7 +686,7 @@ On a GCP confidential VM, after the tests on the remote server:
   made, not held in memory).
   Measured outside a TEE on the remote server (6 cores, 12 threads; release build; the ignored
   test `key_generation_at_full_size`): 5-of-7, 2^18 leaves on 11 threads in 3.6 minutes
-  (2026-12-15), peak memory 19 MB, `cpk` 1,019,215,872 bytes, public file 4.8 MB. The time is
+  (2026-12-15), peak memory 19 MB, `cpk` 1,019,215,872 bytes, public file 4.8 MB (with 18-byte values). The time is
   the PRF: 35 keys for 5-of-7, six for 3-of-4. The figures of 2026-12-14 (49 minutes on one
   thread, 8.9 on 11) were taken while another process held about 80% of the CPU: too high.
 - BLS signing while a key is made, measured on the same server (2026-12-15, the ignored e2e

@@ -32,7 +32,7 @@ use super::{
     state::{Ceremony, openings_size, quorums_of, read_openings, write_openings},
     threshold::{self, LeafProof, Opening, Public},
     tprf::{self, Parties},
-    wire, xmss,
+    vrf, wire, xmss,
 };
 use crate::{dkg::CeremonyId, executor};
 use bytes::BufMut;
@@ -776,6 +776,12 @@ pub enum Message {
         message: xmss::Message,
         response: oneshot::Sender<Result<Signed, SignError>>,
     },
+    /// The validator's VRF proof for `slot`, from this node's seed and tree (`Node::vrf_proof`).
+    Vrf {
+        ceremony: CeremonyId,
+        slot: u64,
+        response: oneshot::Sender<Option<Vec<vrf::Node>>>,
+    },
 }
 
 /// Asks this node to coordinate signatures.
@@ -798,6 +804,20 @@ impl Client {
         };
         self.0.send(sign).map_err(|_| SignError::Stopped)?;
         receiver.await.map_err(|_| SignError::Stopped)?
+    }
+
+    /// The VRF proof of the validator of `ceremony` for `slot`, its RANDAO reveal: the slot's
+    /// secret, then its path. This node makes it alone. `None` if it has no seed of the
+    /// ceremony, or the tree does not have the slot.
+    pub async fn vrf_proof(&self, ceremony: CeremonyId, slot: u64) -> Option<Vec<vrf::Node>> {
+        let (response, receiver) = oneshot::channel();
+        let vrf = Message::Vrf {
+            ceremony,
+            slot,
+            response,
+        };
+        self.0.send(vrf).ok()?;
+        receiver.await.ok()?
     }
 }
 
@@ -860,6 +880,13 @@ where
                         let _ = response.send(Err(error));
                     }
                 },
+                Message::Vrf {
+                    ceremony,
+                    slot,
+                    response,
+                } => {
+                    let _ = response.send(self.holder.node.vrf_proof(&ceremony, slot).await);
+                }
             }
         }
     }

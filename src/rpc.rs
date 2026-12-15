@@ -459,7 +459,8 @@ pub fn router(
         .route(
             "/pq/signature/{ceremony_id}/{signing_root}",
             get(pq_signature),
-        );
+        )
+        .route("/pq/vrf/{ceremony_id}/{slot}", get(pq_vrf));
     #[cfg(feature = "dev-api")]
     let router = router
         .route("/sign", coordinates(post(sign)))
@@ -2287,6 +2288,30 @@ async fn pq_signature(
         }
         Err(error) => Err((StatusCode::SERVICE_UNAVAILABLE, error.to_string())),
     }
+}
+
+/// `GET /pq/vrf/{ceremony_id}/{slot}`: the VRF proof for `slot` of the validator of the ceremony,
+/// the RANDAO reveal of its block at that slot: the slot's secret, then its path to the VRF
+/// root. This node makes it from its own copy of the seed: no other node takes part.
+#[cfg(feature = "pq")]
+async fn pq_vrf(
+    State(api): State<Api>,
+    Path((ceremony_id, slot)): Path<(String, u64)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = parse_id(ceremony_id)?;
+    let Some(signer) = &api.options.pq else {
+        let why = "no leanXMSS on this node".into();
+        return Err((StatusCode::SERVICE_UNAVAILABLE, why));
+    };
+    let Some(proof) = signer.vrf_proof(id.clone(), slot).await else {
+        let why = format!("no VRF proof for slot {slot} of {id} on this node");
+        return Err((StatusCode::NOT_FOUND, why));
+    };
+    let proof: Vec<_> = proof
+        .iter()
+        .map(|node| format!("0x{}", hex::encode(node)))
+        .collect();
+    Ok(Json(serde_json::json!({ "slot": slot, "proof": proof })))
 }
 
 /// `GET /pq/status/{ceremony_id}`: a leanXMSS dealer ceremony as committed on this node.

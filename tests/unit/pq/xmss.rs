@@ -3,8 +3,8 @@
 
 use super::*;
 
-/// A signature made by the reference library, `py-lean-pq 0.23.0b3`
-/// (`tests/fixtures/pq/reference.py make`): public key, message and signature, one hex line each.
+/// The known-answer test of the consensus-specs `pq` branch for `py-lean-pq 0.24.0b1`
+/// (`tests/fixtures/pq/reference.py`): public key, message and signature, one hex line each.
 fn reference() -> (PublicKey, Message, Signature) {
     let mut lines = include_str!("../../fixtures/pq/lean_xmss.hex")
         .lines()
@@ -18,7 +18,7 @@ fn reference() -> (PublicKey, Message, Signature) {
 #[test]
 fn the_reference_signature_verifies() {
     let (key, message, signature) = reference();
-    assert_eq!(signature.leaf, 7);
+    assert_eq!(signature.leaf, 2_781_052_441);
     assert!(verify(&key, &message, &signature));
 }
 
@@ -58,7 +58,9 @@ fn bytes_round_trip() {
 #[test]
 fn grind_takes_the_least_trial() {
     let (key, message, signature) = reference();
-    let (randomizer, digits) = key.grind(7, &signature.randomizer, &message).unwrap();
+    let (randomizer, digits) = key
+        .grind(signature.leaf, &signature.randomizer, &message)
+        .unwrap();
     assert_eq!(randomizer, signature.randomizer);
     assert_eq!(
         digits.iter().map(|digit| u32::from(*digit)).sum::<u32>(),
@@ -66,14 +68,14 @@ fn grind_takes_the_least_trial() {
     );
 
     let base = [0x5a; N];
-    let (randomizer, _) = key.grind(7, &base, &message).unwrap();
+    let (randomizer, _) = key.grind(signature.leaf, &base, &message).unwrap();
     let before = (0..)
         .map(|c| randomizer_plus(&base, c))
         .take_while(|trial| *trial != randomizer);
     assert!(
         before
             .take(1000)
-            .all(|trial| codeword(&key.digest(7, &trial, &message)).is_none())
+            .all(|trial| codeword(&key.digest(signature.leaf, &trial, &message)).is_none())
     );
 }
 
