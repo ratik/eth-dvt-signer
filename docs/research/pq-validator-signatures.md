@@ -620,7 +620,9 @@ On a GCP confidential VM, after the tests on the remote server:
   signing latency here is the disk's sync time.
 - The VRF tree of 2^32 leaves, measured on the same server (2026-12-15, release build, 11
   threads, the ignored test `the_whole_tree_at_full_size`): built in 15.7 minutes; a proof for
-  a slot in 77 ms; 4.7 MB kept. It costs more than the key itself.
+  a slot in 77 ms; 4.7 MB kept. It costs more than the key itself. With the threads taking
+  subtrees from a shared counter: 15.4 minutes on this server, where the equal split lost
+  little; what it gains on the 2-core VMs of the GCP run is not measured.
 - A whole ceremony in real TEEs (2026-12-15, `integration/tee/gcp/gcp.sh pq`, run
   `pq-20261215T115415Z`): four sealed nodes on GCP Confidential VMs (Intel TDX,
   `c3-standard-4`: 4 vCPUs, 2 cores), a 3-of-4 key of 2^18 leaves and a VRF tree of depth 32,
