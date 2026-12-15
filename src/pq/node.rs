@@ -33,6 +33,10 @@ use zeroize::Zeroizing;
 /// Bytes of one read at most: what fits a p2p message with room to spare.
 pub const PIECE: u32 = 512 * 1024;
 const _: () = assert!(threshold::CHUNK_LEAVES * RECORD_LEN <= PIECE as usize);
+/// `cpk` is synced every this many chunks (about 16 MB) as it is written. One sync of the whole
+/// file at the end held every other sync on the disk, consensus's among them, for seconds.
+const SYNC_CHUNKS: u64 = 64;
+const SYNC_BYTES: u64 = SYNC_CHUNKS * (threshold::CHUNK_LEAVES * RECORD_LEN) as u64;
 
 /// A file of a ceremony that a node serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +207,9 @@ impl<E: Storage + Spawner> Node<E> {
                             let next = offset + chunk.len() as u64;
                             blob.write_at(offset, chunk, Default::default()).await?;
                             offset = next;
+                            if offset % SYNC_BYTES == 0 {
+                                blob.sync().await?;
+                            }
                         }
                     }
                     blob.sync().await?;
@@ -285,6 +292,9 @@ impl<E: Storage + Spawner> Node<E> {
             let next = offset + chunk.len() as u64;
             blob.write_at(offset, chunk, Default::default()).await?;
             offset = next;
+            if offset % SYNC_BYTES == 0 {
+                blob.sync().await?;
+            }
         }
         blob.sync().await?;
         drop(blob);

@@ -90,8 +90,8 @@ fn signing_while_a_leanxmss_key_is_made() {
         .collect();
     let status = format!("/pq/status/{CEREMONY}");
 
-    // (phase, the node asked, milliseconds, signed)
-    let mut samples: Vec<(&str, usize, f64, bool)> = Vec::new();
+    // (phase, the node asked, milliseconds, signed, seconds into the phase)
+    let mut samples: Vec<(&str, usize, f64, bool, f64)> = Vec::new();
     let mut phase = "before";
     let (start, mut since) = (Instant::now(), Instant::now());
     let mut phases = Vec::new();
@@ -136,7 +136,8 @@ fn signing_while_a_leanxmss_key_is_made() {
         let sent = Instant::now();
         let (code, _) = network.eth2_sign(via, &key, &request);
         let elapsed = sent.elapsed();
-        samples.push((phase, via, elapsed.as_secs_f64() * 1000.0, code == 200));
+        let at = since.elapsed().as_secs_f64();
+        samples.push((phase, via, elapsed.as_secs_f64() * 1000.0, code == 200, at));
         std::thread::sleep(Duration::from_millis(100).saturating_sub(elapsed));
     }
 
@@ -165,6 +166,31 @@ fn signing_while_a_leanxmss_key_is_made() {
                 pick(99),
                 times[times.len() - 1],
             );
+        }
+    }
+
+    // The slow requests, each with its coordinator's own timings: the n-th request signed through
+    // a node is the n-th `signed validator duty` line of its log.
+    for via in [DEALER, 0] {
+        let log = network.log(via);
+        let mut lines = log
+            .lines()
+            .filter(|line| line.contains("signed validator duty"));
+        for sample in samples.iter().filter(|sample| sample.1 == via && sample.3) {
+            let line = lines.next().unwrap_or("no log line");
+            if sample.2 > 1000.0 {
+                let timings: Vec<&str> = line
+                    .split_whitespace()
+                    .filter(|field| field.contains("_ms="))
+                    .collect();
+                println!(
+                    "  slow: {} at {:.1} s, via node {via}, {:.0} ms: {}",
+                    sample.0,
+                    sample.4,
+                    sample.2,
+                    timings.join(" ")
+                );
+            }
         }
     }
 }

@@ -559,9 +559,14 @@ On a GCP confidential VM, after the tests on the remote server:
   to 6 CPU threads and each other node to 2, one attestation every 100 ms. A 3-of-4 key of 2^18
   leaves: key generation 93 s on 5 threads, then all three keyholders had `cpk` in 16 s. No
   request failed. Latency p50 / p99 through the dealer: 301 / 640 ms before, 307 / 604 ms during
-  key generation (through another node 293 / 655 and 304 / 739). During the 16 s of transfer,
-  30 requests: p50 unchanged, but one took 4.0 s through the dealer and one 1.1 s through
-  another node. Too few samples to say more; to repeat with a longer transfer (WAN, GCP).
+  key generation (through another node 293 / 655 and 304 / 739): key generation does not slow
+  signing. During the transfer one request in about fifteen took 2 to 4 s, in every run, all of
+  it in the consensus commit. The cause was the disk: a node wrote `cpk` and synced the whole
+  1 GB once at the end, which held every other sync on the same disk; with the nodes' data in
+  memory there was no slow request. Now `cpk` is synced every 16 MB as it is written: in two
+  runs the slowest request of the transfer took 0.76 s (p50 about 420 ms against 300 before
+  it), and the transfer 22 s. On this disk a signature costs about 300 ms, in memory 25 ms:
+  signing latency here is the disk's sync time.
 - Transfer time of `cpk` to the nodes.
 - Signing on a WAN against the attestation deadline: three round trips, the search for `R`, and
   the repeat of the search by each keyholder.
