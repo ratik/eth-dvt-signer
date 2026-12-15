@@ -13,6 +13,7 @@ use sha3::{
     Shake256,
     digest::{ExtendableOutput as _, Update as _},
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const NODE_LEN: usize = 36;
 pub type Node = [u8; NODE_LEN];
@@ -102,18 +103,34 @@ impl Tree {
     /// [`CUT`] it is the validator's; smaller ones are for tests.
     pub fn build(seed: &Seed, depth: u32, cut: u32, threads: usize) -> Self {
         assert!(cut <= depth && depth <= DEPTH && threads > 0);
-        let mut nodes = vec![[0; NODE_LEN]; 1 << (depth - cut)];
-        let share = nodes.len().div_ceil(threads);
-        std::thread::scope(|scope| {
-            for (thread, part) in nodes.chunks_mut(share).enumerate() {
-                scope.spawn(move || {
-                    for (at, node) in part.iter_mut().enumerate() {
-                        let index = (thread * share + at) as u64;
-                        *node = subtree(seed, cut, index).pop().expect("a root")[0];
-                    }
-                });
-            }
+        // The threads take the next subtree from a shared counter: with equal parts fixed in
+        // advance, a thread that has a core to itself ends early and the core idles.
+        let count = 1usize << (depth - cut);
+        let next = AtomicUsize::new(0);
+        let made: Vec<Vec<(usize, Node)>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut made = Vec::new();
+                        loop {
+                            let at = next.fetch_add(1, Ordering::Relaxed);
+                            if at >= count {
+                                break made;
+                            }
+                            let root = subtree(seed, cut, at as u64).pop().expect("a root")[0];
+                            made.push((at, root));
+                        }
+                    })
+                })
+                .collect();
+            let made = workers.into_iter().map(|worker| worker.join());
+            made.map(|made| made.expect("the tree does not panic"))
+                .collect()
         });
+        let mut nodes = vec![[0; NODE_LEN]; count];
+        for (at, node) in made.into_iter().flatten() {
+            nodes[at] = node;
+        }
         let mut levels = vec![nodes];
         for _ in cut..depth {
             levels.push(above(&levels[levels.len() - 1]));

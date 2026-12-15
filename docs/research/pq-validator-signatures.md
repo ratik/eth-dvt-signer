@@ -458,11 +458,13 @@ keyholder gets a sealed share and acknowledges it.
    (`attestation::config`). A node without the flag checks no dealer.
    - Tests: a node's check against a fake issuer (`tests/unit/pq/node.rs`); on real processes,
      sealed nodes on the fake `gcp-tdx` platform take a sealed dealer's shares and refuse a
-     plain dealer's (`tests/e2e/pq.rs`).
+     plain dealer's (`tests/e2e/pq.rs`). On nodes sealed on a fake SEV-SNP chip, the dealer's
+     report has the manifest's digest and its keys in `REPORT_DATA`, and nodes with an SEV-SNP
+     policy check the report and refuse it, since a fake chip's report is not signed by a
+     VCEK. That a real chip's report is accepted is for real hardware to show.
    - Not done: the evidence is not in the replicated state or in `GET /pq/status`, only in the
      files of the dealer and of the nodes that checked it. A ceremony whose dealer is refused
-     stays open: there is no abort yet. `sev-snp` is covered by the shared `check::verify`
-     only, not by a ceremony test.
+     stays open: there is no abort yet.
 5. The check of the key by every quorum, and the preregistration.
    - Done: the check. With the manifest the dealer gives the record and the path of leaf 0,
      which the state checks against the key. With its acknowledgment each keyholder gives its
@@ -632,9 +634,9 @@ On a GCP confidential VM, after the tests on the remote server:
   - BLS signing all the while, one attestation every 32 s, in turn through the dealer and
     through another node: 252 signed, none failed. Median 133 to 138 ms before the ceremony
     and 139 ms during it; the slowest 162 ms. The ceremony does not slow signing.
-  - Seen on the VMs' CPU graphs: the tree's work is split into three equal parts in advance,
-    and on 2 cores one thread finishes early and its core idles. To fix: threads take the next
-    subtree from a shared counter.
+  - Seen on the VMs' CPU graphs: the tree's work was split into three equal parts in advance,
+    and on 2 cores one thread finished early and its core idled. Fixed after the run: the
+    threads take the next subtree from a shared counter.
   - Not measured apart: the transfer of `cpk` (inside the 63 minutes).
 - Transfer time of `cpk` to the nodes.
 - Signing on a WAN against the attestation deadline: three round trips, the search for `R`, and

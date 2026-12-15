@@ -124,6 +124,108 @@ fn a_node_with_a_policy_takes_a_share_only_from_an_attested_dealer() {
     assert_eq!(network.get(0, &plain).1["installed"], false);
 }
 
+/// Every node is sealed on a fake SEV-SNP chip. The dealer attests its manifest with a report
+/// whose `REPORT_DATA` binds its keys and the manifest's digest, and nodes without a policy take
+/// their shares. Nodes with an SEV-SNP policy check the report and refuse it: a fake chip's
+/// report is not signed by the VCEK (as `mpc-admin attest` refuses these nodes in TEE-7). A real
+/// chip's report is for real hardware to show.
+#[test]
+fn a_dealer_on_sev_snp_attests_its_manifest_in_report_data() {
+    use eth_dvt_signer::attestation::{Statement, snp};
+    const DEALER: usize = 2;
+    let (network, _gcp, _operator, statements) = crate::tee::network_with_vault(
+        |_, id| crate::tee::snp_vault_args(id as u8 + 1),
+        |_| Vec::new(),
+    );
+    let identities: Vec<Value> = network
+        .all()
+        .into_iter()
+        .map(|node| network.get(node, "/identity").1["identity"].clone())
+        .collect();
+    let start = |ceremony: &str| {
+        let request = json!({
+            "ceremony_id": ceremony,
+            "participants": identities,
+            "dealer": identities[DEALER],
+            "log_leaves": 1,
+            "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
+            "vrf_depth": 6,
+        });
+        let (code, body) = network.approved(0, "pq-start", request);
+        assert_eq!(code, 202, "{body}");
+        format!("/pq/status/{ceremony}")
+    };
+
+    let status = start("approved.pq-snp");
+    network.wait_until("every node takes the SEV-SNP dealer's share", || {
+        network
+            .all()
+            .into_iter()
+            .all(|node| network.get(node, &status).1["installed"] == true)
+    });
+    // The dealer's statement, as it keeps and serves it: the one small file of its data that
+    // answers the manifest's digest.
+    let digest = network.get(0, &status).1["manifest_digest"].clone();
+    let digest = digest.as_str().unwrap().to_string();
+    let mut files = vec![network.data_dir(DEALER)];
+    let mut found = None;
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            files.extend(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else if std::fs::metadata(&path).unwrap().len() < 1 << 20 {
+            let bytes = std::fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            if let (true, Some(from), Some(to)) = (
+                text.contains(&digest),
+                text.find("{\"index\""),
+                text.rfind('}'),
+            ) {
+                found = serde_json::from_str::<Statement>(&text[from..=to]).ok();
+            }
+        }
+    }
+    let statement = found.expect("the dealer's statement of the manifest");
+    let evidence = statement.evidence.expect("evidence");
+    assert_eq!(
+        (evidence.platform.as_str(), &evidence.nonce),
+        ("sev-snp", &digest)
+    );
+    assert_eq!(statement.keys, statements[DEALER].keys);
+    let nonce = hex::decode(&digest[2..]).unwrap();
+    let (report, vcek) = snp::decode(&evidence).unwrap();
+    assert!(vcek.is_some(), "the VCEK is attached");
+    assert_eq!(
+        report.report_data(),
+        snp::report_data(&statement.keys, &nonce, &[0; 32])
+    );
+
+    // With an SEV-SNP policy, nodes 0 and 1 check the next dealer's report and refuse it.
+    let policy = json!({
+        "platform": "sev-snp",
+        "products": ["Milan"],
+        "measurements": ["5e".repeat(48)],
+        "min_tcb": {"boot_loader": 0, "tee": 0, "snp": 0, "microcode": 0},
+    });
+    let path = network.dir.join("pq-snp-policy.json");
+    std::fs::write(&path, policy.to_string()).unwrap();
+    let flags = ["--pq-dealer-policy".to_string(), path.display().to_string()];
+    for node in [0, 1] {
+        network.restart_node_with_more_args(node, &flags);
+    }
+    network.wait_for_ready(&network.all());
+    let checked = start("approved.pq-snp-checked");
+    network.wait_until("nodes 0 and 1 refuse the fake chip's report", || {
+        [0, 1]
+            .into_iter()
+            .all(|node| network.count(node, "error=the dealer's attestation: ") > 0)
+    });
+    assert_eq!(network.get(0, &checked).1["installed"], false);
+}
+
 /// A measurement, not a check: BLS attestation signing on the same four processes before a
 /// leanXMSS ceremony, while the dealer makes the key, and while the keyholders fetch `cpk`.
 /// Every node is pinned to its own CPUs (`taskset`, Linux), the dealer to six of twelve, so the

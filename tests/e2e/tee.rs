@@ -139,7 +139,7 @@ pub(crate) fn network_with(
 }
 
 /// Like [network_with], node `i` with the vault arguments `vault(gcp, i)`.
-fn network_with_vault(
+pub(crate) fn network_with_vault(
     vault: impl Fn(&FakeGcp, usize) -> Vec<String>,
     env: impl Fn(usize) -> Vec<(String, String)>,
 ) -> (TestNetwork, FakeGcp, Operator, Vec<Statement>) {
@@ -846,7 +846,7 @@ fn tee_6_an_image_upgrade_keeps_the_vault_and_retires_the_old_image() {
 }
 
 /// The `sev-snp` vault on fake chip `chip` (`--snp-fake-chip`).
-fn snp_vault_args(chip: u8) -> Vec<String> {
+pub(crate) fn snp_vault_args(chip: u8) -> Vec<String> {
     vec![
         "--vault".into(),
         "sev-snp".into(),
