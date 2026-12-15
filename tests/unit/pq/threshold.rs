@@ -161,8 +161,13 @@ fn key_generation_at_full_size() {
     let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
     let start = std::time::Instant::now();
     let mut dealing = Dealing::new(&mut StdRng::seed_from_u64(7), 7, 5, 18).unwrap();
-    while let Some(chunk) = dealing.chunk() {
-        file.write_all(&chunk).unwrap();
+    let threads = std::thread::available_parallelism().map_or(1, usize::from) - 1;
+    loop {
+        let made = dealing.chunks(threads.max(1));
+        if made.is_empty() {
+            break;
+        }
+        made.iter().for_each(|chunk| file.write_all(chunk).unwrap());
     }
     file.flush().unwrap();
     let chunks = start.elapsed();
@@ -170,7 +175,7 @@ fn key_generation_at_full_size() {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let peak = status.lines().find(|line| line.starts_with("VmHWM"));
     println!(
-        "5 of 7, 2^18 leaves: chunks {chunks:?}, with the tree {:?}; cpk {} bytes, public file {} bytes; {}",
+        "5 of 7, 2^18 leaves, {threads} threads: chunks {chunks:?}, with the tree {:?}; cpk {} bytes, public file {} bytes; {}",
         start.elapsed(),
         std::fs::metadata(&path).unwrap().len(),
         dealt.public.encode_size(),

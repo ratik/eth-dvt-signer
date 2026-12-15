@@ -198,11 +198,8 @@ pub struct Dealt {
     pub shares: Vec<Share>,
 }
 
-/// Key generation in steps, so that `cpk` never has to be in memory whole: [`Self::chunk`] until
-/// it gives `None`, then [`Self::finish`]. The master key exists only inside this value.
-///
-/// shortcut: one thread, about 288 PRF evaluations per leaf; split the leaf range over threads
-/// when keygen time is measured.
+/// Key generation in steps, so that `cpk` never has to be in memory whole: [`Self::chunks`]
+/// until it gives nothing, then [`Self::finish`]. The master key exists only inside this value.
 pub struct Dealing {
     master: Master,
     n: u8,
@@ -242,16 +239,11 @@ impl Dealing {
         })
     }
 
-    /// The next [`CHUNK_LEAVES`] records of `cpk`, [`RECORD_LEN`] bytes per leaf, in order.
-    /// `None` after the last.
-    pub fn chunk(&mut self) -> Option<Vec<u8>> {
-        let first = self.leaves.len();
-        let end = (first + CHUNK_LEAVES).min(1 << self.log_leaves);
-        if first == end {
-            return None;
-        }
+    /// The records of the leaves `first..end` of `cpk`, and the leaves' hashes.
+    fn records(&self, first: usize, end: usize) -> (Vec<u8>, Vec<Digest>) {
         let (master, param) = (&self.master, &self.param);
         let mut bytes = vec![0; (end - first) * RECORD_LEN];
+        let mut leaves = Vec::with_capacity(end - first);
         for (leaf, record) in (first as u32..).zip(bytes.as_chunks_mut::<RECORD_LEN>().0) {
             let mut ends = [[0; N]; V];
             for (chain, end) in ends.iter_mut().enumerate() {
@@ -273,10 +265,34 @@ impl Dealing {
                 }
                 *end = value;
             }
-            self.leaves.push(xmss::leaf_hash(param, leaf, &ends));
+            leaves.push(xmss::leaf_hash(param, leaf, &ends));
         }
-        self.chunks.push(Sha256::digest(&bytes).into());
-        Some(bytes)
+        (bytes, leaves)
+    }
+
+    /// The next chunks of `cpk`, in order, `count` of them or fewer at the end: each is
+    /// [`CHUNK_LEAVES`] records of [`RECORD_LEN`] bytes, and each is made on a thread of its own.
+    /// Empty after the last.
+    pub fn chunks(&mut self, count: usize) -> Vec<Vec<u8>> {
+        let (first, leaves) = (self.leaves.len(), 1usize << self.log_leaves);
+        let this = &*self;
+        let made: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (first..leaves)
+                .step_by(CHUNK_LEAVES)
+                .take(count)
+                .map(|at| scope.spawn(move || this.records(at, (at + CHUNK_LEAVES).min(leaves))))
+                .collect();
+            let made = threads.into_iter().map(|thread| thread.join());
+            made.map(|chunk| chunk.expect("key generation does not panic"))
+                .collect()
+        });
+        made.into_iter()
+            .map(|(bytes, leaves)| {
+                self.leaves.extend(leaves);
+                self.chunks.push(Sha256::digest(&bytes).into());
+                bytes
+            })
+            .collect()
     }
 
     /// The key, once every chunk is made.
@@ -298,10 +314,15 @@ pub fn deal(
     cpk: &mut impl io::Write,
 ) -> io::Result<Dealt> {
     let mut dealing = Dealing::new(rng, n, t, log_leaves)?;
-    while let Some(chunk) = dealing.chunk() {
-        cpk.write_all(&chunk)?;
+    loop {
+        let chunks = dealing.chunks(4);
+        if chunks.is_empty() {
+            return Ok(dealing.finish());
+        }
+        for chunk in chunks {
+            cpk.write_all(&chunk)?;
+        }
     }
-    Ok(dealing.finish())
 }
 
 /// A keyholder's opening of `message` at `leaf` under `randomizer`, for `quorum`: its share of

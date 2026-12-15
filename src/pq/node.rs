@@ -137,8 +137,8 @@ impl<E: Storage + Spawner> Node<E> {
     /// same one again until the state shows it. `source` is where the dealer's files are; the
     /// dealer itself reads its own.
     ///
-    /// The dealer's call returns when the key is made: the key is made on a thread of its own,
-    /// and `cpk` goes to the disk chunk by chunk, on the dealer and on a keyholder.
+    /// The dealer's call returns when the key is made: the key is made off the calling task, on
+    /// all cores but one, and `cpk` goes to the disk chunk by chunk, on the dealer and on a keyholder.
     pub async fn advance(
         &mut self,
         ceremony: &Ceremony,
@@ -191,10 +191,19 @@ impl<E: Storage + Spawner> Node<E> {
                     let (blob, _) = context.open(&partition, &cpk).await?;
                     blob.resize(len).await?;
                     let mut offset = 0;
-                    while let Some(chunk) = dealing.chunk() {
-                        let next = offset + chunk.len() as u64;
-                        blob.write_at(offset, chunk, Default::default()).await?;
-                        offset = next;
+                    // One core stays free for the node's other work.
+                    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+                    let threads = threads.saturating_sub(1).max(1);
+                    loop {
+                        let chunks = dealing.chunks(threads);
+                        if chunks.is_empty() {
+                            break;
+                        }
+                        for chunk in chunks {
+                            let next = offset + chunk.len() as u64;
+                            blob.write_at(offset, chunk, Default::default()).await?;
+                            offset = next;
+                        }
                     }
                     blob.sync().await?;
                     Ok::<_, commonware_runtime::Error>(dealing.finish())
