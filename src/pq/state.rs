@@ -59,8 +59,8 @@ fn tagged(tag: &[u8], manifest: &[u8; 32]) -> [u8; 32] {
 /// The message every quorum signs at [`CHECK_LEAF`] to end the ceremony of `manifest` (its
 /// digest).
 ///
-/// shortcut: a message of the ceremony's own. It becomes the validator's preregistration when
-/// the manifest has the VRF root and the withdrawal credentials.
+/// A message of the ceremony's own, not the validator's preregistration: that is signed later,
+/// when its format is fixed (docs/research/pq-validator-signatures.md, §6.4).
 pub fn check_message(manifest: &[u8; 32]) -> xmss::Message {
     let mut message = [0; xmss::MESSAGE_LEN];
     message[..32].copy_from_slice(&tagged(b"eth-dvt-signer/pq/v1/check/message", manifest));

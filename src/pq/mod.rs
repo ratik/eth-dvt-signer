@@ -14,5 +14,6 @@ pub mod node;
 pub mod state;
 pub mod threshold;
 pub mod tprf;
+pub mod vrf;
 pub mod wire;
 pub mod xmss;

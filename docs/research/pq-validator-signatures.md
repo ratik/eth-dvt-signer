@@ -473,15 +473,18 @@ keyholder gets a sealed share and acknowledges it.
      keyholder or the dealer (no identification, §6.1). Each keyholder's keys are used at one
      point of each chain only, so a wrong key elsewhere still shows later as an invalid
      signature, a missed duty.
-   - Shortcut: the message is the ceremony's own (a hash of the manifest), not the validator's
-     preregistration. Leaf 0 is spent on it.
-   - Not done: `vrf_seed` and the VRF root, the withdrawal credentials as a parameter of the
-     ceremony, and the preregistration as the message. From the `pq` branch (read 2026-12-15,
-     `validator.md`, `beacon-chain.md`): the binding is `pubkey`, `withdrawal_credentials` and
-     `vrf_root`, and to change it the validator makes a new key, so all three are fixed at key
-     generation. A system contract verifies the signature (EIP-8205): the bytes it signs are
-     not in the consensus spec and are not read yet. The VRF tree is `shake256` over 2^32
-     leaves of 36 bytes, secrets in batches of 1,024.
+   - The message is the ceremony's own (a hash of the manifest), not the validator's
+     preregistration (below). Leaf 0 is spent on it.
+   - Done: the VRF tree as a library (`src/pq/vrf.rs`): the root, the proof for a slot and its
+     check, after `validator.md` and `beacon-chain.md` of the `pq` branch. A node keeps the
+     levels from 16 above the leaves up (4.7 MB) and makes the lower part of a proof again from
+     the seed. The root and a proof of a tree of depth 12 are the same bytes as the spec's
+     functions give (`tests/fixtures/pq/vrf_reference.py`, standard library only).
+   - Not done: the ceremony does not use it yet. To add: the withdrawal credentials as an
+     approved parameter of the ceremony, `vrf_seed` in each sealed share, the VRF root in the
+     manifest.
+   - Put off (decided 2026-12-15): the preregistration signature. See "After the
+     preregistration format is fixed" in §6.4.
 
 ## 6. Open questions
 
@@ -601,11 +604,45 @@ On a GCP confidential VM, after the tests on the remote server:
   runs the slowest request of the transfer took 0.76 s (p50 about 420 ms against 300 before
   it), and the transfer 22 s. On this disk a signature costs about 300 ms, in memory 25 ms:
   signing latency here is the disk's sync time.
+- The VRF tree of 2^32 leaves, measured on the same server (2026-12-15, release build, 11
+  threads, the ignored test `the_whole_tree_at_full_size`): built in 15.7 minutes; a proof for
+  a slot in 77 ms; 4.7 MB kept. It costs more than the key itself.
 - Transfer time of `cpk` to the nodes.
 - Signing on a WAN against the attestation deadline: three round trips, the search for `R`, and
   the repeat of the search by each keyholder.
 
 ### 6.4 Later
+
+#### After the preregistration format is fixed
+
+Decided 2026-12-15: the ceremony does not sign the preregistration. Its check signs a message of
+its own at leaf 0. The preregistration is signed later, by the signing protocol, at any unused
+leaf, when its format is fixed.
+
+Why: on 2026-12-15 no source gives the bytes that an XMSS preregistration signs.
+- The `pq` branch (`validator.md`, "Preregister") says a system contract verifies the signature
+  and emits a `ValidatorPreregistrationRequest` (`pubkey`, `withdrawal_credentials`, `vrf_root`)
+  without it. It does not say what is hashed and signed.
+- EIP-8205 on the EIPs master branch is about BLS: a BLS signature over
+  `compute_signing_root(ValidatorPreregistration, DOMAIN_PREREGISTRATION)`, verified by the
+  consensus layer, no VRF root; the request type and the contract address are TBD there.
+- Obol's notes do the same as we do: a proof of possession at leaf 0, the preregistration at
+  another leaf.
+
+To do when the format is fixed:
+1. Read the contract's text: the signed bytes (fields, order, hash, domain, chain or contract
+   binding), the calldata layout, and whether it limits the leaf.
+2. A duty type for the preregistration in the signing protocol: built from the key, the
+   withdrawal credentials and the VRF root of the installed ceremony, and authorized by the
+   approvers (it fixes the withdrawal credentials for good).
+3. `mpc-admin` output of the request and the signature in the contract's calldata layout.
+4. Check the signature against the reference verifier, and the whole request on a pq devnet.
+5. Decide whether the ceremony's check should sign the preregistration at leaf 0 after all, in
+   place of its own message: only if the format has nothing that is unknown at key generation.
+6. Renewal: an expired binding is resubmitted with the same request and signature, so the
+   signature must be kept (where: to decide).
+
+#### Other
 
 - Web3Signer or beacon-API types for PQ duties.
 - Import of an existing XMSS key through the dealer path.
