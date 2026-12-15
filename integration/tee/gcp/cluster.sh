@@ -148,6 +148,13 @@ activate_validator() {
 	} >"$run/admin/activate.txt" 2>&1
 }
 
+# duty_body TARGET: the Web3Signer request of an attestation with the target epoch TARGET.
+duty_body() {
+	local target="$1" root
+	root="0x$(printf '%02x' $((target % 256)))$(printf '%062d' 0)"
+	echo "{\"type\":\"ATTESTATION\",\"fork_info\":{\"fork\":{\"previous_version\":\"0x05000000\",\"current_version\":\"0x06000000\",\"epoch\":\"411392\"},\"genesis_validators_root\":\"$CHAIN\"},\"attestation\":{\"slot\":\"$((target * 32))\",\"index\":\"0\",\"beacon_block_root\":\"$root\",\"source\":{\"epoch\":\"$((target - 1))\",\"root\":\"0x$(printf '%064d' 0)\"},\"target\":{\"epoch\":\"$target\",\"root\":\"$root\"}}}"
+}
+
 # The restart floor epoch node INDEX's current process logged, or 0 (audit L-1).
 floor_epoch() {
 	serial "$(instance "$1")" | tail -n "+$(($(cat "$run/$(instance "$1").from" 2>/dev/null || echo 0) + 1))" |
@@ -168,8 +175,7 @@ duty() {
 		sleep 2
 	done
 	LAST_TARGET=$target
-	root="0x$(printf '%02x' $((target % 256)))$(printf '%062d' 0)"
-	body="{\"type\":\"ATTESTATION\",\"fork_info\":{\"fork\":{\"previous_version\":\"0x05000000\",\"current_version\":\"0x06000000\",\"epoch\":\"411392\"},\"genesis_validators_root\":\"$CHAIN\"},\"attestation\":{\"slot\":\"$((target * 32))\",\"index\":\"0\",\"beacon_block_root\":\"$root\",\"source\":{\"epoch\":\"$((target - 1))\",\"root\":\"0x$(printf '%064d' 0)\"},\"target\":{\"epoch\":\"$target\",\"root\":\"$root\"}}}"
+	body="$(duty_body "$target")"
 	answer="$(api "$via" POST "/api/v1/eth2/sign/$VALIDATOR_KEY" "$body")"
 	echo "duty target $target (floors up to $floor) via node $via: $(echo "$answer" | tr '\n' ' ')" >>"$run/duties.log"
 	[ "$(echo "$answer" | tail -n 1)" = 200 ] &&
@@ -361,6 +367,8 @@ PY
 		cp "$run/peers.json" "$run/config-$i-sealed/peers"
 		cp "$run/operator/ca.pem" "$run/config-$i-sealed/client-ca"
 		cp "$2" "$run/config-$i-sealed/approvers"
+		# More files of every node's configuration, if the run has any (RUN/node-files).
+		[ ! -d "$run/node-files" ] || cp "$run/node-files/"* "$run/config-$i-sealed/"
 		vm_config "$name" "$run/config-$i-sealed"
 		restart_vm "$name"
 	done

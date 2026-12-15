@@ -181,6 +181,9 @@ tee_qemu() {
 	# (mkosi's namespaces) and no devices; the VMs run as the host user with /dev/kvm only, and
 	# no network beyond QEMU's user-mode one. TEE_REPRO=0 skips the second build;
 	# TEE_IMAGE_VERSION=V builds the images of version V (integration/tee/README.md).
+	# TEE_FEATURES=F adds the cargo features F to every signer and host tool built here: only
+	# for a research image (`pq`), never for one that is deployed.
+	local features="${TEE_FEATURES:+,$TEE_FEATURES}"
 	local nodes="${1:-4}" tools name run status=0
 	# shellcheck source=../../tee/versions.env
 	source "$repo/integration/tee/versions.env"
@@ -219,7 +222,8 @@ tee_qemu() {
 		docker run --rm -u "$(id -u):$(id -g)" -v "$IT_HOME/cargo-home:/it/cargo-home" \
 			"${volume[@]}" -v "$repo:/it/src:ro" -v "$run:/it/out" \
 			-e CARGO_HOME=/it/cargo-home -w /it/src "$RUST_IMAGE" sh -c "
-				cargo build --locked --release ${bins[*]} --target-dir /it/tee/target &&
+				cargo build --locked --release ${features:+--features ${features#,}} ${bins[*]} \
+					--target-dir /it/tee/target &&
 				for bin in $copies; do
 					cp /it/tee/target/release/\$bin /it/out/\$bin-$target || exit 1
 				done" \
@@ -235,7 +239,7 @@ tee_qemu() {
 	docker run --rm -u "$(id -u):$(id -g)" -v "$IT_HOME/cargo-home:/it/cargo-home" \
 		-v "$IT_HOME/tee/target-hooks:/it/tee/target" -v "$repo:/it/src:ro" -v "$run:/it/out" \
 		-e CARGO_HOME=/it/cargo-home -w /it/src "$RUST_IMAGE" sh -c "
-			cargo build --locked --release --features test-hooks --bin tee-fake-gcp \
+			cargo build --locked --release --features test-hooks$features --bin tee-fake-gcp \
 				--bin mpc-admin --bin mpc-keytool --target-dir /it/tee/target &&
 			cp /it/tee/target/release/tee-fake-gcp /it/tee/target/release/mpc-admin \
 				/it/tee/target/release/mpc-keytool /it/out/host-bin/" \
@@ -251,7 +255,7 @@ tee_qemu() {
 	docker run --rm -u "$(id -u):$(id -g)" -v "$IT_HOME/cargo-home:/it/cargo-home" \
 		-v "$IT_HOME/tee/target-fake:/it/tee/target" -v "$repo:/it/src:ro" -v "$run:/it/out" \
 		-e CARGO_HOME=/it/cargo-home -w /it/src "$RUST_IMAGE" sh -c "
-			cargo build --locked --release --features fake-gcp --bin eth-dvt-signer \
+			cargo build --locked --release --features fake-gcp$features --bin eth-dvt-signer \
 				--target-dir /it/tee/target &&
 			cp /it/tee/target/release/eth-dvt-signer /it/out/eth-dvt-signer-fake" \
 		>"$run/cargo-fake.log" 2>&1 || {

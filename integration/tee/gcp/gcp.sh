@@ -22,6 +22,8 @@
 #                                 VM); every VM, disk and address of the run deleted on any exit
 #   gcp.sh upgrade OLD NEW        four sealed nodes of OLD moved to NEW on their VMs, one at a
 #                                 time, while both are admitted; then OLD retired and refused
+#   gcp.sh pq IMAGE [MPC-ADMIN]   research (cargo feature `pq`): a leanXMSS dealer ceremony on four
+#                                 sealed nodes of IMAGE, with duties signed all the while (pq.sh)
 #   gcp.sh teardown               delete whatever a run left (VMs, disks, addresses)
 #   gcp.sh anchor-up              a test anchor bucket (docs/anchor.md): retention ANCHOR_RETENTION
 #                                 (default 1h), not locked; the VMs' account may create and read
@@ -421,6 +423,13 @@ run)
 	source "$here/cluster.sh"
 	cluster "$2" "${3:-}"
 	;;
+pq)
+	# shellcheck source=cluster.sh
+	source "$here/cluster.sh"
+	# shellcheck source=pq.sh
+	source "$here/pq.sh"
+	pq "$2" "${3:-}"
+	;;
 upgrade)
 	# shellcheck source=cluster.sh
 	source "$here/cluster.sh"
@@ -451,7 +460,7 @@ up | logs | down)
 	esac
 	;;
 *)
-	echo "usage: gcp.sh setup|image NAME TARBALL [MEASUREMENTS]|measure IMAGE|admit IMAGE...|run IMAGE [DEBUG-IMAGE]|upgrade OLD NEW|teardown|up IMAGE DIR|logs DIR OUT|down DIR" >&2
+	echo "usage: gcp.sh setup|image NAME TARBALL [MEASUREMENTS]|measure IMAGE|admit IMAGE...|run IMAGE [DEBUG-IMAGE]|pq IMAGE [MPC-ADMIN]|upgrade OLD NEW|teardown|up IMAGE DIR|logs DIR OUT|down DIR" >&2
 	exit 2
 	;;
 esac

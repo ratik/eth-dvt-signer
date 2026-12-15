@@ -470,6 +470,11 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         if verified.keys.identity != crate::import::hex0x(&dealer.encode()) {
             return Err(Error::Attestation("it attests another identity".into()));
         }
+        tracing::info!(
+            ceremony = %manifest.ceremony,
+            dealer = verified.describe(),
+            "the dealer's attestation of the manifest verifies"
+        );
         self.put(&file, bytes).await
     }
 

@@ -619,6 +619,23 @@ On a GCP confidential VM, after the tests on the remote server:
 - The VRF tree of 2^32 leaves, measured on the same server (2026-12-15, release build, 11
   threads, the ignored test `the_whole_tree_at_full_size`): built in 15.7 minutes; a proof for
   a slot in 77 ms; 4.7 MB kept. It costs more than the key itself.
+- A whole ceremony in real TEEs (2026-12-15, `integration/tee/gcp/gcp.sh pq`, run
+  `pq-20261215T115415Z`): four sealed nodes on GCP Confidential VMs (Intel TDX,
+  `c3-standard-4`: 4 vCPUs, 2 cores), a 3-of-4 key of 2^18 leaves and a VRF tree of depth 32,
+  started with `mpc-admin` by two approvers. The key was installed on every node, the same key
+  and VRF root, 262,143 leaves left. Each of the three other nodes verified Google's
+  attestation of the dealer for the manifest (the image's measurement and the dealer's VM),
+  with Google's key set fetched by the node.
+  - Time: the keyholders' keys 63 s; the dealer 65 minutes (the key, then its tree, on 3
+    threads); the other nodes 63 minutes (attestation, `cpk`, their trees, the check of the
+    key). 2 hours 9 minutes in all.
+  - BLS signing all the while, one attestation every 32 s, in turn through the dealer and
+    through another node: 252 signed, none failed. Median 133 to 138 ms before the ceremony
+    and 139 ms during it; the slowest 162 ms. The ceremony does not slow signing.
+  - Seen on the VMs' CPU graphs: the tree's work is split into three equal parts in advance,
+    and on 2 cores one thread finishes early and its core idles. To fix: threads take the next
+    subtree from a shared counter.
+  - Not measured apart: the transfer of `cpk` (inside the 63 minutes).
 - Transfer time of `cpk` to the nodes.
 - Signing on a WAN against the attestation deadline: three round trips, the search for `R`, and
   the repeat of the search by each keyholder.
