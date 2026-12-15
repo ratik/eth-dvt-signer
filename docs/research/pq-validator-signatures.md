@@ -490,8 +490,11 @@ keyholder gets a sealed share and acknowledges it.
      `Node::vrf_proof` makes a slot's proof from them. For a tree of depth 32 that is about 16
      minutes on the dealer and 16 on every other node, at the same time. The start may name a
      smaller depth, for tests; the approvers' text then says TEST ONLY.
-   - Not checked by a test: a keyholder that gets a seed of another root. The sealed share is
-     bound to the manifest, so a test cannot swap the seed without the dealer's code.
+   - Tests: every node makes a proof under the manifest's root; a keyholder whose share comes
+     with a seed of another root refuses it and keeps nothing (`tests/unit/pq/node.rs`).
+   - To measure on separate machines (GCP, §6.3): a whole ceremony with a tree of depth 32, and
+     BLS signing while every node builds its tree. One machine cannot show it: four nodes
+     cannot each have all its cores.
    - Put off (decided 2026-12-15): the preregistration signature. See "After the
      preregistration format is fixed" in §6.4.
 

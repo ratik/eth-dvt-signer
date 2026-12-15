@@ -308,3 +308,81 @@ fn a_keyholder_with_a_policy_demands_the_dealers_attestation_of_the_manifest() {
         assert_eq!(keyholder.get(&file, None).await, Some(attested));
     });
 }
+
+#[test]
+fn a_keyholder_refuses_a_seed_of_another_vrf_root() {
+    deterministic::Runner::default().start(|context| async move {
+        let (mut nodes, config) = nodes(&context, None);
+        let committee = &config.participants;
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut state = State::default();
+        state
+            .apply(&Command::Start(config.clone()), committee, 1)
+            .unwrap();
+        for node in &mut nodes {
+            let ceremony = state.get(&config.id).unwrap().clone();
+            let command = node.advance(&ceremony, &Nowhere, &mut rng).await;
+            state
+                .apply(&command.unwrap().unwrap(), committee, 2)
+                .unwrap();
+        }
+        let ceremony = state.get(&config.id).unwrap().clone();
+        let recipients = ceremony.recipients().unwrap();
+
+        // The test deals in the dealer's place: the manifest has the root of one seed, and the
+        // shares carry another.
+        let mut cpk = Vec::new();
+        let (threshold, leaves) = (config.threshold, config.log_leaves);
+        let dealt = threshold::deal(&mut rng, 4, threshold, leaves, &mut cpk).unwrap();
+        let root = vrf::Tree::build(&[1; 32], u32::from(config.vrf_depth), 0, 1).root();
+        let members = config.participants.iter().zip(&recipients);
+        let members = members
+            .map(|(identity, key)| Member {
+                identity: identity.clone(),
+                recipient: key.digest(),
+            })
+            .collect();
+        let manifest = Manifest::new(config.id.clone(), threshold, members, &dealt.public, root);
+        let (dealer, others) = nodes.split_first_mut().unwrap();
+        for (share, recipient) in dealt.shares.iter().zip(recipients) {
+            let sealed = dealing::seal(share, &[2; 32], &manifest, recipient).unwrap();
+            let file = File::Sealed(share.index()).name(&config.id);
+            dealer.put(&file, sealed.encode().to_vec()).await.unwrap();
+        }
+        let public = dealt.public.encode().to_vec();
+        dealer
+            .put(&File::Public.name(&config.id), public)
+            .await
+            .unwrap();
+        dealer
+            .put(&File::Cpk.name(&config.id), cpk.clone())
+            .await
+            .unwrap();
+        let record = cpk[..RECORD_LEN].try_into().unwrap();
+        let first = dealt
+            .public
+            .proof(crate::pq::state::CHECK_LEAF, record)
+            .unwrap();
+        let signed = SignedManifest::sign(&dealer.signer, manifest, first);
+        let key = signed.manifest.key;
+        state
+            .apply(&Command::Manifest(signed), committee, 3)
+            .unwrap();
+
+        let ceremony = state.get(&config.id).unwrap().clone();
+        let refused = others[0].advance(&ceremony, &*dealer, &mut rng).await;
+        assert!(
+            matches!(refused, Err(Error::Dealer("VRF seed"))),
+            "{refused:?}"
+        );
+        // It kept neither the share nor the seed.
+        assert!(
+            others[0]
+                .keyholder_of(&config.id, key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(others[0].vrf_proof(&config.id, 0).await.is_none());
+    });
+}
