@@ -549,11 +549,19 @@ On a GCP confidential VM, after the tests on the remote server:
 
 - Keygen time and memory for 2^18 leaves, 3-of-4 and 5-of-7 (`cpk` is written to disk as it is
   made, not held in memory).
-  Measured outside a TEE on the remote server (2026-12-14, release build, one thread, the ignored
-  test `key_generation_at_full_size`): 5-of-7, 2^18 leaves in 49 minutes, peak memory 15 MB,
-  `cpk` 1,019,215,872 bytes, public file 4.8 MB. The time is the PRF: 35 keys for 5-of-7, six
-  for 3-of-4. With the chunks made on all cores but one (11 threads of the server's 12): 8.9
-  minutes, peak memory 19 MB.
+  Measured outside a TEE on the remote server (6 cores, 12 threads; release build; the ignored
+  test `key_generation_at_full_size`): 5-of-7, 2^18 leaves on 11 threads in 3.6 minutes
+  (2026-12-15), peak memory 19 MB, `cpk` 1,019,215,872 bytes, public file 4.8 MB. The time is
+  the PRF: 35 keys for 5-of-7, six for 3-of-4. The figures of 2026-12-14 (49 minutes on one
+  thread, 8.9 on 11) were taken while another process held about 80% of the CPU: too high.
+- BLS signing while a key is made, measured on the same server (2026-12-15, the ignored e2e
+  test `signing_while_a_leanxmss_key_is_made`): four processes on loopback, the dealer pinned
+  to 6 CPU threads and each other node to 2, one attestation every 100 ms. A 3-of-4 key of 2^18
+  leaves: key generation 93 s on 5 threads, then all three keyholders had `cpk` in 16 s. No
+  request failed. Latency p50 / p99 through the dealer: 301 / 640 ms before, 307 / 604 ms during
+  key generation (through another node 293 / 655 and 304 / 739). During the 16 s of transfer,
+  30 requests: p50 unchanged, but one took 4.0 s through the dealer and one 1.1 s through
+  another node. Too few samples to say more; to repeat with a longer transfer (WAN, GCP).
 - Transfer time of `cpk` to the nodes.
 - Signing on a WAN against the attestation deadline: three round trips, the search for `R`, and
   the repeat of the search by each keyholder.

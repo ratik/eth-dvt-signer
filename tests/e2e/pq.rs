@@ -51,3 +51,120 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
     assert_eq!(installed[0]["leaves_remaining"], 128);
     assert_eq!(installed[0]["ready"], json!([true, true, true, true]));
 }
+
+/// A measurement, not a check: BLS attestation signing on the same four processes before a
+/// leanXMSS ceremony, while the dealer makes the key, and while the keyholders fetch `cpk`.
+/// Every node is pinned to its own CPUs (`taskset`, Linux), the dealer to six of twelve, so the
+/// dealer's key generation takes CPU from the dealer only. One request every 100 ms, in turn
+/// through the dealer and through another node.
+///
+/// ```sh
+/// cargo test --release --features test-hooks,pq --test e2e signing_while_a_leanxmss_key_is_made -- --ignored --nocapture
+/// ```
+/// `PQ_LOAD_LOG_LEAVES` (default 18) sets the key's size.
+#[test]
+#[ignore = "a measurement: tens of minutes, 4 GB of disk, 12 CPUs"]
+fn signing_while_a_leanxmss_key_is_made() {
+    use std::time::{Duration, Instant};
+    const DEALER: usize = 2;
+    const CPUS: [&str; NODES] = ["6,7", "8,9", "0-5", "10,11"];
+    const BEFORE: Duration = Duration::from_secs(60);
+    let log_leaves: u8 = std::env::var("PQ_LOAD_LOG_LEAVES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(18);
+
+    let (network, key) = crate::eth2::validator_network();
+    for node in network.all() {
+        let pid = network.pid(node).unwrap().to_string();
+        let pinned = std::process::Command::new("taskset")
+            .args(["-a", "-cp", CPUS[node], &pid])
+            .output()
+            .unwrap();
+        assert!(pinned.status.success(), "taskset: {pinned:?}");
+    }
+    let identities: Vec<Value> = network
+        .all()
+        .into_iter()
+        .map(|node| network.get(node, "/identity").1["identity"].clone())
+        .collect();
+    let status = format!("/pq/status/{CEREMONY}");
+
+    // (phase, the node asked, milliseconds, signed)
+    let mut samples: Vec<(&str, usize, f64, bool)> = Vec::new();
+    let mut phase = "before";
+    let (start, mut since) = (Instant::now(), Instant::now());
+    let mut phases = Vec::new();
+    for target in 1u64.. {
+        if phase == "before" && start.elapsed() > BEFORE {
+            let request = json!({
+                "ceremony_id": CEREMONY,
+                "participants": identities,
+                "dealer": identities[DEALER],
+                "log_leaves": log_leaves,
+            });
+            let (code, body) = network.approved(0, "pq-start", request);
+            assert_eq!(code, 202, "{body}");
+            phases.push((phase, since.elapsed()));
+            (phase, since) = ("key generation", Instant::now());
+        } else if phase != "before" && target % 10 == 0 {
+            let seen: Vec<Value> = network
+                .all()
+                .into_iter()
+                .map(|node| network.get(node, &status).1)
+                .collect();
+            let next = if seen.iter().all(|ceremony| ceremony["installed"] == true) {
+                "done"
+            } else if seen
+                .iter()
+                .any(|ceremony| !ceremony["manifest_digest"].is_null())
+            {
+                "transfer"
+            } else {
+                phase
+            };
+            if next != phase {
+                phases.push((phase, since.elapsed()));
+                (phase, since) = (next, Instant::now());
+            }
+            if phase == "done" {
+                break;
+            }
+        }
+        let via = if target % 2 == 0 { DEALER } else { 0 };
+        let request = crate::eth2::attestation(target - 1, target, 1);
+        let sent = Instant::now();
+        let (code, _) = network.eth2_sign(via, &key, &request);
+        let elapsed = sent.elapsed();
+        samples.push((phase, via, elapsed.as_secs_f64() * 1000.0, code == 200));
+        std::thread::sleep(Duration::from_millis(100).saturating_sub(elapsed));
+    }
+
+    println!(
+        "\n4 processes on loopback, one machine, release build; 3 of 4, 2^{log_leaves} leaves"
+    );
+    println!("  phase            seconds  via       n  failed      p50      p95      p99      max");
+    for (phase, lasted) in phases {
+        for (name, via) in [("dealer", DEALER), ("other", 0)] {
+            let of_phase = samples
+                .iter()
+                .filter(|sample| (sample.0, sample.1) == (phase, via));
+            let failed = of_phase.clone().filter(|sample| !sample.3).count();
+            let mut times: Vec<f64> = of_phase.map(|sample| sample.2).collect();
+            if times.is_empty() {
+                continue;
+            }
+            times.sort_by(f64::total_cmp);
+            let pick = |p: usize| times[(times.len() * p / 100).min(times.len() - 1)];
+            println!(
+                "  {phase:<15} {:>8.0}  {name:<6} {:>4} {failed:>7} {:>8.1} {:>8.1} {:>8.1} {:>8.1}",
+                lasted.as_secs_f64(),
+                times.len(),
+                pick(50),
+                pick(95),
+                pick(99),
+                times[times.len() - 1],
+            );
+        }
+    }
+}
