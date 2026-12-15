@@ -935,6 +935,22 @@ impl<E: Context> Store<E> {
             }
         }
         Self::verify(&ceremonies, &protection).map_err(Error::Slashing)?;
+        // A leanXMSS validator is the installed key of its ceremony.
+        #[cfg(feature = "pq")]
+        for (id, validator) in protection.validators() {
+            use crate::pq::state::{ceremony_of_round, validator_key};
+            let Some(number) = ceremony_of_round(validator.round) else {
+                continue;
+            };
+            let installed = pq
+                .by_number(number)
+                .and_then(|ceremony| ceremony.installed());
+            if installed.map(|(key, _)| validator_key(&key)) != Some(validator.key) {
+                return Err(Error::Slashing(format!(
+                    "validator {id} does not match the key of the leanXMSS ceremony {number}"
+                )));
+            }
+        }
 
         Ok(Self {
             metadata: Some(metadata),
@@ -961,6 +977,12 @@ impl<E: Context> Store<E> {
     #[cfg(feature = "pq")]
     pub fn pq_ceremony(&self, id: &crate::dkg::CeremonyId) -> Option<&crate::pq::state::Ceremony> {
         self.pq.get(id)
+    }
+
+    /// The threshold leanXMSS dealer ceremony numbered `number`, as committed.
+    #[cfg(feature = "pq")]
+    pub fn pq_ceremony_numbered(&self, number: u64) -> Option<&crate::pq::state::Ceremony> {
+        self.pq.by_number(number)
     }
 
     /// The leaf that the leanXMSS key of the ceremony `id` signs `message` at, as committed.
@@ -1063,6 +1085,11 @@ impl<E: Context> Store<E> {
             }
         }
         for (id, validator) in protection.validators() {
+            // A leanXMSS validator's key is its ceremony's (`pq::state`), not a DKG round's.
+            #[cfg(feature = "pq")]
+            if crate::pq::state::ceremony_of_round(validator.round).is_some() {
+                continue;
+            }
             let active = by_round.get(&validator.round);
             let key = active.and_then(|ceremony| group_key(ceremony));
             if key != Some(validator.key) {
@@ -1293,6 +1320,27 @@ impl<E: Context> Store<E> {
                         )
                     }
                     Command::Duty(request) => {
+                        // A leanXMSS validator: only the duties its scheme has, and only while
+                        // its key has a leaf for the duty.
+                        #[cfg(feature = "pq")]
+                        let leanxmss = self.protection.validator_of(&request.validator).and_then(
+                            |(_, validator)| crate::pq::state::ceremony_of_round(validator.round),
+                        );
+                        #[cfg(feature = "pq")]
+                        if let Some(number) = leanxmss {
+                            use crate::pq::state::{message_of_root, signs};
+                            let (root, kind) = (request.signing_root(), request.duty.kind());
+                            let refusal = if !signs(kind) {
+                                Some(DutyRefusal::NotALeanXmssDuty { kind })
+                            } else if !self.pq.has_leaf_for(number, &message_of_root(&root)) {
+                                Some(DutyRefusal::NoLeafLeft)
+                            } else {
+                                None
+                            };
+                            if let Some(refusal) = refusal {
+                                return Effect::Duty(Decision::Refused(refusal), root);
+                            }
+                        }
                         let (root, decision, records) = self.protection.authorize(request, height);
                         for record in records {
                             persist(&mut metadata, &self.protection, record);
@@ -1310,7 +1358,29 @@ impl<E: Context> Store<E> {
                                 .validator_of(&request.validator)
                                 .expect("authorized for a known validator");
                             let kind = request.duty.kind();
-                            if self.protection.is_signable(id, kind, &root) {
+                            // The duty gets its leaf in the block that authorizes it. The
+                            // key's keyholders read it from the state (`pq::signing`): the DKG
+                            // actor is not told.
+                            #[cfg(feature = "pq")]
+                            let bls = leanxmss.is_none();
+                            #[cfg(not(feature = "pq"))]
+                            let bls = true;
+                            #[cfg(feature = "pq")]
+                            if let Some(number) = leanxmss {
+                                let message = crate::pq::state::message_of_root(&root);
+                                if let Ok((leaf, ceremony)) = self.pq.assign_duty(number, &message)
+                                {
+                                    metadata.put_value(
+                                        key(PQ_CEREMONY_PREFIX, number, 0),
+                                        Value::PqCeremony(Box::new(ceremony.clone())),
+                                    );
+                                    metadata.put_value(
+                                        key(PQ_ASSIGNED_PREFIX, number, u64::from(leaf)),
+                                        Value::PqAssigned(message),
+                                    );
+                                }
+                            }
+                            if bls && self.protection.is_signable(id, kind, &root) {
                                 duties.push(self.protection.duty_authorization(
                                     id,
                                     kind,
@@ -1540,6 +1610,16 @@ impl<E: Context> Store<E> {
                                 Value::PqCeremony(Box::new(ceremony.clone())),
                             );
                             pq_changed.push(ceremony.clone());
+                            // An installed key is a validator key: it signs duties once the
+                            // approvers activate it for a chain, as any validator key.
+                            if let (Ok(Progress::Installed), Some((installed, _))) =
+                                (outcome, ceremony.installed())
+                            {
+                                let round = crate::pq::state::validator_round(ceremony.number);
+                                let validator = crate::pq::state::validator_key(&installed);
+                                let id = self.protection.register(round, validator);
+                                persist(&mut metadata, &self.protection, Record::Validator(id));
+                            }
                             if let (Ok(Progress::Assigned(leaf)), Command::Sign { message, .. }) =
                                 (outcome, command.as_ref())
                             {

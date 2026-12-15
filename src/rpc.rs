@@ -979,14 +979,32 @@ async fn eth2_sign(
         Ok(endorsement) => endorsement,
         Err((status, error)) => return eth2_error(status, error),
     };
-    let result = tokio::time::timeout(
-        SIGN_TIMEOUT,
-        api.signer.sign_duty(duty, signing_root, endorsement),
-    )
-    .await;
+    // The signature's bytes, or why the keyholders of a leanXMSS key did not make it.
+    let signing = async {
+        // A leanXMSS validator key (research, `pq`): authorized as any duty, under the same
+        // slashing protection, and signed by its keyholders at the leaf the block gave it.
+        #[cfg(feature = "pq")]
+        if crate::pq::state::is_validator_key(&duty.validator) {
+            let authorized = api.signer.authorize_duty(duty, signing_root).await?;
+            let message = crate::pq::state::message_of_root(&authorized.signing_root);
+            let Some(signer) = &api.options.pq else {
+                return Ok(Err("no leanXMSS signing on this node".to_string()));
+            };
+            let signed = signer.sign(authorized.validator.ceremony, message).await;
+            return Ok(signed
+                .map(|signed| signed.signature.to_bytes().to_vec())
+                .map_err(|error| error.to_string()));
+        }
+        let signed = api
+            .signer
+            .sign_duty(duty, signing_root, endorsement)
+            .await?;
+        Ok::<_, SignError>(Ok::<_, String>(signed.signature.encode().to_vec()))
+    };
+    let result = tokio::time::timeout(SIGN_TIMEOUT, signing).await;
     let error = match result {
-        Ok(Ok(signed)) => {
-            let mut signature = signed.signature.encode().to_vec();
+        Ok(Ok(Err(error))) => return eth2_error(StatusCode::SERVICE_UNAVAILABLE, error),
+        Ok(Ok(Ok(mut signature))) => {
             if crate::hooks::corrupt_signature() {
                 signature[10] ^= 1;
             }

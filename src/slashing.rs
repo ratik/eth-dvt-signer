@@ -454,6 +454,12 @@ pub enum Refusal {
         "target epoch {target_epoch} is at or below the imported history's latest target ({floor})"
     )]
     TargetAtOrBelowImported { target_epoch: u64, floor: u64 },
+    /// A duty a leanXMSS validator key does not sign (research, `pq`).
+    #[error("a leanXMSS key does not sign {kind:?}")]
+    NotALeanXmssDuty { kind: DutyKind },
+    /// Every leaf of the leanXMSS key is used: it signs nothing more (research, `pq`).
+    #[error("every leaf of the leanXMSS key is used")]
+    NoLeafLeft,
 }
 
 impl Refusal {
@@ -1543,7 +1549,13 @@ impl Protection {
                     validator.records
                 ));
             }
-            if !self.validator_rounds.contains(&validator.round) {
+            // A leanXMSS validator's round names its `pq::state` ceremony, which the store
+            // holds apart from the DKG rounds.
+            #[cfg(feature = "pq")]
+            let leanxmss = crate::pq::state::ceremony_of_round(validator.round).is_some();
+            #[cfg(not(feature = "pq"))]
+            let leanxmss = false;
+            if !leanxmss && !self.validator_rounds.contains(&validator.round) {
                 return Err(format!(
                     "validator {id} signs with ceremony round {} that was not started as a \
                      validator key",

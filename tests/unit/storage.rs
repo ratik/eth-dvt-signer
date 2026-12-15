@@ -291,6 +291,139 @@ mod validator {
     use commonware_cryptography::ed25519::PrivateKey;
     use commonware_runtime::{Blob as _, Storage as _};
 
+    /// (Research, `pq`.) An installed leanXMSS key is a validator key: it signs nothing before
+    /// its activation, then its duties under the slashing rules of any key, each at a leaf of
+    /// its own, and only the duties its scheme has. With no leaf left it is refused before
+    /// anything is recorded.
+    #[cfg(feature = "pq")]
+    #[test]
+    fn a_leanxmss_key_signs_duties_under_slashing_protection_while_it_has_leaves() {
+        use crate::pq::state;
+        deterministic::Runner::default().start(|mut context| async move {
+            // Four leaves: the check of the key took the first.
+            let (signers, mut config) = state::tests::ceremony();
+            config.log_leaves = 2;
+            let committee = config.participants.clone();
+            let ceremony: Vec<_> = state::tests::commands(&signers, &config)
+                .into_iter()
+                .map(|command| tx(Command::Pq(Box::new(command))))
+                .collect();
+            let mut store = Store::init(context.child("first"), "node", committee.clone())
+                .await
+                .unwrap();
+            let block = Sha256::hash(&[b"block"]);
+            store
+                .apply_block(1, &block, &ceremony, &mut context)
+                .await
+                .unwrap();
+            let (installed, _) = store.pq_ceremony(&config.id).unwrap().installed().unwrap();
+            let key = state::validator_key(&installed);
+            assert!(state::is_validator_key(&key));
+            let (id, validator) = store.protection().validator_of(&key).unwrap();
+            assert_eq!(state::ceremony_of_round(validator.round), Some(0));
+            assert_eq!(validator.activation, None);
+
+            let leaf = |store: &Store<_>, request: &DutyRequest| {
+                let message = state::message_of_root(&request.signing_root());
+                store.pq_assigned(&config.id, &message)
+            };
+            let left = |store: &Store<_>| {
+                let (_, leaves) = store.pq_ceremony(&config.id).unwrap().installed().unwrap();
+                leaves.remaining()
+            };
+            let duty_tx = |request: &DutyRequest| tx(Command::Duty(Box::new(request.clone())));
+            let refused = |request: &DutyRequest, refusal| {
+                Effect::Duty(Decision::Refused(refusal), request.signing_root())
+            };
+            let accepted =
+                |request: &DutyRequest| Effect::Duty(Decision::Accepted, request.signing_root());
+
+            // Before the activation: refused, and no leaf.
+            let vote = attestation(key, 2, 5);
+            let applied = store
+                .apply_block(2, &block, &[duty_tx(&vote)], &mut context)
+                .await
+                .unwrap();
+            assert_eq!(applied.effects, vec![refused(&vote, Refusal::NotActivated)]);
+            assert_eq!((leaf(&store, &vote), left(&store)), (None, 3));
+
+            // Activated: a vote, the vote again, a double vote, a block, and a duty that
+            // leanXMSS validators do not have.
+            let double = attestation(key, 3, 5);
+            let proposal = propose(key, 10, 1);
+            let randao = duty(key, Duty::RandaoReveal { epoch: 1 });
+            let transactions = [
+                activate(key, 9),
+                duty_tx(&vote),
+                duty_tx(&vote),
+                duty_tx(&double),
+                duty_tx(&proposal),
+                duty_tx(&randao),
+            ];
+            let applied = store
+                .apply_block(3, &block, &transactions, &mut context)
+                .await
+                .unwrap();
+            assert_eq!(
+                applied.effects[1..],
+                [
+                    accepted(&vote),
+                    Effect::Duty(Decision::AlreadyAccepted, vote.signing_root()),
+                    refused(&double, Refusal::DoubleVote { target: 5 }),
+                    accepted(&proposal),
+                    refused(
+                        &randao,
+                        Refusal::NotALeanXmssDuty {
+                            kind: crate::eth::duty::DutyKind::RandaoReveal
+                        }
+                    ),
+                ]
+            );
+            // The DKG actor is told of no duty: the key's keyholders read the leaf.
+            assert!(applied.duties.is_empty());
+            assert_eq!(
+                (leaf(&store, &vote), leaf(&store, &proposal)),
+                (Some(1), Some(2))
+            );
+            assert_eq!((leaf(&store, &double), leaf(&store, &randao)), (None, None));
+            assert_eq!(left(&store), 1);
+
+            // The last leaf, then none: refused before a record is made, so the slot stays
+            // free in the slashing history.
+            let (last, none) = (propose(key, 11, 1), propose(key, 12, 1));
+            let applied = store
+                .apply_block(4, &block, &[duty_tx(&last), duty_tx(&none)], &mut context)
+                .await
+                .unwrap();
+            let expected = vec![accepted(&last), refused(&none, Refusal::NoLeafLeft)];
+            assert_eq!(applied.effects, expected);
+            assert_eq!((leaf(&store, &last), leaf(&store, &none)), (Some(3), None));
+            assert!(store.protection().proposal(id, 11).is_some());
+            assert!(store.protection().proposal(id, 12).is_none());
+            drop(store);
+
+            // A restart: the validator, its history and the leaves are as they were, and a
+            // duty that has a leaf is authorized again.
+            let mut store = Store::init(context.child("second"), "node", committee)
+                .await
+                .unwrap();
+            assert_eq!(
+                (leaf(&store, &vote), leaf(&store, &last)),
+                (Some(1), Some(3))
+            );
+            let applied = store
+                .apply_block(5, &block, &[duty_tx(&last), duty_tx(&none)], &mut context)
+                .await
+                .unwrap();
+            let again = Effect::Duty(Decision::AlreadyAccepted, last.signing_root());
+            assert_eq!(
+                applied.effects,
+                vec![again, refused(&none, Refusal::NoLeafLeft)]
+            );
+            assert_eq!(left(&store), 0);
+        });
+    }
+
     fn fork(genesis: u8) -> ForkInfo {
         ForkInfo {
             fork: Fork {

@@ -1413,6 +1413,19 @@ impl<E: CryptoRng + Spawner + Context, S: Sender> Executor<E, S> {
     }
 
     fn validator_entry(&self, validator: &Validator) -> Option<ValidatorEntry> {
+        // A leanXMSS validator: its ceremony is a `pq::state` one.
+        #[cfg(feature = "pq")]
+        if let Some(number) = crate::pq::state::ceremony_of_round(validator.round) {
+            let ceremony = self.store.pq_ceremony_numbered(number)?;
+            return Some(ValidatorEntry {
+                key: validator.key,
+                ceremony: ceremony.config.id.clone(),
+                round: validator.round,
+                activation: validator.activation,
+                imported: false,
+                generation: 0,
+            });
+        }
         let ceremonies = self.store.ceremonies();
         let ceremony = ceremonies.by_round(validator.round)?;
         let protection = self.store.protection();

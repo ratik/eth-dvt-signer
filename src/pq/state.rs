@@ -29,7 +29,10 @@ use super::{
     tprf::{self, Parties},
     vrf, xmss,
 };
-use crate::dkg::{CeremonyId, Faults, MAX_PARTICIPANTS};
+use crate::{
+    dkg::{CeremonyId, Faults, MAX_PARTICIPANTS},
+    eth::duty::{DutyKind, ValidatorKey},
+};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Encode as _, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
@@ -75,6 +78,52 @@ pub fn message_of(signing_root: &str) -> Option<xmss::Message> {
     let mut message = [0; xmss::MESSAGE_LEN];
     message[..32].copy_from_slice(&root);
     Some(message)
+}
+
+/// The message a key signs for a duty's signing root.
+pub fn message_of_root(root: &[u8; 32]) -> xmss::Message {
+    let mut message = [0; xmss::MESSAGE_LEN];
+    message[..32].copy_from_slice(root);
+    message
+}
+
+/// A leanXMSS key as a validator key, the 48 bytes a deposit names it by (`XMSS_DEPOSIT_PREFIX`
+/// of the `pq` branch): eight zero bytes, then the key. A compressed BLS key starts with a
+/// byte that is not zero.
+pub fn validator_key(key: &xmss::PublicKey) -> ValidatorKey {
+    let mut out = [0; 48];
+    out[8..].copy_from_slice(&key.to_bytes());
+    out
+}
+
+/// Whether a validator key is a leanXMSS key ([`validator_key`]).
+pub fn is_validator_key(key: &ValidatorKey) -> bool {
+    key[..8] == [0; 8]
+}
+
+/// Where the validator of the leanXMSS ceremony `number` stands for a ceremony round
+/// (`slashing::Validator::round`): no round of a BLS ceremony is this large.
+pub fn validator_round(number: u64) -> u64 {
+    VALIDATOR_ROUNDS | number
+}
+
+/// The number of the leanXMSS ceremony of a validator's round, if it is one's.
+pub fn ceremony_of_round(round: u64) -> Option<u64> {
+    (round & VALIDATOR_ROUNDS != 0).then_some(round & !VALIDATOR_ROUNDS)
+}
+
+const VALIDATOR_ROUNDS: u64 = 1 << 63;
+
+/// Whether a leanXMSS validator key signs duties of `kind`: those of the `pq` branch whose
+/// signed object is the one `eth::duty` has (docs/research/pq-validator-signatures.md, §4.5).
+pub fn signs(kind: DutyKind) -> bool {
+    matches!(
+        kind,
+        DutyKind::BlockProposal
+            | DutyKind::Attestation
+            | DutyKind::PayloadAttestation
+            | DutyKind::ProposerPreferences
+    )
 }
 
 /// Where each keyholder starts its search for the randomizer of [`check_message`]. The dealer
@@ -894,16 +943,59 @@ impl State {
             Command::Manifest(signed) => ceremony.deal(signed),
             Command::Ready(ready) => ceremony.ready(ready),
             Command::Sign { message, .. } => {
-                let at = (ceremony.number, *message);
-                if let Some(leaf) = self.assigned.get(&at) {
-                    return Ok(Progress::Assigned(*leaf));
-                }
-                let leaves = ceremony.leaves.as_mut().ok_or(Refusal::NotInstalled)?;
-                let leaf = leaves.take().ok_or(Refusal::Exhausted)?;
-                self.assigned.insert(at, leaf);
+                let leaf = Self::assign(&mut self.assigned, ceremony, message)?;
                 Ok(Progress::Assigned(leaf))
             }
         }
+    }
+
+    /// The leaf of `message`: the one it has, or the key's next.
+    fn assign(
+        assigned: &mut BTreeMap<(u64, xmss::Message), u32>,
+        ceremony: &mut Ceremony,
+        message: &xmss::Message,
+    ) -> Result<u32, Refusal> {
+        let at = (ceremony.number, *message);
+        if let Some(leaf) = assigned.get(&at) {
+            return Ok(*leaf);
+        }
+        let leaves = ceremony.leaves.as_mut().ok_or(Refusal::NotInstalled)?;
+        let leaf = leaves.take().ok_or(Refusal::Exhausted)?;
+        assigned.insert(at, leaf);
+        Ok(leaf)
+    }
+
+    /// The ceremony numbered `number`.
+    pub fn by_number(&self, number: u64) -> Option<&Ceremony> {
+        self.ceremonies
+            .values()
+            .find(|ceremony| ceremony.number == number)
+    }
+
+    /// Gives the duty message `message` of the validator of the ceremony `number` its leaf, as
+    /// [`Command::Sign`] gives an approved message one: the block that authorizes the duty
+    /// under slashing protection calls this. The ceremony, as it is after.
+    pub fn assign_duty(
+        &mut self,
+        number: u64,
+        message: &xmss::Message,
+    ) -> Result<(u32, &Ceremony), Refusal> {
+        let ceremony = self
+            .ceremonies
+            .values_mut()
+            .find(|ceremony| ceremony.number == number)
+            .ok_or(Refusal::Unknown)?;
+        let leaf = Self::assign(&mut self.assigned, ceremony, message)?;
+        Ok((leaf, ceremony))
+    }
+
+    /// Whether [`Self::assign_duty`] would give `message` a leaf.
+    pub fn has_leaf_for(&self, number: u64, message: &xmss::Message) -> bool {
+        self.assigned.contains_key(&(number, *message))
+            || self
+                .by_number(number)
+                .and_then(|ceremony| ceremony.leaves.as_ref())
+                .is_some_and(|leaves| leaves.remaining() > 0)
     }
 
     /// The leaf that the key of the ceremony `id` signs `message` at, if it has one.

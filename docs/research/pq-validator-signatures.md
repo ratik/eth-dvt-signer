@@ -452,7 +452,42 @@ of today with eight zero bytes after it:
   form can stand for a leanXMSS validator wherever a validator key stands today.
 
 Built: `GET /pq/vrf/{ceremony_id}/{slot}` gives the RANDAO reveal of a slot, the VRF proof,
-which a node makes alone from its copy of the seed. Not built: the duties above (§5, step 6).
+which a node makes alone from its copy of the seed.
+
+Built (2026-12-15, decided the same day: one slashing database for both schemes): the first
+four duties of the table.
+
+- The key of an installed ceremony is registered as a validator in the slashing database of
+  the BLS keys (`slashing::Protection`), under its 48-byte form. Its `round` names the leanXMSS
+  ceremony (the top bit set, then the ceremony's number). It signs nothing until the approvers
+  activate it for a chain (`mpc-admin draft activate`), as any validator key.
+- A validator client asks at the Web3Signer endpoint, `POST /api/v1/eth2/sign/0x{48 bytes}`,
+  with the request types it has today. The node checks and authorizes the duty exactly as a
+  BLS duty: the pinned network's fork, the horizon, the registration policy, the `Duty` command
+  through consensus and the slashing rules.
+- The block that authorizes a duty gives its message (the signing root and eight zero bytes)
+  the key's next leaf. A retry has the same leaf. A duty the rules refuse takes none. With no
+  leaf left the duty is refused before anything is recorded.
+- The key's keyholders then sign at that leaf by the protocol of §4.4, and the answer is the
+  2,264-byte signature. The DKG actor is told nothing of these duties.
+- Refused for a leanXMSS key: every other duty kind (`not_a_lean_xmss_duty`).
+- The changes to the BLS path are behind the `pq` feature: the store's block application and
+  its checks at start, the executor's validator lookup, the endpoint. In the coordinator the
+  authorization step of a duty became a function of its own, with the same code.
+
+Not built:
+- `AggregateAndProof` in its new form, the exit and the preregistration.
+- A keyholder checks only that its committed state gives the message a leaf. For a BLS duty
+  a keyholder also checks the duty's period against its own clock, the registration policy in
+  force and its anchor record; for a leanXMSS duty only the coordinator and consensus do.
+- The fork version of the post-quantum fork is in no network of `eth::network`: the tests sign
+  with the versions of today's forks.
+- EIP-3076 import and export for a leanXMSS key are not tried, and neither is a validator
+  client: the requests of the tests are the Web3Signer examples.
+
+Tests: the store (`tests/unit/storage.rs`: activation, the rules, the leaves, none left, a
+restart); real processes (`tests/e2e/pq.rs`: the endpoint, the same signature from another
+node, the refusals, a restarted node).
 
 ### 4.6 Lifecycle
 
@@ -477,7 +512,8 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
 3. Done: `cpk` size and keygen time (§6.3).
 4. Leaf allocation: done in the state machine; not in the anchor.
 5. Done: signing (commit, reveal, open) for messages the approvers approve (§4.4).
-6. PQ duty types, their slashing rules and Web3Signer endpoints. Next.
+6. PQ duties: done for the block, the attestation, the PTC vote and the proposer's preferences
+   (§4.5). Not done: the aggregate, the exit, the preregistration, a validator client.
 7. Devnet: a pq-devnet that runs the same `py-lean-pq` version. Tests run on the remote server, as
    for every run.
 8. Measurements of §6.3 on a GCP confidential VM, after the tests on the remote server. The VM

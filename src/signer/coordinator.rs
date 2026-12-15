@@ -244,6 +244,9 @@ enum Work {
     /// A validator duty, the signing root the client expects, if it sent one, and the approvals
     /// of an exit or a deposit.
     Duty(Box<DutyRequest>, Option<Root>, Option<Endorsement>),
+    /// A validator duty of a leanXMSS key: authorized here as any duty, signed by `pq::signing`.
+    #[cfg(feature = "pq")]
+    Authorize(Box<DutyRequest>, Option<Root>),
 }
 
 /// Identical requests in flight share one task (requests with approvals by their nonce).
@@ -251,6 +254,32 @@ enum Work {
 enum Identity {
     Payload(SignRequest),
     Duty(ValidatorKey, Root, Option<Root>, Option<u64>),
+    #[cfg(feature = "pq")]
+    Authorize(ValidatorKey, Root, Option<Root>),
+}
+
+/// What a request in flight ends with.
+// One per request: a box would buy nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+enum Done {
+    Signed(Signed),
+    #[cfg(feature = "pq")]
+    Authorized(Authorized),
+}
+
+/// A validator duty that consensus authorized under slashing protection, after every check this
+/// node makes before it signs one.
+#[derive(Clone, Debug)]
+pub struct Authorized {
+    pub validator: executor::ValidatorEntry,
+    pub signing_root: Root,
+    /// The block that authorized it.
+    pub height: u64,
+    pub kind: AuthorizationKind,
+    pub timings: Timings,
+    /// When this node received the request.
+    received: SystemTime,
 }
 
 impl Work {
@@ -263,13 +292,17 @@ impl Work {
                 *expected,
                 endorsement.as_ref().map(|endorsement| endorsement.nonce),
             ),
+            #[cfg(feature = "pq")]
+            Self::Authorize(request, expected) => {
+                Identity::Authorize(request.validator, request.signing_root(), *expected)
+            }
         }
     }
 }
 
 struct Job {
     work: Work,
-    response: oneshot::Sender<Result<Signed, SignError>>,
+    response: oneshot::Sender<Result<Done, SignError>>,
 }
 
 /// Interface to this node's coordinator.
@@ -299,7 +332,7 @@ impl Client {
 
     /// Authorize (if needed) and sign `request.payload_hash` with the ceremony's group key.
     pub async fn sign(&self, request: SignRequest) -> Result<Signed, SignError> {
-        self.submit(Work::Payload(request)).await
+        self.signed(Work::Payload(request)).await
     }
 
     /// Authorize (if needed, under slashing protection) and sign a validator duty with the key of
@@ -312,11 +345,34 @@ impl Client {
         expected: Option<Root>,
         endorsement: Option<Endorsement>,
     ) -> Result<Signed, SignError> {
-        self.submit(Work::Duty(Box::new(request), expected, endorsement))
+        self.signed(Work::Duty(Box::new(request), expected, endorsement))
             .await
     }
 
-    async fn submit(&self, work: Work) -> Result<Signed, SignError> {
+    /// Authorize (if needed, under slashing protection) a validator duty of a leanXMSS key, as
+    /// [`Self::sign_duty`] does before it signs. The key's keyholders sign it (`pq::signing`).
+    #[cfg(feature = "pq")]
+    pub async fn authorize_duty(
+        &self,
+        request: DutyRequest,
+        expected: Option<Root>,
+    ) -> Result<Authorized, SignError> {
+        let work = Work::Authorize(Box::new(request), expected);
+        match self.submit(work).await? {
+            Done::Authorized(authorized) => Ok(authorized),
+            Done::Signed(_) => unreachable!("an authorization was asked for"),
+        }
+    }
+
+    async fn signed(&self, work: Work) -> Result<Signed, SignError> {
+        match self.submit(work).await? {
+            Done::Signed(signed) => Ok(signed),
+            #[cfg(feature = "pq")]
+            Done::Authorized(_) => unreachable!("a signature was asked for"),
+        }
+    }
+
+    async fn submit(&self, work: Work) -> Result<Done, SignError> {
         let (response, receiver) = oneshot::channel();
         self.sender
             .send(Job { work, response })
@@ -410,7 +466,7 @@ struct Deps<S> {
 }
 
 /// Clients waiting for each request in flight.
-type Waiters = Arc<Mutex<HashMap<Identity, Vec<oneshot::Sender<Result<Signed, SignError>>>>>>;
+type Waiters = Arc<Mutex<HashMap<Identity, Vec<oneshot::Sender<Result<Done, SignError>>>>>>;
 
 pub struct Coordinator<E: Clock + Spawner, S: Sender<PublicKey = PublicKey>> {
     context: ContextCell<E>,
@@ -487,7 +543,15 @@ impl<E: Clock + Spawner, S: Sender<PublicKey = PublicKey>> Coordinator<E, S> {
             let waiters = self.waiters.clone();
             self.context.child("sign").spawn(move |context| async move {
                 let result = match job.work {
-                    Work::Payload(request) => sign(&context, &deps, request).await,
+                    Work::Payload(request) => {
+                        sign(&context, &deps, request).await.map(Done::Signed)
+                    }
+                    #[cfg(feature = "pq")]
+                    Work::Authorize(request, expected) => {
+                        authorize_duty(&context, &deps, &request, expected, None)
+                            .await
+                            .map(Done::Authorized)
+                    }
                     Work::Duty(request, expected, endorsement) => {
                         let started = context.current();
                         let (validator, duty, slot, epoch) = (
@@ -511,7 +575,7 @@ impl<E: Clock + Spawner, S: Sender<PublicKey = PublicKey>> Coordinator<E, S> {
                                 "validator duty not signed"
                             );
                         }
-                        result
+                        result.map(Done::Signed)
                     }
                 };
                 drop(active);
@@ -730,13 +794,15 @@ async fn submit_duty(
 
 /// Sign a validator duty: its signing root is authorized by the replicated state machine (which
 /// computes it and applies slashing protection), then signed like any authorized payload.
-async fn sign_duty<E: Clock, S: Sender<PublicKey = PublicKey>>(
+/// Step 1 of [`sign_duty`]: every check this node makes of a duty before it is signed, and the
+/// authorization that consensus gave it, or gives it now.
+async fn authorize_duty<E: Clock, S: Sender<PublicKey = PublicKey>>(
     context: &E,
     deps: &Deps<S>,
-    request: DutyRequest,
+    request: &DutyRequest,
     expected: Option<Root>,
     endorsement: Option<Endorsement>,
-) -> Result<Signed, SignError> {
+) -> Result<Authorized, SignError> {
     let received = context.current();
     let mut timings = Timings::default();
     hooks::pause_point(context, "received").await;
@@ -749,7 +815,7 @@ async fn sign_duty<E: Clock, S: Sender<PublicKey = PublicKey>>(
     let validator = check.validator.ok_or(SignError::UnknownValidator)?;
     // 0. The domain is the pinned network's, never the client's choice (P0.3): checked for every
     //    request, new or authorized; voters check it again for a new one.
-    deps.horizon.fork(&request).map_err(SignError::WrongFork)?;
+    deps.horizon.fork(request).map_err(SignError::WrongFork)?;
     if expected.is_some_and(|expected| expected != check.signing_root) {
         return Err(SignError::RootMismatch(check.signing_root));
     }
@@ -781,7 +847,7 @@ async fn sign_duty<E: Clock, S: Sender<PublicKey = PublicKey>>(
             if !hooks::no_horizon() {
                 let now = crate::clock::now(context.current()).map_err(SignError::Clock)?;
                 deps.horizon
-                    .duty(&request, now, Horizon::ADMISSION)
+                    .duty(request, now, Horizon::ADMISSION)
                     .map_err(SignError::Beyond)?;
             }
             let blockers = submission_readiness(context, &deps.executor)
@@ -823,6 +889,31 @@ async fn sign_duty<E: Clock, S: Sender<PublicKey = PublicKey>>(
     }
     hooks::crash_point("authorized");
     hooks::pause_point(context, "authorized").await;
+    Ok(Authorized {
+        validator,
+        signing_root,
+        height,
+        kind,
+        timings,
+        received,
+    })
+}
+
+async fn sign_duty<E: Clock, S: Sender<PublicKey = PublicKey>>(
+    context: &E,
+    deps: &Deps<S>,
+    request: DutyRequest,
+    expected: Option<Root>,
+    endorsement: Option<Endorsement>,
+) -> Result<Signed, SignError> {
+    let Authorized {
+        validator,
+        signing_root,
+        height,
+        kind,
+        mut timings,
+        received,
+    } = authorize_duty(context, deps, &request, expected, endorsement).await?;
 
     // 2. Partial signatures of exactly that root, from the validator's active share generation
     //    (the ceremony that signs for the key): each participant checks the duty authorization of

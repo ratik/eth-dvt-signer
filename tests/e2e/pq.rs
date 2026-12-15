@@ -90,6 +90,92 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
     assert_eq!(network.get(0, &format!("/pq/vrf/{CEREMONY}/1024")).0, 404);
 }
 
+/// The key of an installed ceremony is a validator key, named by 48 bytes as a deposit names it.
+/// Once the approvers activate it, a validator client's requests for it are authorized under
+/// the slashing protection of any key and signed by its keyholders, each at a leaf of its own.
+#[test]
+fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
+    use crate::eth2::{
+        activate_everywhere, attestation, block, fixture, refused, sign, signing_root,
+    };
+    use eth_dvt_signer::pq::{state::message_of_root, xmss};
+    const CEREMONY: &str = "approved.pq-duties";
+    let network = TestNetwork::start(NODES);
+    network.wait_for_ready(&network.all());
+    let identities: Vec<Value> = network
+        .all()
+        .into_iter()
+        .map(|node| network.get(node, "/identity").1["identity"].clone())
+        .collect();
+    // Eight leaves: the check of the key takes one.
+    let request = json!({
+        "ceremony_id": CEREMONY,
+        "participants": identities,
+        "dealer": identities[1],
+        "log_leaves": 3,
+        "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
+        "vrf_depth": 10,
+    });
+    let status = format!("/pq/status/{CEREMONY}");
+    assert_eq!(network.approved(0, "pq-start", request).0, 202);
+    network.wait_until("every node installs the leanXMSS key", || {
+        network
+            .all()
+            .into_iter()
+            .all(|node| network.get(node, &status).1["installed"] == true)
+    });
+    let public = network.get(0, &status).1["public_key"].clone();
+    let public = public
+        .as_str()
+        .unwrap()
+        .trim_start_matches("0x")
+        .to_string();
+    let key = format!("0x{}{public}", "00".repeat(8));
+    let public: [u8; xmss::PUBLIC_KEY_LEN] = hex::decode(&public).unwrap().try_into().unwrap();
+    let public = xmss::PublicKey::from_bytes(&public);
+    // The signature of `body`'s duty through node `via`, checked against the key.
+    let signed = |via: usize, body: &Value| {
+        let (code, answer) = sign(&network, via, &key, body);
+        assert_eq!(code, 200, "node {via}: {answer}");
+        let hex = answer["signature"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x");
+        let bytes: [u8; xmss::SIGNATURE_LEN] = hex::decode(hex).unwrap().try_into().unwrap();
+        let signature = xmss::Signature::from_bytes(&bytes);
+        let message = message_of_root(&signing_root(body));
+        assert!(xmss::verify(&public, &message, &signature), "{answer}");
+        signature
+    };
+
+    // Before its activation the key signs nothing.
+    let vote = attestation(2, 5, 1);
+    assert_eq!(sign(&network, 1, &key, &vote).0, 404);
+    activate_everywhere(&network, 0, &key);
+
+    // An attestation, at the first leaf after the check. Another node gives the same signature.
+    let first = signed(1, &vote);
+    assert_eq!(first.leaf, 1);
+    assert_eq!(signed(3, &vote).to_bytes(), first.to_bytes());
+    // The slashing rules of any validator key.
+    refused(&network, 2, &key, &attestation(2, 5, 2), "double_vote");
+    refused(&network, 0, &key, &attestation(1, 6, 1), "surrounds_signed");
+    assert_eq!(signed(0, &block(10, 1)).leaf, 2);
+    refused(&network, 3, &key, &block(10, 2), "double_proposal");
+    // A leanXMSS validator has no RANDAO signature: its reveal is the VRF proof.
+    let randao = fixture("randao_reveal.json");
+    refused(&network, 2, &key, &randao, "not_a_lean_xmss_duty");
+    // Two leaves went to duties; a refused duty takes none.
+    assert_eq!(network.get(2, &status).1["leaves_remaining"], 5);
+
+    // A node that restarts has the validator, its history and its leaves again.
+    network.restart_node(2);
+    network.wait_for_ready(&[2]);
+    assert_eq!(signed(2, &vote).to_bytes(), first.to_bytes());
+    refused(&network, 2, &key, &block(10, 2), "double_proposal");
+    assert_eq!(signed(2, &block(11, 1)).leaf, 3);
+}
+
 /// Nodes 0 to 2 are sealed (the fake `gcp-tdx` platform), node 3 is plain, and every node has the
 /// policy of the nodes' image for a dealer (`--pq-dealer-policy`). A sealed dealer attests its
 /// manifest and every node takes its share; from a plain dealer no other node takes one.
