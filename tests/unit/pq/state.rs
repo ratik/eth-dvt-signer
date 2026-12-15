@@ -34,14 +34,12 @@ pub(crate) fn commands(signers: &[PrivateKey], config: &Config) -> Vec<Command> 
         .iter()
         .map(|_| RecipientKey::generate().unwrap())
         .collect();
-    let dealt = threshold::deal(
-        &mut StdRng::seed_from_u64(7),
-        signers.len() as u8,
-        config.threshold,
-        config.log_leaves,
-        &mut Vec::new(),
-    )
-    .unwrap();
+    let (n, t) = (signers.len() as u8, config.threshold);
+    let mut cpk = Vec::new();
+    let mut rng = StdRng::seed_from_u64(7);
+    let dealt = threshold::deal(&mut rng, n, t, config.log_leaves, &mut cpk).unwrap();
+    let record = cpk[..threshold::RECORD_LEN].try_into().unwrap();
+    let first = dealt.public.proof(CHECK_LEAF, record).unwrap();
     let members = signers
         .iter()
         .zip(&keys)
@@ -57,10 +55,20 @@ pub(crate) fn commands(signers: &[PrivateKey], config: &Config) -> Vec<Command> 
         let recipient = Recipient::sign(signer, config, key.public().clone());
         commands.push(Command::Recipient(recipient));
     }
-    let signed = SignedManifest::sign(&signers[0], manifest.clone());
+    let signed = SignedManifest::sign(&signers[0], manifest.clone(), first);
     commands.push(Command::Manifest(signed));
-    for signer in signers {
-        commands.push(Command::Ready(Ready::sign(signer, &manifest)));
+    // Each keyholder's openings for the check of the key, as its node makes them.
+    let digest = manifest.digest();
+    let (base, message) = (check_base(&digest), check_message(&digest));
+    let (randomizer, _) = manifest.key.grind(CHECK_LEAF, &base, &message).unwrap();
+    for (signer, share) in signers.iter().zip(&dealt.shares) {
+        let openings = quorums_of(n, t, share.index())
+            .map(|quorum| {
+                let key = &manifest.key;
+                threshold::open(share, key, quorum, CHECK_LEAF, &randomizer, &message).unwrap()
+            })
+            .collect();
+        commands.push(Command::Ready(Ready::sign(signer, &manifest, openings)));
     }
     commands
 }
@@ -122,7 +130,8 @@ fn a_ceremony_installs_the_key_after_every_acknowledgment() {
     let ceremony = state.get(&config.id).unwrap();
     let (key, leaves) = ceremony.installed().unwrap();
     assert_eq!(key, ceremony.manifest().unwrap().key);
-    assert_eq!(leaves.remaining(), 2);
+    // The check took the first leaf.
+    assert_eq!(leaves.remaining(), 1);
     assert_eq!((ceremony.number, ceremony.height), (0, 5));
 }
 
@@ -207,9 +216,17 @@ fn the_manifest_is_the_dealers_and_names_the_keyholders_keys() {
     };
     let manifest = &signed.manifest;
     let apply = |state: &mut State, signer: &PrivateKey, manifest: &Manifest| {
-        let signed = SignedManifest::sign(signer, manifest.clone());
+        let signed = SignedManifest::sign(signer, manifest.clone(), signed.first.clone());
         state.apply(&Command::Manifest(signed), committee, 3)
     };
+
+    // The first leaf's proof must be the key's.
+    let mut other_leaf = signed.clone();
+    other_leaf.first.path[0][0] ^= 1;
+    assert_eq!(
+        state.apply(&Command::Manifest(other_leaf), committee, 3),
+        Err(Refusal::Manifest)
+    );
 
     assert_eq!(
         apply(&mut state, &signers[1], manifest),
@@ -257,26 +274,64 @@ fn an_acknowledgment_is_a_keyholders_and_of_the_manifest() {
         unreachable!()
     };
     let apply = |state: &mut State, ready: Ready| state.apply(&Command::Ready(ready), committee, 4);
+    let openings = |index: usize| {
+        let Command::Ready(ready) = &commands[6 + index] else {
+            unreachable!()
+        };
+        ready.openings.clone()
+    };
 
-    let stranger = Ready::sign(&outsider(), &signed.manifest);
+    let stranger = Ready::sign(&outsider(), &signed.manifest, Vec::new());
     assert_eq!(apply(&mut state, stranger), Err(Refusal::NotParticipant));
 
     let mut other = signed.manifest.clone();
     other.public[0] ^= 1;
     assert_eq!(
-        apply(&mut state, Ready::sign(&signers[0], &other)),
+        apply(&mut state, Ready::sign(&signers[0], &other, openings(0))),
         Err(Refusal::Manifest)
     );
 
-    let mut forged = Ready::sign(&signers[2], &signed.manifest);
+    let mut forged = Ready::sign(&signers[2], &signed.manifest, openings(2));
     forged.participant = signers[1].public_key();
     assert_eq!(apply(&mut state, forged), Err(Refusal::Signature));
+    // The signature covers the openings, and there is one for each of the keyholder's quorums.
+    let mut changed = Ready::sign(&signers[2], &signed.manifest, openings(2));
+    changed.openings[0][0][0] ^= 1;
+    assert_eq!(apply(&mut state, changed), Err(Refusal::Signature));
+    let short = Ready::sign(&signers[2], &signed.manifest, openings(2)[..2].to_vec());
+    assert_eq!(apply(&mut state, short), Err(Refusal::Openings));
 
     // Three of four: not installed.
-    for signer in &signers[..3] {
-        apply(&mut state, Ready::sign(signer, &signed.manifest)).unwrap();
+    for (index, signer) in signers[..3].iter().enumerate() {
+        let ready = Ready::sign(signer, &signed.manifest, openings(index));
+        apply(&mut state, ready).unwrap();
     }
     assert!(state.get(&config.id).unwrap().installed().is_none());
+}
+
+#[test]
+fn a_wrong_opening_fails_the_ceremony_for_good() {
+    let (mut state, signers, config, commands) = applied(9);
+    let committee = &config.participants;
+    let (Command::Manifest(signed), Command::Ready(ready)) = (&commands[5], &commands[9]) else {
+        unreachable!()
+    };
+    // One of the last keyholder's openings is wrong in every chain.
+    let mut openings = ready.openings.clone();
+    openings[1].iter_mut().for_each(|value| value[0] ^= 1);
+    let wrong = Command::Ready(Ready::sign(&signers[3], &signed.manifest, openings));
+    assert_eq!(state.apply(&wrong, committee, 4), Ok(Progress::Failed));
+
+    let ceremony = state.get(&config.id).unwrap().clone();
+    assert!(ceremony.failed() && ceremony.installed().is_none());
+    assert_eq!(ceremony.status()["failed"], true);
+    assert_eq!(Ceremony::decode(ceremony.encode()).unwrap(), ceremony);
+    // The right openings afterwards change nothing.
+    assert_eq!(
+        state.apply(&commands[9], committee, 5),
+        Ok(Progress::Failed)
+    );
+    assert_eq!(state.get(&config.id), Some(&ceremony));
 }
 
 /// The start is the protected command: it enters a block only with approvals, and its id is a
@@ -350,6 +405,6 @@ fn the_status_shows_how_far_a_ceremony_is() {
     let (state, ..) = applied(10);
     let status = state.get(&config.id).unwrap().status();
     assert_eq!(status["installed"], true);
-    assert_eq!(status["leaves_remaining"], 2);
+    assert_eq!(status["leaves_remaining"], 1);
     assert_eq!(status["public_key"].as_str().unwrap().len(), 2 + 72);
 }

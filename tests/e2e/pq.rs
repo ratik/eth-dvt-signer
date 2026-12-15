@@ -48,7 +48,7 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
         .collect();
     assert!(installed.windows(2).all(|pair| pair[0] == pair[1]));
     assert_eq!(installed[0]["dealer"], identities[2]);
-    assert_eq!(installed[0]["leaves_remaining"], 128);
+    assert_eq!(installed[0]["leaves_remaining"], 127);
     assert_eq!(installed[0]["ready"], json!([true, true, true, true]));
 }
 

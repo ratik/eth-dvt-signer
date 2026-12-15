@@ -4,20 +4,28 @@
 //! approved Start ──> each keyholder: Recipient (its key for this ceremony, signed)
 //!                ──> the dealer, once it has all n keys: Manifest (signed)
 //!                ──> each keyholder, once it checked and stored its share: Ready (signed)
-//!                ──> with all n: the key is installed, with its leaf counter
+//!                ──> with all n, if every quorum's signature at the first leaf verifies: the
+//!                    key is installed, with its leaf counter
 //! ```
+//!
+//! The check of the key: with its acknowledgment a keyholder gives its opening of one message at
+//! leaf 0 for every quorum it is in, and the dealer gives that leaf's record and path with the
+//! manifest. With all n acknowledgments the state combines every quorum's signature; one that
+//! does not verify fails the ceremony for good. It does not say which keyholder, or the
+//! dealer, was wrong.
 //!
 //! Strict, as the BLS DKG is: every keyholder publishes a key and acknowledges, a keyholder's
 //! first key and the dealer's first manifest stand, and nothing replaces them. A ceremony that
 //! stops never installs a key; a new ceremony makes a new one.
 //!
-//! What this does not check, and later steps add (docs/research/pq-validator-signatures.md,
-//! §5.1): the dealer's attestation, and a signature by the new key.
+//! What this does not check: the dealer's attestation, which each keyholder checks before it
+//! acknowledges (`node`).
 
 use super::{
     dealing::{Manifest, RecipientPublic},
     leaves::Leaves,
-    threshold::MAX_LOG_LEAVES,
+    threshold::{self, LeafProof, MAX_LOG_LEAVES, Opening},
+    tprf::{self, Parties},
     xmss,
 };
 use crate::dkg::{CeremonyId, Faults, MAX_PARTICIPANTS};
@@ -36,6 +44,42 @@ use std::collections::BTreeMap;
 const RECIPIENT_NAMESPACE: &[u8] = b"_ETH_DVT_SIGNER_PQ_RECIPIENT";
 const MANIFEST_NAMESPACE: &[u8] = b"_ETH_DVT_SIGNER_PQ_MANIFEST";
 const READY_NAMESPACE: &[u8] = b"_ETH_DVT_SIGNER_PQ_READY";
+
+/// The leaf that the check of a new key signs at. The key's counter starts after it.
+pub const CHECK_LEAF: u32 = 0;
+
+fn tagged(tag: &[u8], manifest: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(tag)
+        .chain_update(manifest)
+        .finalize()
+        .into()
+}
+
+/// The message every quorum signs at [`CHECK_LEAF`] to end the ceremony of `manifest` (its
+/// digest).
+///
+/// shortcut: a message of the ceremony's own. It becomes the validator's preregistration when
+/// the manifest has the VRF root and the withdrawal credentials.
+pub fn check_message(manifest: &[u8; 32]) -> xmss::Message {
+    let mut message = [0; xmss::MESSAGE_LEN];
+    message[..32].copy_from_slice(&tagged(b"eth-dvt-signer/pq/v1/check/message", manifest));
+    message
+}
+
+/// Where each keyholder starts its search for the randomizer of [`check_message`]. The dealer
+/// fixes it with the manifest; the dealer knows the whole key anyway.
+pub fn check_base(manifest: &[u8; 32]) -> xmss::Digest {
+    let mut base = [0; xmss::N];
+    base.copy_from_slice(&tagged(b"eth-dvt-signer/pq/v1/check/base", manifest)[..xmss::N]);
+    base
+}
+
+/// The quorums of a `t`-of-`n` key that the keyholder `index` is in, in the order it gives its
+/// openings.
+pub fn quorums_of(n: u8, t: u8, index: u8) -> impl Iterator<Item = Parties> {
+    tprf::quorums(n, t).filter(move |quorum| quorum >> index & 1 == 1)
+}
 
 /// The key shapes a ceremony may have, `(keyholders, threshold)`: the hash-based threshold PRF
 /// gives each keyholder 3 or 15 keys for these, and grows fast beyond.
@@ -179,37 +223,62 @@ impl Recipient {
 pub struct SignedManifest {
     pub manifest: Manifest,
     pub signature: Signature,
+    /// The record and the path of [`CHECK_LEAF`]: the state checks them against the key.
+    pub first: LeafProof,
 }
 
 impl SignedManifest {
-    pub fn sign(dealer: &PrivateKey, manifest: Manifest) -> Self {
+    pub fn sign(dealer: &PrivateKey, manifest: Manifest, first: LeafProof) -> Self {
         Self {
             signature: dealer.sign(MANIFEST_NAMESPACE, &manifest.digest()),
             manifest,
+            first,
         }
     }
 }
 
 /// A keyholder's statement, signed with its consensus identity, that it checked the public file
-/// and `cpk` against the manifest and opened and stored its share.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// and `cpk` against the manifest and opened and stored its share; with its openings of
+/// [`check_message`] at [`CHECK_LEAF`], one for each quorum of [`quorums_of`] it.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Ready {
     pub ceremony: CeremonyId,
     /// The digest of the manifest it acknowledges.
     pub manifest: [u8; 32],
     pub participant: PublicKey,
+    pub openings: Vec<Opening>,
     pub signature: Signature,
 }
 
 impl Ready {
-    pub fn sign(signer: &PrivateKey, manifest: &Manifest) -> Self {
+    pub fn sign(signer: &PrivateKey, manifest: &Manifest, openings: Vec<Opening>) -> Self {
         let digest = manifest.digest();
         Self {
             ceremony: manifest.ceremony.clone(),
             manifest: digest,
             participant: signer.public_key(),
-            signature: signer.sign(READY_NAMESPACE, &digest),
+            signature: signer.sign(READY_NAMESPACE, &Self::signed(&digest, &openings)),
+            openings,
         }
+    }
+
+    /// What the signature is over: the manifest and the openings.
+    fn signed(manifest: &[u8; 32], openings: &[Opening]) -> [u8; 32] {
+        let mut hasher = Sha256::new().chain_update(manifest);
+        for opening in openings {
+            hasher.update(opening.as_flattened());
+        }
+        hasher.finalize().into()
+    }
+}
+
+impl core::fmt::Debug for Ready {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Ready")
+            .field("ceremony", &self.ceremony)
+            .field("participant", &self.participant)
+            .field("openings", &self.openings.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -257,16 +326,40 @@ impl Write for Command {
                 2u8.write(buf);
                 signed.manifest.write(buf);
                 signed.signature.write(buf);
+                signed.first.write(buf);
             }
             Self::Ready(ready) => {
                 3u8.write(buf);
                 ready.ceremony.write(buf);
                 buf.put_slice(&ready.manifest);
                 ready.participant.write(buf);
+                write_openings(&ready.openings, buf);
                 ready.signature.write(buf);
             }
         }
     }
+}
+
+/// The most openings a keyholder gives: the quorums of a 5-of-7 key it is in.
+const MAX_OPENINGS: usize = 15;
+
+fn write_openings(openings: &[Opening], buf: &mut impl BufMut) {
+    buf.put_u8(openings.len() as u8);
+    for opening in openings {
+        buf.put_slice(opening.as_flattened());
+    }
+}
+
+fn read_openings(buf: &mut impl Buf) -> Result<Vec<Opening>, CodecError> {
+    let count = usize::from(u8::read(buf)?);
+    if count > MAX_OPENINGS {
+        return Err(CodecError::InvalidLength(count));
+    }
+    (0..count).map(|_| Opening::read(buf)).collect()
+}
+
+fn openings_size(openings: &[Opening]) -> usize {
+    1 + openings.len() * xmss::V * xmss::N
 }
 
 impl Read for Command {
@@ -284,11 +377,13 @@ impl Read for Command {
             2 => Ok(Self::Manifest(SignedManifest {
                 manifest: Manifest::read(buf)?,
                 signature: Signature::read(buf)?,
+                first: LeafProof::read(buf)?,
             })),
             3 => Ok(Self::Ready(Ready {
                 ceremony: CeremonyId::read(buf)?,
                 manifest: <[u8; 32]>::read(buf)?,
                 participant: PublicKey::read(buf)?,
+                openings: read_openings(buf)?,
                 signature: Signature::read(buf)?,
             })),
             tag => Err(CodecError::InvalidEnum(tag)),
@@ -304,8 +399,12 @@ impl EncodeSize for Command {
             Self::Recipient(recipient) => {
                 recipient.ceremony.encode_size() + RecipientPublic::SIZE + signed
             }
-            Self::Manifest(signed) => signed.manifest.encode_size() + Signature::SIZE,
-            Self::Ready(ready) => ready.ceremony.encode_size() + 32 + signed,
+            Self::Manifest(signed) => {
+                signed.manifest.encode_size() + Signature::SIZE + LeafProof::SIZE
+            }
+            Self::Ready(ready) => {
+                ready.ceremony.encode_size() + 32 + signed + openings_size(&ready.openings)
+            }
         }
     }
 }
@@ -320,8 +419,10 @@ pub enum Progress {
     Manifest,
     /// The keyholder of this index acknowledged.
     Ready(u8),
-    /// Every keyholder acknowledged: the key is installed.
+    /// Every keyholder acknowledged and every quorum's signature verifies: the key is installed.
     Installed,
+    /// Every keyholder acknowledged, and a quorum's signature does not verify: no key.
+    Failed,
 }
 
 /// Why a command did nothing.
@@ -347,6 +448,18 @@ pub enum Refusal {
     Step,
     #[error("the manifest does not match the ceremony or the keyholders' keys")]
     Manifest,
+    #[error("not one opening for each quorum of the keyholder")]
+    Openings,
+}
+
+/// What the check of the key needs until it is made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Check {
+    first: LeafProof,
+    /// The randomizer of [`check_message`]: the first from [`check_base`] that gives a codeword.
+    randomizer: xmss::Digest,
+    /// Each keyholder's openings, by index.
+    openings: Vec<Option<Vec<Opening>>>,
 }
 
 pub type Outcome = Result<Progress, Refusal>;
@@ -364,6 +477,10 @@ pub struct Ceremony {
     manifest: Option<Manifest>,
     /// The keyholders that acknowledged, bit `i` for index `i`.
     ready: u16,
+    /// From the manifest until the key is checked.
+    check: Option<Box<Check>>,
+    /// The check failed: this ceremony installs no key.
+    failed: bool,
     /// The leaf counter of the installed key.
     leaves: Option<Leaves>,
 }
@@ -404,10 +521,16 @@ impl Ceremony {
             "recipients": self.recipients.iter().map(Option::is_some).collect::<Vec<_>>(),
             "manifest_digest": self.manifest.as_ref().map(|manifest| format!("0x{}", hex::encode(manifest.digest()))),
             "ready": (0..self.recipients.len() as u8).map(|index| self.is_ready(index)).collect::<Vec<_>>(),
+            "failed": self.failed,
             "installed": installed.is_some(),
             "public_key": installed.map(|(key, _)| format!("0x{}", hex::encode(key.to_bytes()))),
             "leaves_remaining": installed.map(|(_, leaves)| leaves.remaining()),
         })
+    }
+
+    /// Whether the check of the key failed: the ceremony is over, without a key.
+    pub fn failed(&self) -> bool {
+        self.failed
     }
 
     /// The key and its leaf counter, once installed.
@@ -468,6 +591,22 @@ impl Ceremony {
         if !matches {
             return Err(Refusal::Manifest);
         }
+        // What the check of the key needs: the first leaf's record and path, which must be the
+        // key's, and the randomizer every keyholder will find.
+        let randomizer =
+            manifest
+                .key
+                .grind(CHECK_LEAF, &check_base(&digest), &check_message(&digest));
+        let (true, Some((randomizer, _))) =
+            (signed.first.is_for(&manifest.key, CHECK_LEAF), randomizer)
+        else {
+            return Err(Refusal::Manifest);
+        };
+        self.check = Some(Box::new(Check {
+            first: signed.first.clone(),
+            randomizer,
+            openings: vec![None; self.config.participants.len()],
+        }));
         self.manifest = Some(manifest.clone());
         Ok(Progress::Manifest)
     }
@@ -483,18 +622,60 @@ impl Ceremony {
         if manifest.digest() != ready.manifest {
             return Err(Refusal::Manifest);
         }
+        let signed = Ready::signed(&ready.manifest, &ready.openings);
         if !ready
             .participant
-            .verify(READY_NAMESPACE, &ready.manifest, &ready.signature)
+            .verify(READY_NAMESPACE, &signed, &ready.signature)
         {
             return Err(Refusal::Signature);
         }
-        self.ready |= 1 << index;
-        if self.ready.count_ones() as usize != self.config.participants.len() {
-            return Ok(Progress::Ready(index));
+        let (n, t) = (self.config.participants.len() as u8, self.config.threshold);
+        if ready.openings.len() != quorums_of(n, t, index).count() {
+            return Err(Refusal::Openings);
         }
-        self.leaves
-            .get_or_insert_with(|| Leaves::new(1 << manifest.log_leaves));
+        // A keyholder's first acknowledgment stands; after the check nothing changes.
+        let Some(check) = &mut self.check else {
+            return Ok(if self.failed {
+                Progress::Failed
+            } else {
+                Progress::Installed
+            });
+        };
+        check.openings[usize::from(index)].get_or_insert_with(|| ready.openings.clone());
+        self.ready |= 1 << index;
+        let Some(openings) = check.openings.iter().cloned().collect::<Option<Vec<_>>>() else {
+            return Ok(Progress::Ready(index));
+        };
+
+        // Every quorum's signature, from the openings its keyholders gave for it.
+        let message = check_message(&ready.manifest);
+        let verifies = tprf::quorums(n, t).all(|quorum| {
+            let of_quorum: Vec<Opening> = (0..n)
+                .filter(|member| quorum >> member & 1 == 1)
+                .map(|member| {
+                    let at = quorums_of(n, t, member).position(|other| other == quorum);
+                    openings[usize::from(member)][at.expect("the member is in the quorum")]
+                })
+                .collect();
+            let (key, proof) = (&manifest.key, &check.first);
+            threshold::combine_at(
+                key,
+                proof,
+                CHECK_LEAF,
+                &check.randomizer,
+                &message,
+                &of_quorum,
+            )
+            .is_some()
+        });
+        self.check = None;
+        if !verifies {
+            self.failed = true;
+            return Ok(Progress::Failed);
+        }
+        let mut leaves = Leaves::new(1 << manifest.log_leaves);
+        leaves.take();
+        self.leaves = Some(leaves);
         Ok(Progress::Installed)
     }
 }
@@ -531,6 +712,18 @@ impl Write for Ceremony {
         }
         write_option(&self.manifest, buf);
         self.ready.write(buf);
+        match &self.check {
+            Some(check) => {
+                1u8.write(buf);
+                check.first.write(buf);
+                buf.put_slice(&check.randomizer);
+                for openings in &check.openings {
+                    write_openings(openings.as_deref().unwrap_or_default(), buf);
+                }
+            }
+            None => 0u8.write(buf),
+        }
+        self.failed.write(buf);
         write_option(&self.leaves, buf);
     }
 }
@@ -549,6 +742,19 @@ impl Read for Ceremony {
                 .collect::<Result<_, _>>()?,
             manifest: read_option(buf)?,
             ready: u16::read(buf)?,
+            check: match u8::read(buf)? {
+                0 => None,
+                1 => Some(Box::new(Check {
+                    first: LeafProof::read(buf)?,
+                    randomizer: xmss::Digest::read(buf)?,
+                    // A keyholder that acknowledged gave at least one opening.
+                    openings: (0..config.participants.len())
+                        .map(|_| Ok(Some(read_openings(buf)?).filter(|given| !given.is_empty())))
+                        .collect::<Result<_, CodecError>>()?,
+                })),
+                tag => return Err(CodecError::InvalidEnum(tag)),
+            },
+            failed: bool::read(buf)?,
             leaves: read_option(buf)?,
             config,
         })
@@ -562,6 +768,16 @@ impl EncodeSize for Ceremony {
             + self.recipients.iter().map(option_size).sum::<usize>()
             + option_size(&self.manifest)
             + u16::SIZE
+            + 1
+            + self.check.as_ref().map_or(0, |check| {
+                let openings = check.openings.iter();
+                LeafProof::SIZE
+                    + xmss::N
+                    + openings
+                        .map(|given| openings_size(given.as_deref().unwrap_or_default()))
+                        .sum::<usize>()
+            })
+            + bool::SIZE
             + option_size(&self.leaves)
     }
 }
@@ -592,6 +808,8 @@ impl State {
                 recipients: vec![None; config.participants.len()],
                 manifest: None,
                 ready: 0,
+                check: None,
+                failed: false,
                 leaves: None,
             };
             self.ceremonies.insert(config.id.clone(), ceremony);

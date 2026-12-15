@@ -462,7 +462,26 @@ keyholder gets a sealed share and acknowledges it.
      files of the dealer and of the nodes that checked it. A ceremony whose dealer is refused
      stays open: there is no abort yet. `sev-snp` is covered by the shared `check::verify`
      only, not by a ceremony test.
-5. The preregistration signature by every quorum as the end-to-end test, and `vrf_seed`.
+5. The check of the key by every quorum, and the preregistration.
+   - Done: the check. With the manifest the dealer gives the record and the path of leaf 0,
+     which the state checks against the key. With its acknowledgment each keyholder gives its
+     opening of one message at leaf 0 for every quorum it is in (3 for 3-of-4, 15 for 5-of-7,
+     1,296 bytes each); it finds the randomizer itself, from a base the manifest fixes. With
+     all n acknowledgments the state combines the signature of every quorum (4 or 21) and
+     installs the key only if all verify; otherwise the ceremony has failed for good. The
+     counter of an installed key starts at leaf 1. The state does not say who was wrong: a
+     keyholder or the dealer (no identification, §6.1). Each keyholder's keys are used at one
+     point of each chain only, so a wrong key elsewhere still shows later as an invalid
+     signature, a missed duty.
+   - Shortcut: the message is the ceremony's own (a hash of the manifest), not the validator's
+     preregistration. Leaf 0 is spent on it.
+   - Not done: `vrf_seed` and the VRF root, the withdrawal credentials as a parameter of the
+     ceremony, and the preregistration as the message. From the `pq` branch (read 2026-12-15,
+     `validator.md`, `beacon-chain.md`): the binding is `pubkey`, `withdrawal_credentials` and
+     `vrf_root`, and to change it the validator makes a new key, so all three are fixed at key
+     generation. A system contract verifies the signature (EIP-8205): the bytes it signs are
+     not in the consensus spec and are not read yet. The VRF tree is `shake256` over 2^32
+     leaves of 36 bytes, secrets in batches of 1,024.
 
 ## 6. Open questions
 

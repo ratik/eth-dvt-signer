@@ -3289,7 +3289,7 @@ fn a_pq_ceremony_survives_restart() {
             .unwrap();
         assert_eq!(applied.effects, vec![Effect::Pq(Ok(Progress::Installed))]);
         let installed = store.pq_ceremony(&config.id).unwrap().clone();
-        assert_eq!(installed.installed().unwrap().1.remaining(), 2);
+        assert_eq!(installed.installed().unwrap().1.remaining(), 1);
         drop(store);
 
         let store = Store::init(context.child("third"), "node", committee)

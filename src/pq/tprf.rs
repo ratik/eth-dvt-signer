@@ -77,6 +77,11 @@ fn sets(n: u8, size: u8) -> impl Iterator<Item = Parties> {
     (0..=Parties::MAX >> (MAX_PARTIES - n)).filter(move |set| set.count_ones() == u32::from(size))
 }
 
+/// Every quorum of a `t`-of-`n` key, in a fixed order: each a set of `t` parties.
+pub fn quorums(n: u8, t: u8) -> impl Iterator<Item = Parties> {
+    sets(n, t)
+}
+
 /// The whole key, as the dealer holds it during key generation.
 pub struct Master {
     n: u8,

@@ -16,7 +16,9 @@ use super::{
     xmss::{self, Digest, HEIGHT, LAST, Message, N, PublicKey, Signature, V, chain_step, codeword},
 };
 use bytes::BufMut;
-use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
+use commonware_codec::{
+    Buf, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
+};
 use rand_core::CryptoRng;
 use sha2::{Digest as _, Sha256};
 use std::io;
@@ -127,6 +129,14 @@ impl Public {
                 })
     }
 
+    /// What combines a signature at `leaf` without this file, from the leaf's `record` of `cpk`.
+    pub fn proof(&self, leaf: u32, record: &[u8; RECORD_LEN]) -> Option<LeafProof> {
+        Some(LeafProof {
+            record: Box::new(*record),
+            path: Box::new(self.path(leaf)?),
+        })
+    }
+
     fn path(&self, leaf: u32) -> Option<[Digest; HEIGHT]> {
         if leaf >= self.leaves() {
             return None;
@@ -191,6 +201,58 @@ impl Read for Public {
         Ok(public)
     }
 }
+
+/// One leaf's part of the public material: its record of `cpk` and its path to the root.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LeafProof {
+    pub record: Box<[u8; RECORD_LEN]>,
+    pub path: Box<[Digest; HEIGHT]>,
+}
+
+impl LeafProof {
+    /// Whether the record's chain ends and the path give the root of `key` at `leaf`. The masked
+    /// values of the record cannot be checked without opening the leaf.
+    pub fn is_for(&self, key: &PublicKey, leaf: u32) -> bool {
+        let ends = core::array::from_fn(|chain| {
+            self.record[slot(chain, LAST)]
+                .try_into()
+                .expect("a hash value")
+        });
+        let hash = xmss::leaf_hash(&key.param, leaf, &ends);
+        xmss::fold(&key.param, 0, leaf, hash, &self.path[..]) == key.root
+    }
+}
+
+impl core::fmt::Debug for LeafProof {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("LeafProof")
+    }
+}
+
+impl Write for LeafProof {
+    fn write(&self, buf: &mut impl BufMut) {
+        buf.put_slice(&self.record[..]);
+        buf.put_slice(self.path.as_flattened());
+    }
+}
+
+impl Read for LeafProof {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        Ok(Self {
+            record: Box::new(<[u8; RECORD_LEN]>::read(buf)?),
+            path: Box::new(<[Digest; HEIGHT]>::read(buf)?),
+        })
+    }
+}
+
+impl FixedSize for LeafProof {
+    const SIZE: usize = RECORD_LEN + HEIGHT * N;
+}
+
+/// A keyholder's opening: its share of each chain's value ([`open`]).
+pub type Opening = [Digest; V];
 
 /// What key generation gives: the public tree, and each party's key share, to send to it.
 pub struct Dealt {
@@ -365,9 +427,23 @@ pub fn combine(
     leaf: u32,
     randomizer: &Digest,
     message: &Message,
-    openings: &[[Digest; V]],
+    openings: &[Opening],
 ) -> Option<Signature> {
-    let digits = codeword(&public.key.digest(leaf, randomizer, message))?;
+    let proof = public.proof(leaf, record)?;
+    combine_at(&public.key, &proof, leaf, randomizer, message, openings)
+}
+
+/// [`combine`] with the leaf's proof in place of the public file and the record.
+pub fn combine_at(
+    key: &PublicKey,
+    proof: &LeafProof,
+    leaf: u32,
+    randomizer: &Digest,
+    message: &Message,
+    openings: &[Opening],
+) -> Option<Signature> {
+    let record = &proof.record;
+    let digits = codeword(&key.digest(leaf, randomizer, message))?;
     let chains = core::array::from_fn(|chain| {
         let position = digits[chain];
         let mut value = [0; N];
@@ -385,9 +461,9 @@ pub fn combine(
         leaf,
         randomizer: *randomizer,
         chains,
-        path: public.path(leaf)?,
+        path: *proof.path,
     };
-    xmss::verify(&public.key, message, &signature).then_some(signature)
+    xmss::verify(key, message, &signature).then_some(signature)
 }
 
 #[cfg(test)]

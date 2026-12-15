@@ -88,7 +88,7 @@ fn the_committee_runs_a_ceremony_and_signs_with_the_key() {
 
         let ceremony = state.get(&config.id).unwrap();
         let (key, leaves) = ceremony.installed().unwrap();
-        assert_eq!(leaves.remaining(), 128);
+        assert_eq!(leaves.remaining(), 127);
 
         // Keyholders 1 to 3 open leaf 100; node 3, not the dealer, combines from its own files.
         let mut openings = Vec::new();

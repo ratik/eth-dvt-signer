@@ -142,6 +142,13 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
             match message {
                 Message::Ceremony(ceremony) => {
                     let id = ceremony.config.id.clone();
+                    if ceremony.failed() {
+                        if self.open.remove(&id).is_some() {
+                            warn!(ceremony = %id, "leanXMSS ceremony failed: a quorum's signature does not verify");
+                        }
+                        self.submitted.remove(&id);
+                        continue;
+                    }
                     if let Some((key, _)) = ceremony.installed() {
                         if self.open.remove(&id).is_some() {
                             let key = hex::encode(key.to_bytes());

@@ -64,7 +64,7 @@ fn the_network_installs_a_leanxmss_key_and_signs_with_it() {
         assert!(installed.windows(2).all(|pair| pair[0] == pair[1]));
         let ceremony = &installed[0];
         let (key, leaves) = ceremony.installed().unwrap();
-        assert_eq!(leaves.remaining(), 128);
+        assert_eq!(leaves.remaining(), 127);
 
         // Each node's files, read as the node would: the share it stored, and `cpk`.
         let files = |index: u64| {

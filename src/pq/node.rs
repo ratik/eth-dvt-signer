@@ -21,8 +21,8 @@
 use super::{
     dealing::{self, Manifest, Member, RecipientKey, Sealed},
     keyholder::Keyholder,
-    state::{Ceremony, Command, Ready, Recipient, SignedManifest},
-    threshold::{self, Dealing, Public, RECORD_LEN},
+    state::{self, Ceremony, Command, Ready, Recipient, SignedManifest},
+    threshold::{self, Dealing, Opening, Public, RECORD_LEN},
     tprf::Share,
 };
 use crate::{
@@ -136,6 +136,8 @@ pub struct Node<E: Storage + Spawner + Clock> {
     keys: BTreeMap<CeremonyId, RecipientKey>,
     /// The manifests this node dealt.
     dealt: BTreeMap<CeremonyId, SignedManifest>,
+    /// This node's openings for the check of each ceremony's key, once made.
+    openings: BTreeMap<CeremonyId, Vec<Opening>>,
     /// As a dealer: what attests this node's manifests.
     attester: Option<Arc<Attester>>,
     /// As a keyholder: the policy for a dealer's attestation.
@@ -155,6 +157,7 @@ impl<E: Storage + Spawner + Clock> Node<E> {
             cipher,
             keys: BTreeMap::new(),
             dealt: BTreeMap::new(),
+            openings: BTreeMap::new(),
             attester: None,
             trust: None,
         }
@@ -206,7 +209,7 @@ impl<E: Storage + Spawner + Clock> Node<E> {
             return Ok(None);
         };
         let index = index.get() as u8;
-        if ceremony.installed().is_some() {
+        if ceremony.installed().is_some() || ceremony.failed() {
             return Ok(None);
         }
 
@@ -245,6 +248,7 @@ impl<E: Storage + Spawner + Clock> Node<E> {
                     let (blob, _) = context.open(&partition, &cpk).await?;
                     blob.resize(len).await?;
                     let mut offset = 0;
+                    let mut first = Vec::new();
                     // One core stays free for the node's other work.
                     let threads = std::thread::available_parallelism().map_or(1, usize::from);
                     let threads = threads.saturating_sub(1).max(1);
@@ -254,6 +258,9 @@ impl<E: Storage + Spawner + Clock> Node<E> {
                             break;
                         }
                         for chunk in chunks {
+                            if offset == 0 {
+                                first = chunk[..RECORD_LEN].to_vec();
+                            }
                             let next = offset + chunk.len() as u64;
                             blob.write_at(offset, chunk, Default::default()).await?;
                             offset = next;
@@ -263,9 +270,12 @@ impl<E: Storage + Spawner + Clock> Node<E> {
                         }
                     }
                     blob.sync().await?;
-                    Ok::<_, commonware_runtime::Error>(dealing.finish())
+                    Ok::<_, commonware_runtime::Error>((dealing.finish(), first))
                 });
-            let dealt = made.await??;
+            let (dealt, first) = made.await??;
+            let first: &[u8; RECORD_LEN] = first[..].try_into().expect("one record");
+            let first = dealt.public.proof(state::CHECK_LEAF, first);
+            let first = first.expect("the key has the leaf");
             let members = config.participants.iter().zip(&recipients);
             let members = members
                 .map(|(identity, key)| Member {
@@ -289,7 +299,7 @@ impl<E: Storage + Spawner + Clock> Node<E> {
             let statement = statement.filter(|statement| statement.evidence.is_some());
             let statement = serde_json::to_vec(&statement).expect("serializable");
             self.put(&File::Attestation.name(id), statement).await?;
-            let signed = SignedManifest::sign(&self.signer, manifest);
+            let signed = SignedManifest::sign(&self.signer, manifest, first);
             self.dealt.insert(id.clone(), signed.clone());
             return Ok(Some(Command::Manifest(signed)));
         };
@@ -315,7 +325,23 @@ impl<E: Storage + Spawner + Clock> Node<E> {
             };
             self.put(&name(id, "share"), stored).await?;
         }
-        Ok(Some(Command::Ready(Ready::sign(&self.signer, manifest))))
+        // This node's part of the check of the key: its opening of the ceremony's message at
+        // the first leaf, for every quorum it is in.
+        if !self.openings.contains_key(id) {
+            let keyholder = self.keyholder_of(id, manifest.key).await?;
+            let mut keyholder = keyholder.ok_or(Error::Share)?;
+            let digest = manifest.digest();
+            let (base, message) = (state::check_base(&digest), state::check_message(&digest));
+            let n = config.participants.len() as u8;
+            let mut openings = Vec::new();
+            for quorum in state::quorums_of(n, config.threshold, index) {
+                let opened = keyholder.open(quorum, state::CHECK_LEAF, &base, &message);
+                openings.push(opened.await.map_err(|_| Error::Share)?.1);
+            }
+            self.openings.insert(id.clone(), openings);
+        }
+        let ready = Ready::sign(&self.signer, manifest, self.openings[id].clone());
+        Ok(Some(Command::Ready(ready)))
     }
 
     /// Fetches the public file and `cpk` from `source`, checks them against `manifest` and
@@ -426,7 +452,15 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         let Some((key, _)) = ceremony.installed() else {
             return Ok(None);
         };
-        let id = &ceremony.config.id;
+        self.keyholder_of(&ceremony.config.id, key).await
+    }
+
+    /// This node as a keyholder of `key`, dealt in the ceremony `id`. `None` if it has no share.
+    async fn keyholder_of(
+        &self,
+        id: &CeremonyId,
+        key: super::xmss::PublicKey,
+    ) -> Result<Option<Keyholder<E::Blob>>, Error> {
         let Some(stored) = self.get(&name(id, "share"), None).await else {
             return Ok(None);
         };
