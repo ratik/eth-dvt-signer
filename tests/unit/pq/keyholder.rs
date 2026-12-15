@@ -55,6 +55,33 @@ fn a_quorum_of_keyholders_signs() {
 }
 
 #[test]
+fn a_keyholder_opens_for_all_its_quorums_and_gives_them_again() {
+    deterministic::Runner::default().start(|context| async move {
+        let (dealt, mut holders, cpk) = keyholders(&context).await;
+        assert_eq!(holders[0].opened(1, &MESSAGE).await.unwrap(), None);
+        let mut opened = Vec::new();
+        for holder in &mut holders {
+            let (randomizer, openings) = holder.open_all(1, &BASE, &MESSAGE).await.unwrap();
+            assert_eq!(openings.len(), 3);
+            let again = holder.opened(1, &MESSAGE).await.unwrap();
+            assert_eq!(again, Some((randomizer, openings.clone())));
+            assert!(matches!(
+                holder.opened(1, &OTHER).await,
+                Err(Error::Used(1))
+            ));
+            opened.push((randomizer, openings));
+        }
+        // The quorum of keyholders 1 to 3 is the last one of each of them.
+        let randomizer = opened[1].0;
+        let openings: Vec<_> = opened[1..].iter().map(|(_, all)| all[2]).collect();
+        let record = cpk[threshold::RECORD_LEN..].try_into().unwrap();
+        let signature =
+            threshold::combine(&dealt.public, record, 1, &randomizer, &MESSAGE, &openings).unwrap();
+        assert!(xmss::verify(&dealt.public.key, &MESSAGE, &signature));
+    });
+}
+
+#[test]
 fn a_leaf_opens_one_message_and_randomizer() {
     deterministic::Runner::default().start(|context| async move {
         let (_, mut holders, _) = keyholders(&context).await;

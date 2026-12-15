@@ -424,6 +424,11 @@ pub fn endpoint(kind: &str) -> Option<&'static str> {
     if kind == "pq-start" {
         return Some("/pq/start");
     }
+    // Research (`pq`): a signature of a leanXMSS key that no rule of a validator's duties checks.
+    #[cfg(feature = "pq")]
+    if kind == "pq-sign" {
+        return Some("/pq/sign");
+    }
     KINDS
         .iter()
         .find(|(name, _)| *name == kind)
@@ -709,6 +714,16 @@ pub fn command(kind: &str, body: &serde_json::Value) -> Result<Command, String> 
             );
             let start = crate::pq::state::Command::Start(config);
             Ok(Command::Pq(Box::new(start)))
+        }
+        #[cfg(feature = "pq")]
+        "pq-sign" => {
+            let sign = crate::pq::state::Command::Sign {
+                ceremony: CeremonyId::new(field(body, "ceremony_id")?.to_string())
+                    .map_err(|err| err.to_string())?,
+                message: crate::pq::state::message_of(field(body, "signing_root")?)
+                    .ok_or("signing_root: 32 bytes of 0x-hex are required")?,
+            };
+            Ok(Command::Pq(Box::new(sign)))
         }
         other => Err(format!(
             "unknown operation {other} (reconfigure, reshare, activate, activate-batch, \
@@ -1071,6 +1086,11 @@ pub fn describe(command: &Command) -> String {
         #[cfg(feature = "pq")]
         Command::Pq(command) => match command.as_ref() {
             crate::pq::state::Command::Start(config) => config.describe(),
+            crate::pq::state::Command::Sign { ceremony, message } => format!(
+                "sign the root 0x{} with the leanXMSS key of the ceremony {ceremony}: no rule of \
+                 a validator's duties checks this signature, and it uses a leaf of the key",
+                hex::encode(&message[..32])
+            ),
             other => format!("{other:?}"),
         },
         Command::Reconfigure(change) => format!(

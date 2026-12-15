@@ -112,6 +112,9 @@ pub struct Cluster {
     pub admin: Administration,
     pub dkg: Vec<dkg::actor::Client>,
     pub signers: Vec<coordinator::Client>,
+    /// Each node's leanXMSS signing actor.
+    #[cfg(feature = "pq")]
+    pub pq: Vec<eth_dvt_signer::pq::signing::Client>,
     pub keys: Vec<PublicKey>,
     oracle: Oracle<PublicKey, deterministic::Context>,
     /// Dropping a node's handle stops the node.
@@ -236,6 +239,8 @@ pub async fn start_network_with(
     let mut clients = Vec::new();
     let mut dkg = Vec::new();
     let mut coordinators = Vec::new();
+    #[cfg(feature = "pq")]
+    let mut pq = Vec::new();
     let mut handles = Vec::new();
     for (index, signer) in signers.into_iter().enumerate() {
         let control = oracle.control(signer.public_key());
@@ -309,7 +314,7 @@ pub async fn start_network_with(
         let node = opened.start(channels).await.expect("node refused to start");
         // The leanXMSS actor, as `main` starts it.
         #[cfg(feature = "pq")]
-        handles.extend(eth_dvt_signer::pq::actor::start(
+        let (pq_handles, pq_signing) = eth_dvt_signer::pq::actor::start(
             context.child("pq").with_attribute("index", index),
             &format!("node-{index}"),
             pq_signer,
@@ -320,7 +325,12 @@ pub async fn start_network_with(
                 .register(eth_dvt_signer::pq::actor::CHANNEL, quota)
                 .await
                 .unwrap(),
-        ));
+        );
+        #[cfg(feature = "pq")]
+        {
+            handles.extend(pq_handles);
+            pq.push(pq_signing);
+        }
         clients.push(node.client);
         dkg.push(node.dkg);
         coordinators.push(node.signer);
@@ -331,6 +341,8 @@ pub async fn start_network_with(
         admin: administration(&participants),
         dkg,
         signers: coordinators,
+        #[cfg(feature = "pq")]
+        pq,
         keys,
         oracle,
         _handles: handles,

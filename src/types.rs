@@ -190,7 +190,7 @@ impl Command {
                 .map(|manifest| &manifest.ceremony)
                 .collect(),
             #[cfg(feature = "pq")]
-            Self::Pq(command) if command.is_protected() => vec![command.ceremony()],
+            Self::Pq(command) if command.is_start() => vec![command.ceremony()],
             _ => Vec::new(),
         }
     }

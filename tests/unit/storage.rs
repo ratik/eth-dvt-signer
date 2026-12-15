@@ -3292,10 +3292,29 @@ fn a_pq_ceremony_survives_restart() {
         assert_eq!(installed.installed().unwrap().1.remaining(), 1);
         drop(store);
 
-        let store = Store::init(context.child("third"), "node", committee)
+        // The key gives a message its last leaf, and the leaf survives a restart.
+        let message = [7; crate::pq::xmss::MESSAGE_LEN];
+        let ceremony = config.id.clone();
+        let sign = state::Command::Sign { ceremony, message };
+        let sign = [tx(Command::Pq(Box::new(sign)))];
+        let mut store = Store::init(context.child("third"), "node", committee.clone())
             .await
             .unwrap();
         assert_eq!(store.pq_ceremony(&config.id), Some(&installed));
+        assert_eq!(store.pq_assigned(&config.id, &message), None);
+        let applied = store
+            .apply_block(4, &block, &sign, &mut context)
+            .await
+            .unwrap();
+        assert_eq!(applied.effects, vec![Effect::Pq(Ok(Progress::Assigned(1)))]);
+        drop(store);
+
+        let store = Store::init(context.child("fourth"), "node", committee)
+            .await
+            .unwrap();
+        assert_eq!(store.pq_assigned(&config.id, &message), Some(1));
+        let (_, leaves) = store.pq_ceremony(&config.id).unwrap().installed().unwrap();
+        assert_eq!(leaves.remaining(), 0);
     });
 }
 

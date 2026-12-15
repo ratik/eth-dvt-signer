@@ -52,6 +52,24 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
     assert_eq!(installed[0]["dealer"], identities[2]);
     assert_eq!(installed[0]["leaves_remaining"], 127);
     assert_eq!(installed[0]["ready"], json!([true, true, true, true]));
+
+    // The approvers give a signing root a leaf, and any node gets it signed.
+    let root = format!("0x{}", "5a".repeat(32));
+    let signature = format!("/pq/signature/{CEREMONY}/{root}");
+    let request = json!({ "ceremony_id": CEREMONY, "signing_root": root });
+    assert_eq!(network.get(1, &signature).0, 404);
+    assert_eq!(network.post(0, "/pq/sign", &request).0, 403);
+    let (code, body) = network.approved(0, "pq-sign", request);
+    assert_eq!((code, &body["signing_root"]), (202, &json!(root)));
+    network.wait_until("a node signs the approved root", || {
+        network.get(1, &signature).0 == 200
+    });
+    let (_, signed) = network.get(1, &signature);
+    assert_eq!(signed["leaf"], 1);
+    // 1,894 bytes of hex, and the same signature from another node.
+    assert_eq!(signed["signature"].as_str().unwrap().len(), 2 + 2 * 1894);
+    assert_eq!(network.get(3, &signature).1, signed);
+    assert_eq!(network.get(0, &status).1["leaves_remaining"], 126);
 }
 
 /// Nodes 0 to 2 are sealed (the fake `gcp-tdx` platform), node 3 is plain, and every node has the

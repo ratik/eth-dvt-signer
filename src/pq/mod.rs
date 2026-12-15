@@ -1,16 +1,17 @@
 //! Post-quantum validator signatures: threshold leanXMSS after PRAWNS, with a dealer.
 //! Design and sources: docs/research/pq-validator-signatures.md.
 //!
-//! The cryptography, the dealer's package (manifest, sealed shares, the public file), the
-//! keyholder's one-opening-per-leaf record and the leaf counter are here. Nothing uses them yet:
-//! the part of the dealer ceremony that goes through consensus and attestation, and the signing
-//! protocol (the commit-reveal of the randomizer), are not built.
+//! The cryptography, the dealer ceremony (through consensus, with the dealer's attestation), the
+//! keyholder's one-opening-per-leaf record, the leaf counter and the signing protocol (the
+//! commit-reveal of the randomizer) are here. A key signs only messages that the approvers
+//! approve: the duties of a validator and their rules are not built.
 
 pub mod actor;
 pub mod dealing;
 pub mod keyholder;
 pub mod leaves;
 pub mod node;
+pub mod signing;
 pub mod state;
 pub mod threshold;
 pub mod tprf;

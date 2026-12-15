@@ -14,6 +14,7 @@ use eth_dvt_signer::{
     dkg::CeremonyId,
     pq::{
         node::Node,
+        signing::SignError,
         state::{self, Config},
         threshold, xmss,
     },
@@ -24,7 +25,8 @@ use std::time::Duration;
 const MESSAGE: xmss::Message = [0x42; xmss::MESSAGE_LEN];
 
 /// The approvers start a ceremony of 128 leaves (two chunks of `cpk`, fetched over p2p) that
-/// node 0 deals. Every node installs the same key, and three keyholders sign with it.
+/// node 0 deals. Every node installs the same key, and three keyholders sign with it; then the
+/// approvers give a message a leaf and the nodes sign it by the signing protocol.
 #[test]
 fn the_network_installs_a_leanxmss_key_and_signs_with_it() {
     deterministic::Runner::timed(Duration::from_secs(600)).start(|context| async move {
@@ -99,5 +101,36 @@ fn the_network_installs_a_leanxmss_key_and_signs_with_it() {
             threshold::combine(&public, &record, 100, &randomizer, &MESSAGE, &openings).unwrap();
         assert!(xmss::verify(&key, &MESSAGE, &signature));
         assert_eq!(PrivateKey::from_seed(0).public_key(), cluster.keys[0]);
+
+        // The signing protocol: nothing is signed until the approvers give the message a leaf.
+        let approved: xmss::Message = [0x51; xmss::MESSAGE_LEN];
+        let unapproved = cluster.pq[2].sign(config.id.clone(), approved).await;
+        assert_eq!(unapproved.unwrap_err(), SignError::NotAssigned);
+        let sign = state::Command::Sign {
+            ceremony: config.id.clone(),
+            message: approved,
+        };
+        let endorsement = cluster.endorse(2, &Command::Pq(Box::new(sign.clone())));
+        cluster.clients[1]
+            .submit_pq(sign, Some(endorsement))
+            .unwrap();
+        let signed = loop {
+            match cluster.pq[2].sign(config.id.clone(), approved).await {
+                Ok(signed) => break signed,
+                Err(SignError::NotAssigned) => context.sleep(Duration::from_millis(200)).await,
+                Err(error) => panic!("{error}"),
+            }
+        };
+        assert_eq!(signed.leaf, 1);
+        assert!(xmss::verify(&key, &approved, &signed.signature));
+        // Another node gives the same signature: the keyholders opened the leaf once.
+        let again = cluster.pq[0]
+            .sign(config.id.clone(), approved)
+            .await
+            .unwrap();
+        assert_eq!(again.signature.to_bytes(), signed.signature.to_bytes());
+        let unknown = CeremonyId::new("approved.pq-2").unwrap();
+        let unknown = cluster.pq[0].sign(unknown, approved).await;
+        assert_eq!(unknown.unwrap_err(), SignError::Unknown);
     });
 }

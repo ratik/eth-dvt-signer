@@ -440,3 +440,50 @@ fn the_status_shows_how_far_a_ceremony_is() {
     assert_eq!(status["leaves_remaining"], 1);
     assert_eq!(status["public_key"].as_str().unwrap().len(), 2 + 72);
 }
+
+#[test]
+fn an_installed_key_gives_each_message_one_leaf_until_none_is_left() {
+    let message = |byte| [byte; xmss::MESSAGE_LEN];
+    let sign = |config: &Config, byte| Command::Sign {
+        ceremony: config.id.clone(),
+        message: message(byte),
+    };
+    // Nine commands: one acknowledgment is missing, and the key is not installed.
+    let (mut state, _, config, commands) = applied(9);
+    let committee = &config.participants;
+    assert!(sign(&config, 1).is_protected() && !sign(&config, 1).is_start());
+    assert_eq!(
+        Command::decode(sign(&config, 1).encode()).unwrap(),
+        sign(&config, 1)
+    );
+    assert_eq!(
+        state.apply(&sign(&config, 1), committee, 2),
+        Err(Refusal::NotInstalled)
+    );
+    assert_eq!(state.assigned(&config.id, &message(1)), None);
+    state.apply(&commands[9], committee, 2).unwrap();
+
+    // Two leaves: the check of the key took leaf 0.
+    assert_eq!(
+        state.apply(&sign(&config, 1), committee, 3),
+        Ok(Progress::Assigned(1))
+    );
+    assert_eq!(
+        state.apply(&sign(&config, 1), committee, 4),
+        Ok(Progress::Assigned(1))
+    );
+    assert_eq!(state.assigned(&config.id, &message(1)), Some(1));
+    assert_eq!(
+        state.apply(&sign(&config, 2), committee, 5),
+        Err(Refusal::Exhausted)
+    );
+    assert_eq!(state.assigned(&config.id, &message(2)), None);
+    let (_, leaves) = state.get(&config.id).unwrap().installed().unwrap();
+    assert_eq!(leaves.remaining(), 0);
+
+    let unknown = Command::Sign {
+        ceremony: CeremonyId::new("approved.pq-2").unwrap(),
+        message: message(1),
+    };
+    assert_eq!(state.apply(&unknown, committee, 6), Err(Refusal::Unknown));
+}

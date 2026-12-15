@@ -579,4 +579,4 @@ impl Source for Nowhere {
 
 #[cfg(test)]
 #[path = "../../tests/unit/pq/node.rs"]
-mod tests;
+pub(crate) mod tests;

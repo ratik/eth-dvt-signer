@@ -893,7 +893,7 @@ fn main() {
 
         // The leanXMSS dealer ceremonies of this node (research, `pq`).
         #[cfg(feature = "pq")]
-        let pq_handles = eth_dvt_signer::pq::actor::start(
+        let (pq_handles, pq_signing) = eth_dvt_signer::pq::actor::start(
             context.child("pq"),
             "registry",
             pq_keys.0,
@@ -915,6 +915,8 @@ fn main() {
                 horizon,
                 administration,
                 attester: Some(attester),
+                #[cfg(feature = "pq")]
+                pq: Some(pq_signing),
             },
         );
         let mut handles = vec![network_handle, node.handle];

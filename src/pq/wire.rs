@@ -1,8 +1,12 @@
 //! Messages of the leanXMSS p2p channel: a node reads a file of a ceremony from another node,
-//! piece by piece. The sender is authenticated by p2p. Nothing here is secret: `cpk` and the
-//! public file are public, and a share is sealed to its keyholder.
+//! piece by piece, and a coordinator takes a keyholder through the steps of a signature
+//! (`signing`). The sender is authenticated by p2p. Nothing here is secret: `cpk` and the public
+//! file are public, a share is sealed to its keyholder, and an opening is a part of a signature.
 
-use super::node::{File, PIECE};
+use super::{
+    node::{File, PIECE},
+    signing::{Answer, Step},
+};
 use crate::dkg::CeremonyId;
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
@@ -20,6 +24,10 @@ pub enum Message {
     },
     /// The bytes, or `None` if the node does not have them.
     Response { id: u64, bytes: Option<Vec<u8>> },
+    /// A step of the signing session `id` of the sender, a coordinator.
+    Sign { id: u64, step: Step },
+    /// The keyholder's answer to a step of the session `id`.
+    Signed { id: u64, answer: Answer },
 }
 
 impl Write for File {
@@ -76,6 +84,16 @@ impl Write for Message {
                     None => 0u8.write(buf),
                 }
             }
+            Self::Sign { id, step } => {
+                2u8.write(buf);
+                id.write(buf);
+                step.write(buf);
+            }
+            Self::Signed { id, answer } => {
+                3u8.write(buf);
+                id.write(buf);
+                answer.write(buf);
+            }
         }
     }
 }
@@ -109,6 +127,14 @@ impl Read for Message {
                 };
                 Ok(Self::Response { id, bytes })
             }
+            2 => Ok(Self::Sign {
+                id: u64::read(buf)?,
+                step: Step::read(buf)?,
+            }),
+            3 => Ok(Self::Signed {
+                id: u64::read(buf)?,
+                answer: Answer::read(buf)?,
+            }),
             tag => Err(CodecError::InvalidEnum(tag)),
         }
     }
@@ -122,6 +148,8 @@ impl EncodeSize for Message {
                 Self::Response { bytes, .. } => {
                     1 + bytes.as_ref().map_or(0, |bytes| 4 + bytes.len())
                 }
+                Self::Sign { step, .. } => step.encode_size(),
+                Self::Signed { answer, .. } => answer.encode_size(),
             }
     }
 }

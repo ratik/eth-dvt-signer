@@ -285,6 +285,13 @@ pub enum Message {
         id: CeremonyId,
         response: oneshot::Sender<Option<crate::pq::state::Ceremony>>,
     },
+    /// The leanXMSS dealer ceremony `id` and the leaf its key signs `message` at, as committed.
+    #[cfg(feature = "pq")]
+    PqAssigned {
+        id: CeremonyId,
+        message: crate::pq::xmss::Message,
+        response: oneshot::Sender<Option<(crate::pq::state::Ceremony, Option<u32>)>>,
+    },
     /// A dealer log of this node (sent by the DKG actor, no answer).
     SubmitLog {
         round: u64,
@@ -480,6 +487,24 @@ impl Client {
         let (response, receiver) = oneshot::channel();
         self.sender
             .send(Message::PqCeremony { id, response })
+            .map_err(|_| Stopped)?;
+        receiver.await.map_err(|_| Stopped)
+    }
+
+    /// The leanXMSS dealer ceremony `id` and the leaf its key signs `message` at, as committed.
+    #[cfg(feature = "pq")]
+    pub async fn pq_assigned(
+        &self,
+        id: CeremonyId,
+        message: crate::pq::xmss::Message,
+    ) -> Result<Option<(crate::pq::state::Ceremony, Option<u32>)>, Stopped> {
+        let (response, receiver) = oneshot::channel();
+        self.sender
+            .send(Message::PqAssigned {
+                id,
+                message,
+                response,
+            })
             .map_err(|_| Stopped)?;
         receiver.await.map_err(|_| Stopped)
     }
@@ -1304,6 +1329,16 @@ impl<E: CryptoRng + Spawner + Context, S: Sender> Executor<E, S> {
                 #[cfg(feature = "pq")]
                 Message::PqCeremony { id, response } => {
                     let _ = response.send(self.store.pq_ceremony(&id).cloned());
+                }
+                #[cfg(feature = "pq")]
+                Message::PqAssigned {
+                    id,
+                    message,
+                    response,
+                } => {
+                    let ceremony = self.store.pq_ceremony(&id).cloned();
+                    let leaf = self.store.pq_assigned(&id, &message);
+                    let _ = response.send(ceremony.map(|ceremony| (ceremony, leaf)));
                 }
                 Message::Authorization {
                     ceremony,

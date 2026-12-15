@@ -307,6 +307,52 @@ Failures **[ours]**:
   then asks consensus for a new leaf for the same root. The slashing rules see the same root, so
   this is a retry, not a second vote.
 
+#### What is built (2026-12-15)
+
+`src/pq/signing.rs`, `state::Command::Sign`. What it does, and where it differs from the steps
+above (the session and the openings):
+
+- **The leaf.** A protected command gives a 36-byte message (a signing root and four zero
+  bytes) the next leaf of an installed key: `mpc-admin draft pq-sign` with `ceremony_id` and
+  `signing_root`, then `sign` and `submit`. A message that has a leaf keeps it. No rule of a
+  validator's duties checks the message, so the approvers do. The state keeps the leaf of
+  every message (`(ceremony number, leaf)` in the store).
+- **The session.** `GET /pq/signature/{ceremony_id}/{signing_root}` on any node makes that node
+  the coordinator. It asks every keyholder for a commitment. Once t have answered it waits
+  200 ms for the others, and the session is all that answered, not a quorum fixed in advance.
+  So a commitment does not name J: it is `SHA-256(tag, key, leaf, message, share index,
+  value)`, and the base of the search is a hash of every value of the session by share index.
+  A keyholder reveals for one set of commitments per session, its own among them, and opens
+  only with a value for each of them.
+- **The openings.** A keyholder answers with its opening for every quorum it is in (3 or 15),
+  as in the check of the ceremony. The coordinator combines the first quorum whose keyholders
+  all answered and tries the next if the signature does not verify. With four keyholders in
+  the session, one wrong opening costs nothing.
+- A keyholder checks the leaf in its own committed state before it commits. One that has
+  not applied the block yet says so and is asked again every 500 ms.
+- A keyholder that has opened a leaf answers the commit with the same openings. So a signature
+  that was made is made again by any node, with no new session: nothing stores signatures.
+- The limit: a keyholder reveals 4 times for one leaf, then refuses the leaf. The count is in
+  memory, so a restart of the node gives 4 more.
+- Each step waits 5 s. A keyholder forgets a session it did not open after 30 s.
+
+Not built:
+- The signed transcript. A keyholder outside the session cannot open the session's randomizer.
+  If the session had only t keyholders and one of them gives a wrong opening or stops after
+  another has opened, the leaf is lost: the keyholders that opened refuse a new randomizer.
+  A second session of t keyholders that have not opened can still sign at the leaf with a
+  new randomizer (the keyholder rule allows it: no keyholder opens two). Otherwise the message
+  needs a new leaf, and today the state gives a message one leaf only.
+- Duties. The key signs nothing by itself: no duty types, no slashing rules for them, no
+  Web3Signer endpoint (§4.5). Each signature needs the approvers.
+- The leaf counters in the anchor's marks, and the keyholder's record under the anchor.
+- A keyholder searches and syncs its record inside its actor: one opening at a time per node.
+
+Tests: the keyholder's rules and a coordinator against four keyholders with real files
+(`tests/unit/pq/signing.rs`: a silent keyholder, a wrong opening, the limit, a second
+randomizer at a leaf); the simulated network (`tests/pq.rs`); real processes with the
+approvers (`tests/e2e/pq.rs`).
+
 #### Finding the keyholder that sent a bad share
 
 How serious it is **[ours]**: a bad opening share is a liveness fault only. It gives the attacker no
@@ -388,12 +434,12 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
 
 ## 5. Order of work
 
-1. Fix the commit-reveal messages and the session limit per leaf (§4.4).
-2. `src/pq`: dealer keygen, partials, combine, tests against `py-lean-pq` (§4.1).
-3. Measure `cpk` size and keygen time for 3-of-4 and 5-of-7. Choose key lifetime and leaf layout.
-4. Leaf allocation in the state machine and the anchor.
-5. Signing (commit, reveal, open) in the coordinator and keyholder.
-6. PQ duty types and Web3Signer endpoints.
+1. Done: the commit-reveal messages and the session limit per leaf (§4.4).
+2. Done: `src/pq`: dealer keygen, partials, combine, tests against `py-lean-pq` (§4.1).
+3. Done: `cpk` size and keygen time (§6.3).
+4. Leaf allocation: done in the state machine; not in the anchor.
+5. Done: signing (commit, reveal, open) for messages the approvers approve (§4.4).
+6. PQ duty types, their slashing rules and Web3Signer endpoints. Next.
 7. Devnet: a pq-devnet that runs the same `py-lean-pq` version. Tests run on the remote server, as
    for every run.
 8. Measurements of §6.3 on a GCP confidential VM, after the tests on the remote server. The VM

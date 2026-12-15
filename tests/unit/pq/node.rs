@@ -34,7 +34,7 @@ impl Source for Tampered<'_> {
 
 /// The committee's nodes, node 0 the dealer, and the ceremony's configuration: 3 of 4, two
 /// leaves.
-fn nodes(
+pub(crate) fn nodes(
     context: &deterministic::Context,
     cipher: Option<Cipher>,
 ) -> (Vec<TestNode>, state::Config) {
@@ -51,7 +51,7 @@ fn nodes(
 }
 
 /// Runs the ceremony until no node has anything to submit. The keyholders fetch from the dealer.
-async fn run(state: &mut State, nodes: &mut [TestNode], config: &state::Config) {
+pub(crate) async fn run(state: &mut State, nodes: &mut [TestNode], config: &state::Config) {
     let mut rng = StdRng::seed_from_u64(11);
     let committee = &config.participants;
     state

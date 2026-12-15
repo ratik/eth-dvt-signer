@@ -7,12 +7,16 @@
 
 use super::{
     node::{Error, File, Node, PIECE, Source, Trust},
+    signing,
     state::{Ceremony, Command},
     wire,
 };
 use crate::{attestation::Attester, dkg::CeremonyId, executor, vault::Cipher};
 use commonware_codec::{DecodeExt as _, Encode as _};
-use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use commonware_cryptography::{
+    Signer as _,
+    ed25519::{PrivateKey, PublicKey},
+};
 use commonware_macros::select;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_runtime::{Clock, Handle, Spawner, Storage};
@@ -233,6 +237,9 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
 /// Starts this node's leanXMSS actor on `channel`, the `(sender, receiver)` of [`CHANNEL`]: it
 /// keeps its files in the partition `<prefix>-pq`. `attestation` is the node's attester, for the
 /// manifests it deals, and its policy for other dealers (`Node::attested`).
+///
+/// With it starts the node's signing actor (`signing`), which reads the same files; the client
+/// asks it for signatures.
 pub fn start<E, S, R>(
     context: E,
     prefix: &str,
@@ -241,24 +248,34 @@ pub fn start<E, S, R>(
     attestation: (Option<Arc<Attester>>, Option<Trust>),
     executor: executor::Client,
     channel: (S, R),
-) -> Vec<Handle<()>>
+) -> (Vec<Handle<()>>, signing::Client)
 where
     E: Storage + Clock + Spawner + CryptoRng,
-    S: Sender<PublicKey = PublicKey>,
+    S: Sender<PublicKey = PublicKey> + Clone,
     R: Receiver<PublicKey = PublicKey>,
 {
     let (sender, mut receiver) = channel;
+    let files = |context: E| {
+        Node::new(
+            context,
+            format!("{prefix}-pq"),
+            signer.clone(),
+            cipher.clone(),
+        )
+    };
+    let (signing_handle, signing, answers) = signing::start(
+        context.child("signing"),
+        files(context.child("signing_files")),
+        signer.public_key(),
+        executor.clone(),
+        sender.clone(),
+    );
+    let steps = signing.clone();
     let (actor, mailbox) = mpsc::unbounded_channel();
     let pending = Pending::default();
     // The executor sends every ceremony of the state now, and each change after.
     let _ = executor.watch_pq(actor.clone());
-    let node = Node::new(
-        context.child("files"),
-        format!("{prefix}-pq"),
-        signer,
-        cipher,
-    )
-    .attested(attestation.0, attestation.1);
+    let node = files(context.child("files")).attested(attestation.0, attestation.1);
     let actor_handle = context.child("actor").spawn({
         let actor = Actor {
             node,
@@ -299,9 +316,19 @@ where
                     }
                 }
                 Ok(wire::Message::Response { id, bytes }) => pending.answer(&from, id, bytes),
+                Ok(wire::Message::Sign { id, step }) => {
+                    if steps
+                        .send(signing::Message::Step { from, id, step })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(wire::Message::Signed { id, answer }) => answers.dispatch(from, id, answer),
                 Err(err) => warn!(peer = ?from, ?err, "invalid leanXMSS message"),
             }
         }
     });
-    vec![actor_handle, receiver_handle]
+    let handles = vec![actor_handle, receiver_handle, signing_handle];
+    (handles, signing::Client::new(signing))
 }

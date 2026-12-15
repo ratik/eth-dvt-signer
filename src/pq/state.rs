@@ -6,6 +6,7 @@
 //!                ──> each keyholder, once it checked and stored its share: Ready (signed)
 //!                ──> with all n, if every quorum's signature at the first leaf verifies: the
 //!                    key is installed, with its leaf counter
+//! approved Sign  ──> the message has the next leaf of the installed key
 //! ```
 //!
 //! The check of the key: with its acknowledgment a keyholder gives its opening of one message at
@@ -65,6 +66,15 @@ pub fn check_message(manifest: &[u8; 32]) -> xmss::Message {
     let mut message = [0; xmss::MESSAGE_LEN];
     message[..32].copy_from_slice(&tagged(b"eth-dvt-signer/pq/v1/check/message", manifest));
     message
+}
+
+/// The message a key signs for a 32-byte signing root given as 0x-hex: the root, then four zero
+/// bytes, as the `pq` branch of the consensus specs has it.
+pub fn message_of(signing_root: &str) -> Option<xmss::Message> {
+    let root: [u8; 32] = crate::import::unhex_array(signing_root)?;
+    let mut message = [0; xmss::MESSAGE_LEN];
+    message[..32].copy_from_slice(&root);
+    Some(message)
 }
 
 /// Where each keyholder starts its search for the randomizer of [`check_message`]. The dealer
@@ -173,7 +183,8 @@ impl Config {
         Sha256::digest(self.encode()).into()
     }
 
-    fn index_of(&self, participant: &PublicKey) -> Option<u8> {
+    /// The share index of `participant`, if it is a keyholder.
+    pub fn index_of(&self, participant: &PublicKey) -> Option<u8> {
         Some(self.participants.index(participant)?.get() as u8)
     }
 }
@@ -314,10 +325,22 @@ pub enum Command {
     Recipient(Recipient),
     Manifest(SignedManifest),
     Ready(Ready),
+    /// Give `message` the next leaf of the ceremony's installed key: the nodes then sign it at
+    /// that leaf (`signing`). Protected: no rule of a validator's duties checks the message, so
+    /// people do. A message that has a leaf keeps it.
+    Sign {
+        ceremony: CeremonyId,
+        message: xmss::Message,
+    },
 }
 
 impl Command {
     pub fn is_protected(&self) -> bool {
+        matches!(self, Self::Start(_) | Self::Sign { .. })
+    }
+
+    /// Whether the command starts its ceremony.
+    pub fn is_start(&self) -> bool {
         matches!(self, Self::Start(_))
     }
 
@@ -328,6 +351,7 @@ impl Command {
             Self::Recipient(recipient) => &recipient.ceremony,
             Self::Manifest(signed) => &signed.manifest.ceremony,
             Self::Ready(ready) => &ready.ceremony,
+            Self::Sign { ceremony, .. } => ceremony,
         }
     }
 }
@@ -360,21 +384,26 @@ impl Write for Command {
                 write_openings(&ready.openings, buf);
                 ready.signature.write(buf);
             }
+            Self::Sign { ceremony, message } => {
+                4u8.write(buf);
+                ceremony.write(buf);
+                buf.put_slice(message);
+            }
         }
     }
 }
 
 /// The most openings a keyholder gives: the quorums of a 5-of-7 key it is in.
-const MAX_OPENINGS: usize = 15;
+pub(super) const MAX_OPENINGS: usize = 15;
 
-fn write_openings(openings: &[Opening], buf: &mut impl BufMut) {
+pub(super) fn write_openings(openings: &[Opening], buf: &mut impl BufMut) {
     buf.put_u8(openings.len() as u8);
     for opening in openings {
         buf.put_slice(opening.as_flattened());
     }
 }
 
-fn read_openings(buf: &mut impl Buf) -> Result<Vec<Opening>, CodecError> {
+pub(super) fn read_openings(buf: &mut impl Buf) -> Result<Vec<Opening>, CodecError> {
     let count = usize::from(u8::read(buf)?);
     if count > MAX_OPENINGS {
         return Err(CodecError::InvalidLength(count));
@@ -382,7 +411,7 @@ fn read_openings(buf: &mut impl Buf) -> Result<Vec<Opening>, CodecError> {
     (0..count).map(|_| Opening::read(buf)).collect()
 }
 
-fn openings_size(openings: &[Opening]) -> usize {
+pub(super) fn openings_size(openings: &[Opening]) -> usize {
     1 + openings.len() * xmss::V * xmss::N
 }
 
@@ -410,6 +439,10 @@ impl Read for Command {
                 openings: read_openings(buf)?,
                 signature: Signature::read(buf)?,
             })),
+            4 => Ok(Self::Sign {
+                ceremony: CeremonyId::read(buf)?,
+                message: xmss::Message::read(buf)?,
+            }),
             tag => Err(CodecError::InvalidEnum(tag)),
         }
     }
@@ -429,6 +462,7 @@ impl EncodeSize for Command {
             Self::Ready(ready) => {
                 ready.ceremony.encode_size() + 32 + signed + openings_size(&ready.openings)
             }
+            Self::Sign { ceremony, .. } => ceremony.encode_size() + xmss::MESSAGE_LEN,
         }
     }
 }
@@ -447,6 +481,8 @@ pub enum Progress {
     Installed,
     /// Every keyholder acknowledged, and a quorum's signature does not verify: no key.
     Failed,
+    /// The message has this leaf of the key.
+    Assigned(u32),
 }
 
 /// Why a command did nothing.
@@ -474,6 +510,10 @@ pub enum Refusal {
     Manifest,
     #[error("not one opening for each quorum of the keyholder")]
     Openings,
+    #[error("the ceremony has no installed key")]
+    NotInstalled,
+    #[error("every leaf of the key is used")]
+    Exhausted,
 }
 
 /// What the check of the key needs until it is made.
@@ -813,6 +853,8 @@ impl EncodeSize for Ceremony {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct State {
     ceremonies: BTreeMap<CeremonyId, Ceremony>,
+    /// The leaf of each message a key signs, by the ceremony's number.
+    assigned: BTreeMap<(u64, xmss::Message), u32>,
 }
 
 impl State {
@@ -851,7 +893,28 @@ impl State {
             Command::Recipient(recipient) => ceremony.publish(recipient),
             Command::Manifest(signed) => ceremony.deal(signed),
             Command::Ready(ready) => ceremony.ready(ready),
+            Command::Sign { message, .. } => {
+                let at = (ceremony.number, *message);
+                if let Some(leaf) = self.assigned.get(&at) {
+                    return Ok(Progress::Assigned(*leaf));
+                }
+                let leaves = ceremony.leaves.as_mut().ok_or(Refusal::NotInstalled)?;
+                let leaf = leaves.take().ok_or(Refusal::Exhausted)?;
+                self.assigned.insert(at, leaf);
+                Ok(Progress::Assigned(leaf))
+            }
         }
+    }
+
+    /// The leaf that the key of the ceremony `id` signs `message` at, if it has one.
+    pub fn assigned(&self, id: &CeremonyId, message: &xmss::Message) -> Option<u32> {
+        let number = self.ceremonies.get(id)?.number;
+        self.assigned.get(&(number, *message)).copied()
+    }
+
+    /// Puts back an assignment read from disk.
+    pub fn restore_assigned(&mut self, number: u64, message: xmss::Message, leaf: u32) {
+        self.assigned.insert((number, message), leaf);
     }
 
     pub fn get(&self, id: &CeremonyId) -> Option<&Ceremony> {

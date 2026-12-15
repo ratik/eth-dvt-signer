@@ -376,6 +376,9 @@ pub struct Options {
     pub administration: Option<Administration>,
     /// Answers `GET /attestation` (`attestation`, docs/tee.md).
     pub attester: Option<std::sync::Arc<crate::attestation::Attester>>,
+    /// The node's leanXMSS signing actor (research, `pq`).
+    #[cfg(feature = "pq")]
+    pub pq: Option<crate::pq::signing::Client>,
 }
 
 /// Largest EIP-3076 interchange accepted (a full history of years of attestations).
@@ -451,7 +454,12 @@ pub fn router(
     #[cfg(feature = "pq")]
     let router = router
         .route("/pq/start", post(pq_start))
-        .route("/pq/status/{ceremony_id}", get(pq_status));
+        .route("/pq/status/{ceremony_id}", get(pq_status))
+        .route("/pq/sign", post(pq_sign))
+        .route(
+            "/pq/signature/{ceremony_id}/{signing_root}",
+            get(pq_signature),
+        );
     #[cfg(feature = "dev-api")]
     let router = router
         .route("/sign", coordinates(post(sign)))
@@ -2212,6 +2220,73 @@ async fn pq_start(
         StatusCode::ACCEPTED,
         Json(serde_json::json!({ "ceremony_id": ceremony })),
     ))
+}
+
+/// `POST /pq/sign`: give `signing_root` a leaf of the installed key of `ceremony_id` (protected:
+/// the body's `authorization`; `mpc-admin draft pq-sign` takes the rest). The nodes sign when
+/// `GET /pq/signature/{ceremony_id}/{signing_root}` asks one of them.
+#[cfg(feature = "pq")]
+async fn pq_sign(
+    State(api): State<Api>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let mut body: serde_json::Value = json_body(&body, "request")?;
+    let authorization = match body
+        .as_object_mut()
+        .and_then(|object| object.remove("authorization"))
+    {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            serde_json::from_value::<AuthorizationJson>(value)
+                .map_err(|err| (StatusCode::BAD_REQUEST, format!("authorization: {err}")))?,
+        ),
+    };
+    let command = crate::admin::command("pq-sign", &body)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    let Command::Pq(sign) = &command else {
+        unreachable!("the command of pq-sign");
+    };
+    let ceremony = sign.ceremony().to_string();
+    let endorsement = authorize(&api, &command, authorization).await?;
+    api.client
+        .submit_pq(sign.as_ref().clone(), Some(endorsement))
+        .map_err(unavailable)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "ceremony_id": ceremony, "signing_root": body["signing_root"] })),
+    ))
+}
+
+/// `GET /pq/signature/{ceremony_id}/{signing_root}`: the leanXMSS signature of an approved
+/// signing root (`POST /pq/sign`), made now by this node and the keyholders. Asked again, on
+/// any node, it gives the same signature.
+#[cfg(feature = "pq")]
+async fn pq_signature(
+    State(api): State<Api>,
+    Path((ceremony_id, signing_root)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::pq::signing::SignError;
+    let id = parse_id(ceremony_id)?;
+    let message = crate::pq::state::message_of(&signing_root).ok_or((
+        StatusCode::BAD_REQUEST,
+        "signing_root: 32 bytes of 0x-hex".into(),
+    ))?;
+    let Some(signer) = &api.options.pq else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no leanXMSS signing on this node".into(),
+        ));
+    };
+    match signer.sign(id, message).await {
+        Ok(signed) => Ok(Json(serde_json::json!({
+            "leaf": signed.leaf,
+            "signature": format!("0x{}", hex::encode(signed.signature.to_bytes())),
+        }))),
+        Err(error @ (SignError::Unknown | SignError::NotInstalled | SignError::NotAssigned)) => {
+            Err((StatusCode::NOT_FOUND, error.to_string()))
+        }
+        Err(error) => Err((StatusCode::SERVICE_UNAVAILABLE, error.to_string())),
+    }
 }
 
 /// `GET /pq/status/{ceremony_id}`: a leanXMSS dealer ceremony as committed on this node.

@@ -14,8 +14,8 @@
 //! takes the first randomizer that gives a codeword, as the reference signer does.
 
 use super::{
-    threshold,
-    tprf::{Parties, Share},
+    threshold::{self, Opening},
+    tprf::{self, Parties, Share},
     xmss::{Digest, MESSAGE_LEN, Message, N, PublicKey, V},
 };
 use commonware_runtime::{Blob, Storage};
@@ -83,6 +83,68 @@ impl<B: Blob> Keyholder<B> {
             .ok_or(Error::Quorum)?;
         self.claim(leaf, message, &randomizer).await?;
         Ok((randomizer, opening))
+    }
+
+    /// The share's index among the keyholders.
+    pub fn index(&self) -> u8 {
+        self.share.index()
+    }
+
+    /// This keyholder's opening of `message` under `randomizer` for every quorum it is in, in
+    /// the order of `tprf::quorums`.
+    fn openings(&self, leaf: u32, randomizer: &Digest, message: &Message) -> Vec<Opening> {
+        let (n, t) = self.share.shape();
+        tprf::quorums(n, t)
+            .filter_map(|quorum| {
+                threshold::open(&self.share, &self.key, quorum, leaf, randomizer, message)
+            })
+            .collect()
+    }
+
+    /// [`Keyholder::open`] for every quorum this keyholder is in, with one search.
+    pub async fn open_all(
+        &mut self,
+        leaf: u32,
+        base: &Digest,
+        message: &Message,
+    ) -> Result<(Digest, Vec<Opening>), Error> {
+        let (randomizer, _) = self
+            .key
+            .grind(leaf, base, message)
+            .ok_or(Error::NoCodeword)?;
+        let openings = self.openings(leaf, &randomizer, message);
+        self.claim(leaf, message, &randomizer).await?;
+        Ok((randomizer, openings))
+    }
+
+    /// What [`Keyholder::open_all`] gave for `message` at `leaf`, again: `None` while the leaf
+    /// is free, a refusal if it opened another message.
+    pub async fn opened(
+        &self,
+        leaf: u32,
+        message: &Message,
+    ) -> Result<Option<(Digest, Vec<Opening>)>, Error> {
+        let at = u64::from(leaf) * RECORD_LEN as u64;
+        if at + RECORD_LEN as u64 > self.len {
+            return Ok(None);
+        }
+        let stored = self
+            .record
+            .read_at(at, RECORD_LEN, Default::default())
+            .await?
+            .coalesce();
+        let stored = stored.as_ref();
+        if stored == [0; RECORD_LEN] {
+            return Ok(None);
+        }
+        if stored[0] != 1 || stored[1..=MESSAGE_LEN] != message[..] {
+            return Err(Error::Used(leaf));
+        }
+        let randomizer: Digest = stored[1 + MESSAGE_LEN..].try_into().expect("N bytes");
+        Ok(Some((
+            randomizer,
+            self.openings(leaf, &randomizer, message),
+        )))
     }
 
     /// Makes `(message, randomizer)` the pair of `leaf`, durably, unless the leaf has another.

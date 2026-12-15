@@ -125,6 +125,9 @@ const BOUND_PREFIX: u8 = 11;
 /// `(number, 0)`: threshold leanXMSS dealer ceremonies (`pq::state`).
 #[cfg(feature = "pq")]
 const PQ_CEREMONY_PREFIX: u8 = 12;
+/// `(ceremony number, leaf)`: the message a threshold leanXMSS key signs at the leaf.
+#[cfg(feature = "pq")]
+const PQ_ASSIGNED_PREFIX: u8 = 13;
 /// `16 + duty kind`, `(validator, period)`: authorized roots of non-slashable duties.
 const BOUNDED_PREFIX: u8 = 16;
 
@@ -179,6 +182,10 @@ enum Value {
     /// A threshold leanXMSS dealer ceremony (stored under its number).
     #[cfg(feature = "pq")]
     PqCeremony(Box<crate::pq::state::Ceremony>),
+    /// The message a threshold leanXMSS key signs at a leaf (stored under its ceremony's number
+    /// and the leaf).
+    #[cfg(feature = "pq")]
+    PqAssigned(crate::pq::xmss::Message),
 }
 
 fn write_optional_u64(value: Option<u64>, buf: &mut impl BufMut) {
@@ -420,6 +427,11 @@ impl Write for Value {
                 19u8.write(buf);
                 ceremony.write(buf);
             }
+            #[cfg(feature = "pq")]
+            Self::PqAssigned(message) => {
+                20u8.write(buf);
+                buf.put_slice(message);
+            }
         }
     }
 }
@@ -548,6 +560,8 @@ impl Read for Value {
             19 => Ok(Self::PqCeremony(Box::new(
                 crate::pq::state::Ceremony::read(buf)?,
             ))),
+            #[cfg(feature = "pq")]
+            20 => Ok(Self::PqAssigned(crate::pq::xmss::Message::read(buf)?)),
             tag => Err(CodecError::InvalidEnum(tag)),
         }
     }
@@ -585,6 +599,8 @@ impl EncodeSize for Value {
             Self::Bound(_, bound) => 32 + 1 + u64::SIZE + bound.terms.encode_size(),
             #[cfg(feature = "pq")]
             Self::PqCeremony(ceremony) => ceremony.encode_size(),
+            #[cfg(feature = "pq")]
+            Self::PqAssigned(_) => crate::pq::xmss::MESSAGE_LEN,
         }
     }
 }
@@ -909,6 +925,10 @@ impl<E: Context> Store<E> {
                 {
                     pq.restore(ceremony.as_ref().clone());
                 }
+                #[cfg(feature = "pq")]
+                ((PQ_ASSIGNED_PREFIX, number, leaf), Some(Value::PqAssigned(message))) => {
+                    pq.restore_assigned(number, *message, leaf as u32);
+                }
                 // Read above.
                 ((EPOCH_PREFIX, _, 0), Some(Value::Epoch(_))) => {}
                 (parsed, _) => return Err(Error::Corrupt(format!("{parsed:?}"))),
@@ -941,6 +961,16 @@ impl<E: Context> Store<E> {
     #[cfg(feature = "pq")]
     pub fn pq_ceremony(&self, id: &crate::dkg::CeremonyId) -> Option<&crate::pq::state::Ceremony> {
         self.pq.get(id)
+    }
+
+    /// The leaf that the leanXMSS key of the ceremony `id` signs `message` at, as committed.
+    #[cfg(feature = "pq")]
+    pub fn pq_assigned(
+        &self,
+        id: &crate::dkg::CeremonyId,
+        message: &crate::pq::xmss::Message,
+    ) -> Option<u32> {
+        self.pq.assigned(id, message)
     }
 
     /// The builder registration policy in force (`eth::registration`); none: no registration
@@ -1499,6 +1529,7 @@ impl<E: Context> Store<E> {
                     }
                     #[cfg(feature = "pq")]
                     Command::Pq(command) => {
+                        use crate::pq::state::{Command, Progress};
                         let committee = &self.epochs.current().committee;
                         let outcome = self.pq.apply(command, committee, height);
                         if outcome.is_ok()
@@ -1509,6 +1540,14 @@ impl<E: Context> Store<E> {
                                 Value::PqCeremony(Box::new(ceremony.clone())),
                             );
                             pq_changed.push(ceremony.clone());
+                            if let (Ok(Progress::Assigned(leaf)), Command::Sign { message, .. }) =
+                                (outcome, command.as_ref())
+                            {
+                                metadata.put_value(
+                                    key(PQ_ASSIGNED_PREFIX, ceremony.number, u64::from(leaf)),
+                                    Value::PqAssigned(*message),
+                                );
+                            }
                         }
                         Effect::Pq(outcome)
                     }

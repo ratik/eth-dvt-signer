@@ -1,0 +1,985 @@
+//! Signing with an installed threshold leanXMSS key: the randomizer by commit-reveal, then the
+//! openings (docs/research/pq-validator-signatures.md, §4.4).
+//!
+//! Consensus gives the message its leaf (`state::Command::Sign`). Any node then coordinates, and
+//! every keyholder checks the leaf in its own committed state:
+//!
+//! ```text
+//! coordinator                                 each keyholder
+//!   Commit(ceremony, message)   ──>   draws a value, answers its commitment
+//!   Reveal(the commitments)     ──>   answers its value (at most MAX_REVEALS times per leaf)
+//!   Open(the values)            ──>   checks every value against its commitment, finds the
+//!                                     randomizer from all of them, records it for the leaf,
+//!                                     answers its openings for every quorum it is in
+//!   combines a quorum's openings, verifies the signature
+//! ```
+//!
+//! The randomizer is nobody's choice: it comes from the values of every keyholder of the
+//! session, each fixed by its commitment before any is shown. A party that stops a session
+//! after the reveals gets one more draw, so a keyholder reveals a few times per leaf only.
+//!
+//! A keyholder that has opened a leaf answers `Commit` with those openings again: a signature
+//! that was made can be made again, from any coordinator.
+//!
+//! Not built: the signed transcript that lets a keyholder outside the session open the
+//! session's randomizer. So if keyholders of a session open and too few of them answer, the
+//! others cannot finish it: the leaf is lost and the message needs a new one. Nothing says
+//! which keyholder gave a wrong opening.
+
+use super::{
+    keyholder::{self, Keyholder},
+    node::Node,
+    state::{Ceremony, openings_size, quorums_of, read_openings, write_openings},
+    threshold::{self, LeafProof, Opening, Public},
+    tprf::{self, Parties},
+    wire, xmss,
+};
+use crate::{dkg::CeremonyId, executor};
+use bytes::BufMut;
+use commonware_codec::{
+    Buf, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
+};
+use commonware_cryptography::ed25519::PublicKey;
+use commonware_macros::select;
+use commonware_p2p::{Recipients, Sender};
+use commonware_runtime::{Clock, Handle, Spawner, Storage};
+use commonware_utils::channel::{mpsc, oneshot};
+use rand_core::CryptoRng;
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
+};
+use tracing::{debug, warn};
+use zeroize::Zeroizing;
+
+/// What a keyholder draws for a session, and a commitment to it.
+pub type Value = [u8; 32];
+
+/// The reveals a keyholder gives for one leaf before it refuses the leaf. Each session that
+/// stops after the reveals is one more draw of the randomizer for whoever stopped it.
+pub const MAX_REVEALS: u8 = 4;
+/// A session a keyholder has not opened is forgotten after this long.
+const SESSION_TTL: Duration = Duration::from_secs(30);
+/// The sessions a keyholder holds at once.
+const MAX_SESSIONS: usize = 1024;
+/// How long a coordinator waits in each of the three steps.
+const STEP_TIMEOUT: Duration = Duration::from_secs(5);
+/// After this long without an answer the coordinator asks for the commitment again.
+const RETRY: Duration = Duration::from_millis(500);
+/// Once enough keyholders committed, the coordinator waits this long for the others: each one
+/// more is a quorum to spare.
+const GRACE: Duration = Duration::from_millis(200);
+
+/// A coordinator's request to a keyholder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Commit {
+        ceremony: CeremonyId,
+        message: xmss::Message,
+    },
+    /// The commitments of the session's keyholders, by share index, ascending.
+    Reveal { commitments: Vec<(u8, Value)> },
+    /// The values, in the order of the commitments.
+    Open { reveals: Vec<Value> },
+}
+
+/// A keyholder's answer.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Answer {
+    Commitment(Value),
+    Reveal(Value),
+    /// The leaf's randomizer and the keyholder's opening for every quorum it is in
+    /// (`state::quorums_of`).
+    Opened {
+        randomizer: xmss::Digest,
+        openings: Vec<Opening>,
+    },
+    Refused(Refusal),
+}
+
+impl core::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Commitment(_) => f.write_str("Commitment"),
+            Self::Reveal(_) => f.write_str("Reveal"),
+            Self::Opened { openings, .. } => write!(f, "Opened({})", openings.len()),
+            Self::Refused(refusal) => write!(f, "Refused({refusal:?})"),
+        }
+    }
+}
+
+/// Why a keyholder does not answer a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[repr(u8)]
+pub enum Refusal {
+    #[error("its committed state gives the message no leaf (yet)")]
+    NotAssigned = 0,
+    #[error("it has no share of the key")]
+    NoShare = 1,
+    #[error("it does not know the session, or the step is out of order")]
+    Session = 2,
+    #[error("the commitments are not those of enough keyholders, its own among them")]
+    Commitments = 3,
+    #[error("it revealed for the leaf too many times")]
+    Limit = 4,
+    #[error("a value is not the one committed")]
+    Reveals = 5,
+    #[error("it opened another message or randomizer at the leaf")]
+    Used = 6,
+    #[error("its storage failed")]
+    Storage = 7,
+    #[error("it holds too many sessions")]
+    Busy = 8,
+}
+
+const REFUSALS: [Refusal; 9] = [
+    Refusal::NotAssigned,
+    Refusal::NoShare,
+    Refusal::Session,
+    Refusal::Commitments,
+    Refusal::Limit,
+    Refusal::Reveals,
+    Refusal::Used,
+    Refusal::Storage,
+    Refusal::Busy,
+];
+
+fn read_count(buf: &mut impl Buf) -> Result<usize, CodecError> {
+    let count = usize::from(u8::read(buf)?);
+    if count > usize::from(tprf::MAX_PARTIES) {
+        return Err(CodecError::InvalidLength(count));
+    }
+    Ok(count)
+}
+
+impl Write for Step {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::Commit { ceremony, message } => {
+                0u8.write(buf);
+                ceremony.write(buf);
+                buf.put_slice(message);
+            }
+            Self::Reveal { commitments } => {
+                1u8.write(buf);
+                buf.put_u8(commitments.len() as u8);
+                for (index, commitment) in commitments {
+                    buf.put_u8(*index);
+                    buf.put_slice(commitment);
+                }
+            }
+            Self::Open { reveals } => {
+                2u8.write(buf);
+                buf.put_u8(reveals.len() as u8);
+                for value in reveals {
+                    buf.put_slice(value);
+                }
+            }
+        }
+    }
+}
+
+impl Read for Step {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        match u8::read(buf)? {
+            0 => Ok(Self::Commit {
+                ceremony: CeremonyId::read(buf)?,
+                message: xmss::Message::read(buf)?,
+            }),
+            1 => Ok(Self::Reveal {
+                commitments: (0..read_count(buf)?)
+                    .map(|_| Ok((u8::read(buf)?, Value::read(buf)?)))
+                    .collect::<Result<_, CodecError>>()?,
+            }),
+            2 => Ok(Self::Open {
+                reveals: (0..read_count(buf)?)
+                    .map(|_| Value::read(buf))
+                    .collect::<Result<_, _>>()?,
+            }),
+            tag => Err(CodecError::InvalidEnum(tag)),
+        }
+    }
+}
+
+impl EncodeSize for Step {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            Self::Commit { ceremony, .. } => ceremony.encode_size() + xmss::MESSAGE_LEN,
+            Self::Reveal { commitments } => 1 + commitments.len() * 33,
+            Self::Open { reveals } => 1 + reveals.len() * 32,
+        }
+    }
+}
+
+impl Write for Answer {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::Commitment(commitment) => {
+                0u8.write(buf);
+                buf.put_slice(commitment);
+            }
+            Self::Reveal(value) => {
+                1u8.write(buf);
+                buf.put_slice(value);
+            }
+            Self::Opened {
+                randomizer,
+                openings,
+            } => {
+                2u8.write(buf);
+                buf.put_slice(randomizer);
+                write_openings(openings, buf);
+            }
+            Self::Refused(refusal) => {
+                3u8.write(buf);
+                buf.put_u8(*refusal as u8);
+            }
+        }
+    }
+}
+
+impl Read for Answer {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        match u8::read(buf)? {
+            0 => Ok(Self::Commitment(Value::read(buf)?)),
+            1 => Ok(Self::Reveal(Value::read(buf)?)),
+            2 => Ok(Self::Opened {
+                randomizer: xmss::Digest::read(buf)?,
+                openings: read_openings(buf)?,
+            }),
+            3 => {
+                let tag = u8::read(buf)?;
+                let refusal = REFUSALS.get(usize::from(tag));
+                Ok(Self::Refused(*refusal.ok_or(CodecError::InvalidEnum(tag))?))
+            }
+            tag => Err(CodecError::InvalidEnum(tag)),
+        }
+    }
+}
+
+impl EncodeSize for Answer {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            Self::Commitment(_) | Self::Reveal(_) => 32,
+            Self::Opened { openings, .. } => xmss::N + openings_size(openings),
+            Self::Refused(_) => 1,
+        }
+    }
+}
+
+fn hasher(tag: &[u8], key: &xmss::PublicKey, leaf: u32, message: &xmss::Message) -> Sha256 {
+    Sha256::new()
+        .chain_update(tag)
+        .chain_update(key.to_bytes())
+        .chain_update(leaf.to_be_bytes())
+        .chain_update(message)
+}
+
+/// The commitment of the keyholder `index` to `value`, for `message` at `leaf` of `key`.
+pub fn commitment(
+    key: &xmss::PublicKey,
+    leaf: u32,
+    message: &xmss::Message,
+    index: u8,
+    value: &Value,
+) -> Value {
+    hasher(b"eth-dvt-signer/pq/v1/sign/commit", key, leaf, message)
+        .chain_update([index])
+        .chain_update(value)
+        .finalize()
+        .into()
+}
+
+/// Where every keyholder starts its search for the randomizer: a hash of all the values of the
+/// session, by share index.
+pub fn base(
+    key: &xmss::PublicKey,
+    leaf: u32,
+    message: &xmss::Message,
+    reveals: &[(u8, Value)],
+) -> xmss::Digest {
+    let mut hasher = hasher(b"eth-dvt-signer/pq/v1/sign/base", key, leaf, message);
+    for (index, value) in reveals {
+        hasher.update([*index]);
+        hasher.update(value);
+    }
+    let mut base = [0; xmss::N];
+    base.copy_from_slice(&hasher.finalize()[..xmss::N]);
+    base
+}
+
+/// A session a keyholder has committed in.
+struct Session {
+    ceremony: CeremonyId,
+    key: xmss::PublicKey,
+    leaf: u32,
+    message: xmss::Message,
+    index: u8,
+    /// Keyholders of the key, and how many sign.
+    shape: (u8, u8),
+    value: Zeroizing<Value>,
+    /// What it revealed for.
+    commitments: Option<Vec<(u8, Value)>>,
+    expires: SystemTime,
+}
+
+impl Session {
+    fn commitment(&self) -> Value {
+        commitment(&self.key, self.leaf, &self.message, self.index, &self.value)
+    }
+}
+
+/// The keyholder's side: this node's answers to the coordinators' steps.
+pub struct Holder<E: Storage + Spawner + Clock> {
+    pub(super) node: Node<E>,
+    keyholders: BTreeMap<CeremonyId, Keyholder<E::Blob>>,
+    /// By coordinator and the coordinator's number of the session.
+    sessions: HashMap<(PublicKey, u64), Session>,
+    /// The reveals given for each leaf that is not opened yet.
+    // shortcut: in memory, so a restart of this node gives every open leaf MAX_REVEALS more;
+    // put the count in the keyholder's record if restarts can be forced from outside.
+    revealed: BTreeMap<(CeremonyId, u32), u8>,
+}
+
+impl<E: Storage + Spawner + Clock> Holder<E> {
+    pub fn new(node: Node<E>) -> Self {
+        Self {
+            node,
+            keyholders: BTreeMap::new(),
+            sessions: HashMap::new(),
+            revealed: BTreeMap::new(),
+        }
+    }
+
+    /// Answers `Commit`. `ceremony` and `leaf` are what this node's committed state has for the
+    /// step's ceremony and message.
+    pub async fn commit(
+        &mut self,
+        (from, id): (&PublicKey, u64),
+        ceremony: &Ceremony,
+        (leaf, message): (u32, &xmss::Message),
+        now: SystemTime,
+        rng: &mut impl CryptoRng,
+    ) -> Answer {
+        let at = (from.clone(), id);
+        let config = &ceremony.config;
+        if let Some(session) = self.sessions.get(&at) {
+            // The coordinator asks again: the same answer.
+            return if session.ceremony == config.id && session.message == *message {
+                Answer::Commitment(session.commitment())
+            } else {
+                Answer::Refused(Refusal::Session)
+            };
+        }
+        let Some((key, _)) = ceremony.installed() else {
+            return Answer::Refused(Refusal::NotAssigned);
+        };
+        if !self.keyholders.contains_key(&config.id) {
+            match self.node.keyholder(ceremony).await {
+                Ok(Some(keyholder)) => self.keyholders.insert(config.id.clone(), keyholder),
+                Ok(None) => return Answer::Refused(Refusal::NoShare),
+                Err(_) => return Answer::Refused(Refusal::Storage),
+            };
+        }
+        let keyholder = &self.keyholders[&config.id];
+        match keyholder.opened(leaf, message).await {
+            Ok(Some((randomizer, openings))) => {
+                return Answer::Opened {
+                    randomizer,
+                    openings,
+                };
+            }
+            Ok(None) => {}
+            Err(keyholder::Error::Used(_)) => return Answer::Refused(Refusal::Used),
+            Err(_) => return Answer::Refused(Refusal::Storage),
+        }
+        self.sessions.retain(|_, session| session.expires > now);
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Answer::Refused(Refusal::Busy);
+        }
+        let mut value = Zeroizing::new([0; 32]);
+        rng.fill_bytes(value.as_mut());
+        let session = Session {
+            ceremony: config.id.clone(),
+            key,
+            leaf,
+            message: *message,
+            index: keyholder.index(),
+            shape: (config.participants.len() as u8, config.threshold),
+            value,
+            commitments: None,
+            expires: now + SESSION_TTL,
+        };
+        let commitment = session.commitment();
+        self.sessions.insert(at, session);
+        Answer::Commitment(commitment)
+    }
+
+    /// Answers `Reveal`: this keyholder's value, once it has the commitments of enough
+    /// keyholders, its own among them. A session reveals for one set of commitments.
+    pub fn reveal(
+        &mut self,
+        (from, id): (&PublicKey, u64),
+        commitments: Vec<(u8, Value)>,
+    ) -> Answer {
+        let Some(session) = self.sessions.get_mut(&(from.clone(), id)) else {
+            return Answer::Refused(Refusal::Session);
+        };
+        if let Some(given) = &session.commitments {
+            return if *given == commitments {
+                Answer::Reveal(*session.value)
+            } else {
+                Answer::Refused(Refusal::Session)
+            };
+        }
+        let (n, t) = session.shape;
+        let valid = commitments.len() >= usize::from(t)
+            && commitments.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && commitments.last().is_some_and(|last| last.0 < n)
+            && commitments.contains(&(session.index, session.commitment()));
+        if !valid {
+            return Answer::Refused(Refusal::Commitments);
+        }
+        let count = self
+            .revealed
+            .entry((session.ceremony.clone(), session.leaf))
+            .or_default();
+        if *count >= MAX_REVEALS {
+            return Answer::Refused(Refusal::Limit);
+        }
+        *count += 1;
+        session.commitments = Some(commitments);
+        Answer::Reveal(*session.value)
+    }
+
+    /// Answers `Open`: with a value for every commitment it revealed for, the randomizer they
+    /// give and this keyholder's openings under it, recorded for the leaf.
+    pub async fn open(&mut self, (from, id): (&PublicKey, u64), reveals: &[Value]) -> Answer {
+        let at = (from.clone(), id);
+        let Some(session) = self.sessions.get(&at) else {
+            return Answer::Refused(Refusal::Session);
+        };
+        let Some(commitments) = &session.commitments else {
+            return Answer::Refused(Refusal::Session);
+        };
+        let (key, leaf, message) = (&session.key, session.leaf, &session.message);
+        let matches = reveals.len() == commitments.len()
+            && commitments
+                .iter()
+                .zip(reveals)
+                .all(|((index, committed), value)| {
+                    commitment(key, leaf, message, *index, value) == *committed
+                });
+        if !matches {
+            return Answer::Refused(Refusal::Reveals);
+        }
+        let indices = commitments.iter().map(|(index, _)| *index);
+        let revealed: Vec<_> = indices.zip(reveals.iter().copied()).collect();
+        let base = base(key, leaf, message, &revealed);
+        let Some(keyholder) = self.keyholders.get_mut(&session.ceremony) else {
+            return Answer::Refused(Refusal::NoShare);
+        };
+        // shortcut: the search (about 130,000 hashes) and the record's sync run here, so this
+        // node opens one leaf at a time; give each key a task when many validators sign in a slot.
+        let opened = keyholder.open_all(leaf, &base, message).await;
+        let session = self.sessions.remove(&at).expect("looked up above");
+        match opened {
+            Ok((randomizer, openings)) => {
+                self.revealed.remove(&(session.ceremony, leaf));
+                Answer::Opened {
+                    randomizer,
+                    openings,
+                }
+            }
+            Err(keyholder::Error::Used(_)) => Answer::Refused(Refusal::Used),
+            Err(_) => Answer::Refused(Refusal::Storage),
+        }
+    }
+}
+
+/// What a coordinator signs: a message with its leaf, and the leaf's record and path.
+pub struct Job {
+    pub ceremony: CeremonyId,
+    pub key: xmss::PublicKey,
+    pub proof: LeafProof,
+    pub leaf: u32,
+    pub message: xmss::Message,
+    /// The keyholders, by share index.
+    pub participants: Vec<PublicKey>,
+    pub threshold: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SignError {
+    #[error("no such leanXMSS ceremony")]
+    Unknown,
+    #[error("the ceremony has no installed key")]
+    NotInstalled,
+    #[error("the message has no leaf: it is not approved, or this node has not applied it yet")]
+    NotAssigned,
+    #[error("this node does not have the key's public file and cpk")]
+    Files,
+    #[error("too few keyholders {step}: {got} of the {needed} needed{refusals}")]
+    Incomplete {
+        step: &'static str,
+        got: usize,
+        needed: u8,
+        /// `; keyholder I: why` for each that refused.
+        refusals: String,
+    },
+    #[error("no randomizer gives a codeword")]
+    NoCodeword,
+    #[error("the node is stopping")]
+    Stopped,
+}
+
+/// The signature of the first quorum whose keyholders are all in `have` and that was not
+/// `tried`, if it verifies.
+fn combine(
+    job: &Job,
+    randomizer: &xmss::Digest,
+    have: &BTreeMap<u8, Vec<Opening>>,
+    tried: &mut BTreeSet<Parties>,
+) -> Option<xmss::Signature> {
+    let (n, t) = (job.participants.len() as u8, job.threshold);
+    tprf::quorums(n, t).find_map(|quorum| {
+        let members = (0..n).filter(|member| quorum >> member & 1 == 1);
+        if !members.clone().all(|member| have.contains_key(&member)) || !tried.insert(quorum) {
+            return None;
+        }
+        let openings: Vec<Opening> = members
+            .map(|member| {
+                let at = quorums_of(n, t, member).position(|other| other == quorum);
+                have[&member][at.expect("the member is in the quorum")]
+            })
+            .collect();
+        let (key, proof) = (&job.key, &job.proof);
+        threshold::combine_at(key, proof, job.leaf, randomizer, &job.message, &openings)
+    })
+}
+
+/// Coordinates one session for `job`: `send` gives a step to a keyholder, and `answers` has
+/// what the keyholders answer to this session.
+pub async fn coordinate(
+    clock: &impl Clock,
+    job: &Job,
+    send: impl Fn(&PublicKey, &Step),
+    mut answers: mpsc::UnboundedReceiver<(PublicKey, Answer)>,
+) -> Result<xmss::Signature, SignError> {
+    let (n, t) = (job.participants.len() as u8, job.threshold);
+    let (key, leaf, message) = (&job.key, job.leaf, &job.message);
+    let index_of = |peer: &PublicKey| job.participants.iter().position(|other| other == peer);
+    let expected = |index: u8| quorums_of(n, t, index).count();
+    let mut refusals = BTreeMap::new();
+    let incomplete = |step, got, refusals: &BTreeMap<u8, Refusal>| SignError::Incomplete {
+        step,
+        got,
+        needed: t,
+        refusals: refusals
+            .iter()
+            .map(|(index, refusal)| format!("; keyholder {index}: {refusal}"))
+            .collect(),
+    };
+
+    // 1. Every keyholder's commitment, or its openings if it opened the leaf before.
+    let commit = Step::Commit {
+        ceremony: job.ceremony.clone(),
+        message: *message,
+    };
+    let mut committed = BTreeMap::new();
+    let mut opened: BTreeMap<xmss::Digest, BTreeMap<u8, Vec<Opening>>> = BTreeMap::new();
+    let mut tried = BTreeSet::new();
+    let deadline = clock.current() + STEP_TIMEOUT;
+    let (mut until, mut retry) = (deadline, clock.current());
+    loop {
+        let now = clock.current();
+        // A keyholder whose state has no leaf yet is asked again.
+        let refused = refusals
+            .values()
+            .filter(|refusal| **refusal != Refusal::NotAssigned);
+        let answered =
+            committed.len() + refused.count() + opened.values().map(BTreeMap::len).sum::<usize>();
+        if now >= until || answered == usize::from(n) {
+            break;
+        }
+        if now >= retry {
+            for (index, peer) in job.participants.iter().enumerate() {
+                let index = index as u8;
+                let silent = !committed.contains_key(&index)
+                    && !opened.values().any(|given| given.contains_key(&index))
+                    && refusals
+                        .get(&index)
+                        .is_none_or(|refusal| *refusal == Refusal::NotAssigned);
+                if silent {
+                    refusals.remove(&index);
+                    send(peer, &commit);
+                }
+            }
+            retry = now + RETRY;
+        }
+        select! {
+            answer = answers.recv() => {
+                let (from, answer) = answer.ok_or(SignError::Stopped)?;
+                let Some(index) = index_of(&from).map(|index| index as u8) else {
+                    continue;
+                };
+                match answer {
+                    Answer::Commitment(commitment) => {
+                        committed.entry(index).or_insert(commitment);
+                        if committed.len() == usize::from(t) {
+                            until = deadline.min(clock.current() + GRACE);
+                        }
+                    }
+                    Answer::Opened { randomizer, openings } if openings.len() == expected(index) => {
+                        let have = opened.entry(randomizer).or_default();
+                        have.insert(index, openings);
+                        if let Some(signature) = combine(job, &randomizer, have, &mut tried) {
+                            return Ok(signature);
+                        }
+                    }
+                    Answer::Refused(refusal) => {
+                        refusals.insert(index, refusal);
+                    }
+                    _ => {}
+                }
+            },
+            _ = clock.sleep_until(until.min(retry)) => {},
+        }
+    }
+    refusals.retain(|index, _| !committed.contains_key(index));
+    if committed.len() < usize::from(t) {
+        return Err(incomplete("committed", committed.len(), &refusals));
+    }
+
+    // 2. Their values, each checked against its commitment.
+    let commitments: Vec<(u8, Value)> = committed.into_iter().collect();
+    let members = |commitments: &[(u8, Value)]| {
+        let peers = commitments
+            .iter()
+            .map(|(index, _)| &job.participants[usize::from(*index)]);
+        peers.cloned().collect::<Vec<_>>()
+    };
+    let members = members(&commitments);
+    let reveal = Step::Reveal {
+        commitments: commitments.clone(),
+    };
+    members.iter().for_each(|peer| send(peer, &reveal));
+    let mut values = BTreeMap::new();
+    let deadline = clock.current() + STEP_TIMEOUT;
+    while values.len() < commitments.len() {
+        select! {
+            answer = answers.recv() => {
+                let (from, answer) = answer.ok_or(SignError::Stopped)?;
+                let Some(index) = index_of(&from).map(|index| index as u8) else {
+                    continue;
+                };
+                let Some((_, committed)) = commitments.iter().find(|(member, _)| *member == index) else {
+                    continue;
+                };
+                match answer {
+                    Answer::Reveal(value) if commitment(key, leaf, message, index, &value) == *committed => {
+                        values.insert(index, value);
+                    }
+                    Answer::Reveal(_) => {
+                        refusals.insert(index, Refusal::Reveals);
+                        return Err(incomplete("revealed", values.len(), &refusals));
+                    }
+                    Answer::Refused(refusal) => {
+                        refusals.insert(index, refusal);
+                        return Err(incomplete("revealed", values.len(), &refusals));
+                    }
+                    _ => {}
+                }
+            },
+            _ = clock.sleep_until(deadline) => {
+                return Err(incomplete("revealed", values.len(), &refusals));
+            },
+        }
+    }
+
+    // 3. Their openings under the randomizer that all the values give.
+    let revealed: Vec<(u8, Value)> = values.into_iter().collect();
+    let (randomizer, _) = key
+        .grind(leaf, &base(key, leaf, message, &revealed), message)
+        .ok_or(SignError::NoCodeword)?;
+    let open = Step::Open {
+        reveals: revealed.iter().map(|(_, value)| *value).collect(),
+    };
+    members.iter().for_each(|peer| send(peer, &open));
+    let mut have = BTreeMap::new();
+    let (mut tried, mut answered) = (BTreeSet::new(), BTreeSet::new());
+    let deadline = clock.current() + STEP_TIMEOUT;
+    loop {
+        select! {
+            answer = answers.recv() => {
+                let (from, answer) = answer.ok_or(SignError::Stopped)?;
+                let Some(index) = index_of(&from).map(|index| index as u8) else {
+                    continue;
+                };
+                if !revealed.iter().any(|(member, _)| *member == index) {
+                    continue;
+                }
+                answered.insert(index);
+                match answer {
+                    Answer::Opened { randomizer: theirs, openings }
+                        if theirs == randomizer && openings.len() == expected(index) =>
+                    {
+                        have.insert(index, openings);
+                        if let Some(signature) = combine(job, &randomizer, &have, &mut tried) {
+                            return Ok(signature);
+                        }
+                    }
+                    Answer::Refused(refusal) => {
+                        refusals.insert(index, refusal);
+                    }
+                    Answer::Opened { .. } => {
+                        refusals.insert(index, Refusal::Used);
+                    }
+                    _ => {
+                        answered.remove(&index);
+                    }
+                }
+                if answered.len() == revealed.len() {
+                    return Err(incomplete("gave openings that combine", have.len(), &refusals));
+                }
+            },
+            _ = clock.sleep_until(deadline) => {
+                return Err(incomplete("gave openings that combine", have.len(), &refusals));
+            },
+        }
+    }
+}
+
+/// A signature and the leaf it is at.
+#[derive(Clone, Debug)]
+pub struct Signed {
+    pub leaf: u32,
+    pub signature: xmss::Signature,
+}
+
+pub enum Message {
+    /// A coordinator's step for this keyholder (`wire::Message::Sign`, or this node's own).
+    Step {
+        from: PublicKey,
+        id: u64,
+        step: Step,
+    },
+    /// Coordinate the signature of `message`, which consensus gave a leaf of the ceremony's key.
+    Sign {
+        ceremony: CeremonyId,
+        message: xmss::Message,
+        response: oneshot::Sender<Result<Signed, SignError>>,
+    },
+}
+
+/// Asks this node to coordinate signatures.
+#[derive(Clone, Debug)]
+pub struct Client(mpsc::UnboundedSender<Message>);
+
+impl Client {
+    /// The signature of `message` by the installed key of `ceremony`, at the leaf consensus gave
+    /// the message. Asked again, it gives the same signature.
+    pub async fn sign(
+        &self,
+        ceremony: CeremonyId,
+        message: xmss::Message,
+    ) -> Result<Signed, SignError> {
+        let (response, receiver) = oneshot::channel();
+        let sign = Message::Sign {
+            ceremony,
+            message,
+            response,
+        };
+        self.0.send(sign).map_err(|_| SignError::Stopped)?;
+        receiver.await.map_err(|_| SignError::Stopped)?
+    }
+}
+
+/// Routes the keyholders' answers to the sessions this node coordinates.
+#[derive(Clone, Default)]
+pub struct Answers(Arc<Mutex<Sessions>>);
+
+/// Where the answers to each session go, by the session's number.
+type Sessions = HashMap<u64, mpsc::UnboundedSender<(PublicKey, Answer)>>;
+
+impl Answers {
+    pub fn dispatch(&self, from: PublicKey, id: u64, answer: Answer) {
+        if let Some(session) = self.0.lock().expect("not poisoned").get(&id) {
+            let _ = session.send((from, answer));
+        }
+    }
+}
+
+struct Actor<E: Storage + Spawner + Clock, S> {
+    holder: Holder<E>,
+    identity: PublicKey,
+    mailbox: mpsc::UnboundedReceiver<Message>,
+    /// This actor's own mailbox: a coordinator's steps for this node's keyholder.
+    own: mpsc::UnboundedSender<Message>,
+    executor: executor::Client,
+    sender: Arc<Mutex<S>>,
+    answers: Answers,
+    /// The public file of each key this node has coordinated for.
+    public: BTreeMap<CeremonyId, Public>,
+}
+
+impl<E, S> Actor<E, S>
+where
+    E: Storage + Spawner + Clock + CryptoRng,
+    S: Sender<PublicKey = PublicKey>,
+{
+    async fn run(mut self, mut context: E) {
+        while let Some(message) = self.mailbox.recv().await {
+            match message {
+                Message::Step { from, id, step } => {
+                    let answer = self.answer(&from, id, step, &mut context).await;
+                    if let Answer::Refused(refusal) = &answer {
+                        debug!(peer = ?from, %refusal, "leanXMSS signing step refused");
+                    }
+                    if from == self.identity {
+                        self.answers.dispatch(from, id, answer);
+                    } else {
+                        let answer = wire::Message::Signed { id, answer };
+                        let mut sender = self.sender.lock().expect("not poisoned");
+                        sender.send(Recipients::One(from), answer.encode(), false);
+                    }
+                }
+                Message::Sign {
+                    ceremony,
+                    message,
+                    response,
+                } => match self.job(ceremony, message).await {
+                    Ok(job) => self.coordinate(job, response, &mut context),
+                    Err(error) => {
+                        let _ = response.send(Err(error));
+                    }
+                },
+            }
+        }
+    }
+
+    async fn answer(&mut self, from: &PublicKey, id: u64, step: Step, context: &mut E) -> Answer {
+        match step {
+            Step::Commit { ceremony, message } => {
+                let committed = self.executor.pq_assigned(ceremony, message).await;
+                let Ok(Some((ceremony, Some(leaf)))) = committed else {
+                    return Answer::Refused(Refusal::NotAssigned);
+                };
+                let now = context.current();
+                let at = (leaf, &message);
+                self.holder
+                    .commit((from, id), &ceremony, at, now, context)
+                    .await
+            }
+            Step::Reveal { commitments } => self.holder.reveal((from, id), commitments),
+            Step::Open { reveals } => self.holder.open((from, id), &reveals).await,
+        }
+    }
+
+    /// What this node's committed state and files give for the signature of `message`.
+    async fn job(&mut self, id: CeremonyId, message: xmss::Message) -> Result<Job, SignError> {
+        let committed = self.executor.pq_assigned(id.clone(), message).await;
+        let (ceremony, leaf) = committed
+            .map_err(|_| SignError::Stopped)?
+            .ok_or(SignError::Unknown)?;
+        let (key, _) = ceremony.installed().ok_or(SignError::NotInstalled)?;
+        let leaf = leaf.ok_or(SignError::NotAssigned)?;
+        let node = &self.holder.node;
+        if !self.public.contains_key(&id) {
+            let public = node.public_file(&id).await.ok_or(SignError::Files)?;
+            self.public.insert(id.clone(), public);
+        }
+        let record = node.record(&id, leaf).await.ok_or(SignError::Files)?;
+        let proof = self.public[&id].proof(leaf, &record);
+        Ok(Job {
+            ceremony: id,
+            key,
+            proof: proof.ok_or(SignError::Files)?,
+            leaf,
+            message,
+            participants: ceremony.config.participants.iter().cloned().collect(),
+            threshold: ceremony.config.threshold,
+        })
+    }
+
+    /// Runs a session for `job` on a task of its own.
+    fn coordinate(
+        &self,
+        job: Job,
+        response: oneshot::Sender<Result<Signed, SignError>>,
+        context: &mut E,
+    ) {
+        let id = context.next_u64();
+        let (session, receiver) = mpsc::unbounded_channel();
+        let answers = self.answers.clone();
+        answers.0.lock().expect("not poisoned").insert(id, session);
+        let (identity, own, sender) =
+            (self.identity.clone(), self.own.clone(), self.sender.clone());
+        let send = move |peer: &PublicKey, step: &Step| {
+            let step = step.clone();
+            if *peer == identity {
+                let from = identity.clone();
+                let _ = own.send(Message::Step { from, id, step });
+            } else {
+                let step = wire::Message::Sign { id, step };
+                let mut sender = sender.lock().expect("not poisoned");
+                sender.send(Recipients::One(peer.clone()), step.encode(), false);
+            }
+        };
+        context.child("session").spawn(move |context| async move {
+            let signature = coordinate(&context, &job, send, receiver).await;
+            answers.0.lock().expect("not poisoned").remove(&id);
+            if let Err(error) = &signature {
+                warn!(ceremony = %job.ceremony, leaf = job.leaf, %error, "leanXMSS signature not made");
+            }
+            let leaf = job.leaf;
+            let _ = response.send(signature.map(|signature| Signed { leaf, signature }));
+        });
+    }
+}
+
+/// Starts this node's signing actor: `node` reads the files the ceremonies left, and `sender`
+/// is the leanXMSS p2p channel. The caller routes `wire::Message::Sign` to the returned mailbox
+/// and `wire::Message::Signed` to the returned [`Answers`].
+pub fn start<E, S>(
+    context: E,
+    node: Node<E>,
+    identity: PublicKey,
+    executor: executor::Client,
+    sender: S,
+) -> (Handle<()>, mpsc::UnboundedSender<Message>, Answers)
+where
+    E: Storage + Spawner + Clock + CryptoRng,
+    S: Sender<PublicKey = PublicKey>,
+{
+    let (own, mailbox) = mpsc::unbounded_channel();
+    let answers = Answers::default();
+    let actor = Actor {
+        holder: Holder::new(node),
+        identity,
+        mailbox,
+        own: own.clone(),
+        executor,
+        sender: Arc::new(Mutex::new(sender)),
+        answers: answers.clone(),
+        public: BTreeMap::new(),
+    };
+    let handle = context.spawn(move |context| actor.run(context));
+    (handle, own, answers)
+}
+
+impl Client {
+    pub fn new(mailbox: mpsc::UnboundedSender<Message>) -> Self {
+        Self(mailbox)
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/pq/signing.rs"]
+mod tests;
