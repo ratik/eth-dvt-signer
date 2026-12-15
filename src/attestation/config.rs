@@ -66,6 +66,8 @@ const FILE_FLAGS: &[&str] = &[
     "--roughtime",
     "--share-encryption-key",
     "--gcp-token-socket",
+    "--pq-dealer-policy",
+    "--pq-dealer-jwks",
 ];
 /// Flags a pinned configuration does not use:
 /// - the sealed vault's test endpoints (a build with `fake-gcp` only): a host's KMS endpoint sees

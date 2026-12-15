@@ -52,6 +52,74 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
     assert_eq!(installed[0]["ready"], json!([true, true, true, true]));
 }
 
+/// Nodes 0 to 2 are sealed (the fake `gcp-tdx` platform), node 3 is plain, and every node has the
+/// policy of the nodes' image for a dealer (`--pq-dealer-policy`). A sealed dealer attests its
+/// manifest and every node takes its share; from a plain dealer no other node takes one.
+#[test]
+fn a_node_with_a_policy_takes_a_share_only_from_an_attested_dealer() {
+    let (network, gcp, _operator, _statements) = crate::tee::network_with(|id| id < 3, |_| vec![]);
+    let file = |name: &str, contents: String| {
+        let path = network.dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.display().to_string()
+    };
+    let flags = [
+        "--pq-dealer-policy".to_string(),
+        file(
+            "pq-policy.json",
+            serde_json::to_string(&gcp.policy()).unwrap(),
+        ),
+        "--pq-dealer-jwks".to_string(),
+        file("pq-jwks.json", serde_json::to_string(&gcp.jwks()).unwrap()),
+    ];
+    for node in network.all() {
+        network.restart_node_with_more_args(node, &flags);
+    }
+    network.wait_for_ready(&network.all());
+    let identities: Vec<Value> = network
+        .all()
+        .into_iter()
+        .map(|node| network.get(node, "/identity").1["identity"].clone())
+        .collect();
+    let start = |ceremony: &str, dealer: usize| {
+        let request = json!({
+            "ceremony_id": ceremony,
+            "participants": identities,
+            "dealer": identities[dealer],
+            "log_leaves": 1,
+        });
+        let (code, body) = network.approved(0, "pq-start", request);
+        assert_eq!(code, 202, "{body}");
+        format!("/pq/status/{ceremony}")
+    };
+
+    let attested = start("approved.pq-sealed-dealer", 2);
+    network.wait_until("every node takes the sealed dealer's share", || {
+        network
+            .all()
+            .into_iter()
+            .all(|node| network.get(node, &attested).1["installed"] == true)
+    });
+
+    let plain = start("approved.pq-plain-dealer", 3);
+    network.wait_until("the other nodes refuse the plain dealer", || {
+        (0..3).all(|node| network.count(node, "the dealer is not a sealed node") > 0)
+    });
+    // Only the dealer acknowledges its own manifest, and the key is not installed.
+    let ready = || network.get(0, &plain).1["ready"].clone();
+    network.wait_until("the dealer acknowledges", || {
+        ready() != json!([false, false, false, false])
+    });
+    let acknowledged = ready()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ready| **ready == true)
+        .count();
+    assert_eq!(acknowledged, 1);
+    assert_eq!(network.get(0, &plain).1["installed"], false);
+}
+
 /// A measurement, not a check: BLS attestation signing on the same four processes before a
 /// leanXMSS ceremony, while the dealer makes the key, and while the keyholders fetch `cpk`.
 /// Every node is pinned to its own CPUs (`taskset`, Linux), the dealer to six of twelve, so the

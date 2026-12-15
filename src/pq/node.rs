@@ -7,6 +7,10 @@
 //! - A keyholder, once the manifest is committed, fetches the public file and `cpk` from a
 //!   [`Source`] and checks them against the manifest, opens and stores its share, and
 //!   acknowledges.
+//! - A sealed dealer attests the manifest: its platform's evidence for its identity with the
+//!   manifest's digest as the nonce. A keyholder that has a policy ([`Trust`]) acknowledges only
+//!   a manifest whose dealer shows such evidence, of an image and a configuration the policy
+//!   allows. Without a policy it checks nothing.
 //!
 //! A keyholder's key for a ceremony lives in memory only. A node that restarts during a ceremony
 //! cannot finish it ([`Error::Lost`]): the ceremony is run again.
@@ -21,13 +25,21 @@ use super::{
     threshold::{self, Dealing, Public, RECORD_LEN},
     tprf::Share,
 };
-use crate::{dkg::CeremonyId, vault::Cipher};
+use crate::{
+    attestation::{
+        Attester, Statement,
+        check::{self, Policy, VcekCache},
+        verify::{Jwks, fetch_google_jwks},
+    },
+    dkg::CeremonyId,
+    vault::Cipher,
+};
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
-use commonware_runtime::{Blob as _, Spawner, Storage};
+use commonware_runtime::{Blob as _, Clock, Spawner, Storage};
 use commonware_utils::ordered::Quorum as _;
 use rand_core::CryptoRng;
-use std::{collections::BTreeMap, future::Future};
+use std::{collections::BTreeMap, future::Future, sync::Arc, time::UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 /// Bytes of one read at most: what fits a p2p message with room to spare.
@@ -46,6 +58,9 @@ pub enum File {
     Cpk,
     /// The encoded sealed share of the keyholder of this index. Only the dealer has it.
     Sealed(u8),
+    /// The dealer's attestation of the manifest: its [`Statement`] as JSON, `null` if the dealer
+    /// is not a sealed node.
+    Attestation,
 }
 
 impl File {
@@ -54,6 +69,7 @@ impl File {
             Self::Public => name(ceremony, "public"),
             Self::Cpk => name(ceremony, "cpk"),
             Self::Sealed(index) => name(ceremony, &format!("sealed.{index}")),
+            Self::Attestation => name(ceremony, "attestation"),
         }
     }
 }
@@ -79,6 +95,8 @@ pub enum Error {
     Missing(&'static str),
     #[error("the dealer's {0} does not match the manifest")]
     Dealer(&'static str),
+    #[error("the dealer's attestation: {0}")]
+    Attestation(String),
     #[error("the stored share cannot be read")]
     Share,
     #[error(transparent)]
@@ -89,7 +107,25 @@ pub enum Error {
     Storage(#[from] commonware_runtime::Error),
 }
 
-pub struct Node<E: Storage + Spawner> {
+/// What a keyholder demands of a dealer's attestation.
+pub struct Trust {
+    pub policy: Policy,
+    /// The issuer's key set for a `gcp-tdx` policy; without one, Google's is fetched.
+    pub jwks: Option<Jwks>,
+    vceks: VcekCache,
+}
+
+impl Trust {
+    pub fn new(policy: Policy, jwks: Option<Jwks>) -> Self {
+        Self {
+            policy,
+            jwks,
+            vceks: VcekCache::default(),
+        }
+    }
+}
+
+pub struct Node<E: Storage + Spawner + Clock> {
     context: E,
     /// The partition of the files; `<partition>-openings` holds the keyholders' records.
     partition: String,
@@ -100,13 +136,17 @@ pub struct Node<E: Storage + Spawner> {
     keys: BTreeMap<CeremonyId, RecipientKey>,
     /// The manifests this node dealt.
     dealt: BTreeMap<CeremonyId, SignedManifest>,
+    /// As a dealer: what attests this node's manifests.
+    attester: Option<Arc<Attester>>,
+    /// As a keyholder: the policy for a dealer's attestation.
+    trust: Option<Trust>,
 }
 
 fn name(ceremony: &CeremonyId, suffix: &str) -> Vec<u8> {
     format!("{ceremony}.{suffix}").into_bytes()
 }
 
-impl<E: Storage + Spawner> Node<E> {
+impl<E: Storage + Spawner + Clock> Node<E> {
     pub fn new(context: E, partition: String, signer: PrivateKey, cipher: Option<Cipher>) -> Self {
         Self {
             context,
@@ -115,7 +155,17 @@ impl<E: Storage + Spawner> Node<E> {
             cipher,
             keys: BTreeMap::new(),
             dealt: BTreeMap::new(),
+            attester: None,
+            trust: None,
         }
+    }
+
+    /// With this node's attester, for the manifests it deals, and its policy for the dealers
+    /// whose manifests it acknowledges.
+    pub fn attested(mut self, attester: Option<Arc<Attester>>, trust: Option<Trust>) -> Self {
+        self.attester = attester;
+        self.trust = trust;
+        self
     }
 
     async fn put(&self, name: &[u8], bytes: Vec<u8>) -> Result<(), Error> {
@@ -231,6 +281,14 @@ impl<E: Storage + Spawner> Node<E> {
             }
             self.put(&name(id, "public"), dealt.public.encode().to_vec())
                 .await?;
+            let statement = match &self.attester {
+                Some(attester) => Some(attester.statement(&manifest.digest()).await),
+                None => None,
+            };
+            let statement = statement.transpose().map_err(Error::Attestation)?;
+            let statement = statement.filter(|statement| statement.evidence.is_some());
+            let statement = serde_json::to_vec(&statement).expect("serializable");
+            self.put(&File::Attestation.name(id), statement).await?;
             let signed = SignedManifest::sign(&self.signer, manifest);
             self.dealt.insert(id.clone(), signed.clone());
             return Ok(Some(Command::Manifest(signed)));
@@ -243,6 +301,7 @@ impl<E: Storage + Spawner> Node<E> {
             let sealed = if is_dealer {
                 self.read(id, File::Sealed(index), 0, PIECE).await
             } else {
+                self.check_dealer(&config.dealer, manifest, source).await?;
                 self.fetch(manifest, source).await?;
                 source.read(id, File::Sealed(index), 0, PIECE).await
             };
@@ -302,6 +361,58 @@ impl<E: Storage + Spawner> Node<E> {
         self.put(&name(id, "public"), bytes).await
     }
 
+    /// With a policy: fetches the dealer's attestation of `manifest` from `source`, checks it
+    /// and stores it. Once stored it is not checked again: the token ages while `cpk` comes.
+    async fn check_dealer(
+        &self,
+        dealer: &commonware_cryptography::ed25519::PublicKey,
+        manifest: &Manifest,
+        source: &impl Source,
+    ) -> Result<(), Error> {
+        let Some(trust) = &self.trust else {
+            return Ok(());
+        };
+        let file = File::Attestation.name(&manifest.ceremony);
+        if self.get(&file, None).await.is_some() {
+            return Ok(());
+        }
+        let bytes = source.read(&manifest.ceremony, File::Attestation, 0, PIECE);
+        let bytes = bytes.await.ok_or(Error::Missing("attestation"))?;
+        let statement: Option<Statement> =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Dealer("attestation"))?;
+        let (index, mut evidence) = statement
+            .and_then(|statement| Some((statement.index, statement.evidence?)))
+            .ok_or_else(|| Error::Attestation("the dealer is not a sealed node".into()))?;
+        check::attach_vcek(&mut evidence, &trust.policy, &trust.vceks)
+            .await
+            .map_err(Error::Attestation)?;
+        let jwks = match &trust.jwks {
+            Some(jwks) => Some(jwks.clone()),
+            None if trust.policy.needs_jwks() => {
+                let fetched = fetch_google_jwks().await;
+                Some(fetched.map_err(|_| Error::Missing("issuer's key set"))?)
+            }
+            None => None,
+        };
+        let now = self.context.current().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |now| now.as_secs());
+        // The dealer says which node it is; the policy says which configurations that node has.
+        let nonce = manifest.digest();
+        let verified = check::verify(
+            &evidence,
+            &trust.policy,
+            jwks.as_ref(),
+            &nonce,
+            now,
+            Some(index),
+        )
+        .map_err(Error::Attestation)?;
+        if verified.keys.identity != crate::import::hex0x(&dealer.encode()) {
+            return Err(Error::Attestation("it attests another identity".into()));
+        }
+        self.put(&file, bytes).await
+    }
+
     fn share_aad(&self, ceremony: &CeremonyId) -> Vec<u8> {
         format!("{}/{ceremony}.share", self.partition).into_bytes()
     }
@@ -354,7 +465,7 @@ impl<E: Storage + Spawner> Node<E> {
 }
 
 /// A node serves what it stored: the dealer everything, a keyholder the public file and `cpk`.
-impl<E: Storage + Spawner> Source for Node<E> {
+impl<E: Storage + Spawner + Clock> Source for Node<E> {
     async fn read(
         &self,
         ceremony: &CeremonyId,

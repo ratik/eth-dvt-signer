@@ -28,6 +28,7 @@ impl Write for File {
             Self::Public => buf.put_slice(&[0, 0]),
             Self::Cpk => buf.put_slice(&[1, 0]),
             Self::Sealed(index) => buf.put_slice(&[2, *index]),
+            Self::Attestation => buf.put_slice(&[3, 0]),
         }
     }
 }
@@ -40,6 +41,7 @@ impl Read for File {
             [0, 0] => Ok(Self::Public),
             [1, 0] => Ok(Self::Cpk),
             [2, index] => Ok(Self::Sealed(index)),
+            [3, 0] => Ok(Self::Attestation),
             [tag, _] => Err(CodecError::InvalidEnum(tag)),
         }
     }

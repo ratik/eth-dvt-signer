@@ -314,6 +314,7 @@ pub async fn start_network_with(
             &format!("node-{index}"),
             pq_signer,
             None,
+            (None, None),
             node.client.clone(),
             control
                 .register(eth_dvt_signer::pq::actor::CHANNEL, quota)

@@ -210,3 +210,93 @@ fn a_sealed_vault_seals_the_share_at_rest() {
         ));
     });
 }
+
+#[test]
+fn a_keyholder_with_a_policy_demands_the_dealers_attestation_of_the_manifest() {
+    use crate::attestation::{
+        Evidence, GCP_TDX, Keys,
+        testing::{Issuer, Vm},
+    };
+    deterministic::Runner::default().start(|context| async move {
+        let (mut nodes, config) = nodes(&context, None);
+        let committee = &config.participants;
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut state = State::default();
+        state
+            .apply(&Command::Start(config.clone()), committee, 1)
+            .unwrap();
+        for index in [0, 1, 2, 3, 0] {
+            let ceremony = state.get(&config.id).unwrap().clone();
+            let command = nodes[index].advance(&ceremony, &Nowhere, &mut rng).await;
+            state
+                .apply(&command.unwrap().unwrap(), committee, 2)
+                .unwrap();
+        }
+        let ceremony = state.get(&config.id).unwrap().clone();
+        let digest = ceremony.manifest().unwrap().digest();
+
+        // The issuer's tokens for a VM of the image the policy allows.
+        let (issuer, vm) = (Issuer::new("test"), Vm::new("dealer"));
+        let policy = serde_json::json!({
+            "issuer": issuer.issuer,
+            "audience": "eth-mpc-signer",
+            "hwmodel": vm.hwmodel,
+            "dbgstat": vm.dbgstat,
+            "rtmr1": [vm.rtmr1],
+            "rtmr2": [vm.rtmr2],
+            "max_age_seconds": 300,
+        });
+        let policy = Policy::from_json(&policy.to_string()).unwrap();
+        let now = context.current().duration_since(UNIX_EPOCH).unwrap();
+        let statement = |identity: &PrivateKey, nonce: &[u8]| {
+            let keys = Keys::new(&identity.public_key(), None, None);
+            let binding = hex::encode(keys.binding(nonce));
+            let claims = issuer.claims(&vm, "eth-mpc-signer", &[binding], now.as_secs());
+            let statement = Statement {
+                index: 0,
+                vault: GCP_TDX.into(),
+                keys: keys.clone(),
+                tls_certificate: None,
+                evidence: Some(Evidence {
+                    platform: GCP_TDX.into(),
+                    keys,
+                    nonce: crate::import::hex0x(nonce),
+                    token: issuer.sign(&claims),
+                    vcek: None,
+                }),
+            };
+            serde_json::to_vec(&statement).unwrap()
+        };
+
+        let (dealer, others) = nodes.split_first_mut().unwrap();
+        let (keyholder, plain) = others.split_first_mut().unwrap();
+        keyholder.trust = Some(Trust::new(policy, Some(issuer.jwks())));
+        let file = File::Attestation.name(&config.id);
+        let dealer_key = dealer.signer.clone();
+        let other_key = plain[0].signer.clone();
+
+        // The dealer here is not sealed: a keyholder without a policy takes its manifest.
+        let ready = plain[0].advance(&ceremony, &*dealer, &mut rng).await;
+        assert!(matches!(ready, Ok(Some(Command::Ready(_)))));
+        let refused = keyholder.advance(&ceremony, &*dealer, &mut rng).await;
+        assert!(matches!(refused, Err(Error::Attestation(_))), "{refused:?}");
+
+        // Evidence for another manifest, or of another identity, is refused.
+        for bytes in [
+            statement(&dealer_key, &[7; 32]),
+            statement(&other_key, &digest),
+        ] {
+            dealer.put(&file, bytes).await.unwrap();
+            let refused = keyholder.advance(&ceremony, &*dealer, &mut rng).await;
+            assert!(matches!(refused, Err(Error::Attestation(_))), "{refused:?}");
+        }
+        assert!(keyholder.public_file(&config.id).await.is_none());
+
+        // The dealer's evidence for this manifest is accepted and kept.
+        let attested = statement(&dealer_key, &digest);
+        dealer.put(&file, attested.clone()).await.unwrap();
+        let ready = keyholder.advance(&ceremony, &*dealer, &mut rng).await;
+        assert!(matches!(ready, Ok(Some(Command::Ready(_)))), "{ready:?}");
+        assert_eq!(keyholder.get(&file, None).await, Some(attested));
+    });
+}

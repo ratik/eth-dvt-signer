@@ -6,11 +6,11 @@
 //! nothing else here until it is done. This actor signs nothing.
 
 use super::{
-    node::{Error, File, Node, PIECE, Source},
+    node::{Error, File, Node, PIECE, Source, Trust},
     state::{Ceremony, Command},
     wire,
 };
-use crate::{dkg::CeremonyId, executor, vault::Cipher};
+use crate::{attestation::Attester, dkg::CeremonyId, executor, vault::Cipher};
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_macros::select;
@@ -121,7 +121,7 @@ impl<C: Clock, S: Sender<PublicKey = PublicKey>> Source for Remote<'_, C, S> {
     }
 }
 
-pub struct Actor<E: Storage + Spawner, S> {
+pub struct Actor<E: Storage + Spawner + Clock, S> {
     node: Node<E>,
     mailbox: mpsc::UnboundedReceiver<Message>,
     executor: executor::Client,
@@ -136,7 +136,7 @@ pub struct Actor<E: Storage + Spawner, S> {
     ticks: u64,
 }
 
-impl<E: Storage + Spawner, S: Sender<PublicKey = PublicKey>> Actor<E, S> {
+impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S> {
     async fn run(mut self, clock: impl Clock, mut rng: impl CryptoRng) {
         while let Some(message) = self.mailbox.recv().await {
             match message {
@@ -222,12 +222,14 @@ impl<E: Storage + Spawner, S: Sender<PublicKey = PublicKey>> Actor<E, S> {
 }
 
 /// Starts this node's leanXMSS actor on `channel`, the `(sender, receiver)` of [`CHANNEL`]: it
-/// keeps its files in the partition `<prefix>-pq`.
+/// keeps its files in the partition `<prefix>-pq`. `attestation` is the node's attester, for the
+/// manifests it deals, and its policy for other dealers (`Node::attested`).
 pub fn start<E, S, R>(
     context: E,
     prefix: &str,
     signer: PrivateKey,
     cipher: Option<Cipher>,
+    attestation: (Option<Arc<Attester>>, Option<Trust>),
     executor: executor::Client,
     channel: (S, R),
 ) -> Vec<Handle<()>>
@@ -246,7 +248,8 @@ where
         format!("{prefix}-pq"),
         signer,
         cipher,
-    );
+    )
+    .attested(attestation.0, attestation.1);
     let actor_handle = context.child("actor").spawn({
         let actor = Actor {
             node,

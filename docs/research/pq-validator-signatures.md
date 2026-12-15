@@ -445,8 +445,23 @@ keyholder gets a sealed share and acknowledges it.
      the dealer and on each keyholder: no node holds it in memory. Known limit: a node's
      leanXMSS actor does one step at a time, so a dealer serves no other ceremony while it makes
      a key.
-4. The dealer's attestation: the manifest digest in `REPORT_DATA`, checked with the existing
-   `Policy` before a keyholder acknowledges.
+4. Done: the dealer's attestation. A sealed dealer attests each manifest it deals: its
+   platform's evidence for its identity with the manifest's digest as the nonce (the token's
+   nonce on `gcp-tdx`, `REPORT_DATA` on `sev-snp`: the same binding as `GET /attestation`). It
+   serves the evidence as one more file of the ceremony. A node started with
+   `--pq-dealer-policy FILE` (an attestation policy, as `mpc-admin attest --policy` takes;
+   `--pq-dealer-jwks FILE` for the issuer's key set, else Google's is fetched) acknowledges its
+   share only if the dealer shows evidence that the policy allows, for this manifest and the
+   dealer's identity; it keeps the evidence. The identity alone would not do: it outlives an
+   image upgrade. Both flags name files of the measured configuration
+   (`attestation::config`). A node without the flag checks no dealer.
+   - Tests: a node's check against a fake issuer (`tests/unit/pq/node.rs`); on real processes,
+     sealed nodes on the fake `gcp-tdx` platform take a sealed dealer's shares and refuse a
+     plain dealer's (`tests/e2e/pq.rs`).
+   - Not done: the evidence is not in the replicated state or in `GET /pq/status`, only in the
+     files of the dealer and of the nodes that checked it. A ceremony whose dealer is refused
+     stays open: there is no abort yet. `sev-snp` is covered by the shared `check::verify`
+     only, not by a ceremony test.
 5. The preregistration signature by every quorum as the end-to-end test, and `vrf_seed`.
 
 ## 6. Open questions

@@ -522,6 +522,15 @@ impl TestNetwork {
         self.wait_until(&format!("node {id} to serve HTTP"), || self.serves(id));
     }
 
+    /// Restart node `id` with `more` after the arguments it has (kept for later restarts).
+    #[cfg(feature = "pq")]
+    pub fn restart_node_with_more_args(&self, id: usize, more: &[String]) {
+        self.stop_node(id);
+        self.nodes.lock().unwrap()[id].args.extend_from_slice(more);
+        self.spawn(id);
+        self.wait_until(&format!("node {id} to serve HTTP"), || self.serves(id));
+    }
+
     /// Whether node `id` answers HTTP (or has exited, which the caller will notice).
     fn serves(&self, id: usize) -> bool {
         let exited = self.nodes.lock().unwrap()[id]

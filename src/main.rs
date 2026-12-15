@@ -339,6 +339,19 @@ struct Args {
     #[arg(long)]
     roughtime: Option<PathBuf>,
 
+    /// Research (`pq`): what the dealer of a leanXMSS ceremony must attest before this node
+    /// acknowledges its share: an attestation policy file, as `mpc-admin attest --policy` takes.
+    /// Without it the node checks no dealer.
+    #[cfg(feature = "pq")]
+    #[arg(long)]
+    pq_dealer_policy: Option<PathBuf>,
+
+    /// With `--pq-dealer-policy` for `gcp-tdx`: the issuer's key set (JWKS file). Without it the
+    /// node fetches Google's.
+    #[cfg(feature = "pq")]
+    #[arg(long, requires = "pq_dealer_policy")]
+    pq_dealer_jwks: Option<PathBuf>,
+
     /// The WORM anchor (`docs/anchor.md`): `s3://bucket/prefix`, `gs://bucket/prefix` or
     /// `file:///directory`, the same on every node, outside every node's data directory and
     /// backups. Each keyholder writes a record there before it signs past its previous one; a
@@ -707,6 +720,21 @@ fn main() {
         } = node_keys(&args, &kind, peers.as_ref()).await;
         #[cfg(feature = "pq")]
         let pq_keys = (signer.clone(), cipher.clone());
+        #[cfg(feature = "pq")]
+        let pq_trust = args.pq_dealer_policy.as_ref().map(|path| {
+            use eth_dvt_signer::attestation::{check::Policy, verify::Jwks};
+            let read = |path: &PathBuf| {
+                std::fs::read_to_string(path)
+                    .unwrap_or_else(|err| refuse(format!("{}: {err}", path.display())))
+            };
+            let policy = Policy::from_json(&read(path))
+                .unwrap_or_else(|err| refuse(format!("--pq-dealer-policy: {err}")));
+            let jwks = args.pq_dealer_jwks.as_ref().map(|path| {
+                Jwks::from_json(&read(path))
+                    .unwrap_or_else(|err| refuse(format!("--pq-dealer-jwks: {err}")))
+            });
+            eth_dvt_signer::pq::node::Trust::new(policy, jwks)
+        });
         let share_key_public = share_key.as_ref().map(|key| *key.public());
         let tls_spki = tls
             .as_ref()
@@ -870,6 +898,7 @@ fn main() {
             "registry",
             pq_keys.0,
             pq_keys.1,
+            (Some(attester.clone()), pq_trust),
             node.client.clone(),
             pq_channel,
         );
