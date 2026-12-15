@@ -26,7 +26,7 @@ use super::{
     leaves::Leaves,
     threshold::{self, LeafProof, MAX_LOG_LEAVES, Opening},
     tprf::{self, Parties},
-    xmss,
+    vrf, xmss,
 };
 use crate::dkg::{CeremonyId, Faults, MAX_PARTICIPANTS};
 use bytes::BufMut;
@@ -97,6 +97,12 @@ pub struct Config {
     pub dealer: PublicKey,
     /// The key signs at leaves `0..2^log_leaves`.
     pub log_leaves: u8,
+    /// The withdrawal credentials the validator will preregister and deposit with. The key is
+    /// made for them: to change them the validator makes a new key.
+    pub withdrawal_credentials: [u8; 32],
+    /// The depth of the VRF tree: [`vrf::DEPTH`] for a validator. A smaller tree is for tests,
+    /// and its root is of no use on a chain.
+    pub vrf_depth: u8,
 }
 
 impl Config {
@@ -106,6 +112,8 @@ impl Config {
         participants: Set<PublicKey>,
         dealer: PublicKey,
         log_leaves: u8,
+        withdrawal_credentials: [u8; 32],
+        vrf_depth: u8,
     ) -> Self {
         Self {
             id,
@@ -113,19 +121,31 @@ impl Config {
             participants,
             dealer,
             log_leaves,
+            withdrawal_credentials,
+            vrf_depth,
         }
     }
 
     /// What the approvers of the ceremony's start read before they sign.
     pub fn describe(&self) -> String {
+        let test = if u32::from(self.vrf_depth) == vrf::DEPTH {
+            String::new()
+        } else {
+            format!(
+                "; TEST ONLY: a VRF tree of depth {}, not a validator's",
+                self.vrf_depth
+            )
+        };
         format!(
             "start the leanXMSS dealer ceremony {}: a new post-quantum validator key of 2^{} \
-             leaves, {} of {} keyholders; node {} makes it and sees the whole key while it \
-             does, so its trusted execution environment is trusted for this key",
+             leaves, {} of {} keyholders, for the withdrawal credentials 0x{} (they cannot be \
+             changed for this key); node {} makes it and sees the whole key and the VRF seed \
+             while it does, so its trusted execution environment is trusted for this key{test}",
             self.id,
             self.log_leaves,
             self.threshold,
             self.participants.len(),
+            hex::encode(self.withdrawal_credentials),
             crate::admin::format_key(&self.dealer),
         )
     }
@@ -142,7 +162,7 @@ impl Config {
         if self.participants.index(&self.dealer).is_none() {
             return Err(Refusal::Dealer);
         }
-        if self.log_leaves > MAX_LOG_LEAVES {
+        if self.log_leaves > MAX_LOG_LEAVES || u32::from(self.vrf_depth) > vrf::DEPTH {
             return Err(Refusal::Leaves);
         }
         Ok(())
@@ -165,6 +185,8 @@ impl Write for Config {
         self.participants.write(buf);
         self.dealer.write(buf);
         self.log_leaves.write(buf);
+        buf.put_slice(&self.withdrawal_credentials);
+        self.vrf_depth.write(buf);
     }
 }
 
@@ -178,13 +200,15 @@ impl Read for Config {
             participants: Set::read_cfg(buf, &((1..=MAX_PARTICIPANTS.get() as usize).into(), ()))?,
             dealer: PublicKey::read(buf)?,
             log_leaves: u8::read(buf)?,
+            withdrawal_credentials: <[u8; 32]>::read(buf)?,
+            vrf_depth: u8::read(buf)?,
         })
     }
 }
 
 impl EncodeSize for Config {
     fn encode_size(&self) -> usize {
-        self.id.encode_size() + 1 + self.participants.encode_size() + PublicKey::SIZE + 1
+        self.id.encode_size() + 1 + self.participants.encode_size() + PublicKey::SIZE + 1 + 33
     }
 }
 
@@ -517,6 +541,9 @@ impl Ceremony {
             "participants": config.participants.iter().map(crate::admin::format_key).collect::<Vec<_>>(),
             "dealer": crate::admin::format_key(&config.dealer),
             "log_leaves": config.log_leaves,
+            "withdrawal_credentials": format!("0x{}", hex::encode(config.withdrawal_credentials)),
+            "vrf_depth": config.vrf_depth,
+            "vrf_root": self.manifest.as_ref().map(|manifest| format!("0x{}", hex::encode(manifest.vrf_root))),
             // By share index: who published its key, and who acknowledged its share.
             "recipients": self.recipients.iter().map(Option::is_some).collect::<Vec<_>>(),
             "manifest_digest": self.manifest.as_ref().map(|manifest| format!("0x{}", hex::encode(manifest.digest()))),

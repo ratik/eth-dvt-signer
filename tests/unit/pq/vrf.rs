@@ -24,6 +24,7 @@ fn the_tree_is_the_specs_whatever_part_of_it_is_kept() {
         assert_eq!(tree.root(), root, "cut {cut}");
         assert_eq!(tree.proof(&SEED, 2500).unwrap(), proof, "cut {cut}");
         assert!(tree.proof(&SEED, 4096).is_none());
+        assert_eq!(Tree::from_bytes(&tree.to_bytes()), Some(tree));
     }
     assert_eq!(secret(&SEED, 2500), proof[0]);
 }
@@ -43,6 +44,9 @@ fn a_proof_is_of_its_slot_and_its_secret() {
         }
     }
     assert!(!verify(&root, 0, &[]));
+    let bytes = tree.to_bytes();
+    assert!(Tree::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+    assert!(Tree::from_bytes(&[33, 16]).is_none());
     assert_ne!(Tree::build(&[8; 32], 8, 3, 2).root(), root);
 }
 

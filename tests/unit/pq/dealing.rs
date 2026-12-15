@@ -8,6 +8,7 @@ use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
 use rand::{SeedableRng as _, rngs::StdRng};
 
 const MESSAGE: xmss::Message = [0x42; xmss::MESSAGE_LEN];
+const SEED: vrf::Seed = [3; 32];
 
 /// A dealt 3-of-4 key of 128 leaves (two chunks of `cpk`), the keyholders' keys and the manifest.
 struct Package {
@@ -32,6 +33,7 @@ fn package(ceremony: &str) -> Package {
         3,
         members,
         &dealt.public,
+        [5; vrf::NODE_LEN],
     );
     Package {
         dealt,
@@ -47,10 +49,10 @@ fn every_keyholder_opens_its_share_and_a_quorum_signs() {
     let key = package.dealt.public.key;
     let mut shares = Vec::new();
     for (share, recipient) in package.dealt.shares.iter().zip(&package.keys) {
-        let sealed = seal(share, &package.manifest, recipient.public()).unwrap();
+        let sealed = seal(share, &SEED, &package.manifest, recipient.public()).unwrap();
         let sealed = Sealed::decode(sealed.encode()).unwrap();
-        let opened = open(&sealed, &package.manifest, share.index(), recipient).unwrap();
-        assert_eq!(opened.encode(), share.encode());
+        let (opened, seed) = open(&sealed, &package.manifest, share.index(), recipient).unwrap();
+        assert_eq!((opened.encode(), *seed), (share.encode(), SEED));
         shares.push(opened);
     }
 
@@ -79,11 +81,11 @@ fn every_keyholder_opens_its_share_and_a_quorum_signs() {
 fn a_share_opens_for_its_keyholder_under_its_manifest_only() {
     let package = package("pq-1");
     let share = &package.dealt.shares[1];
-    let sealed = seal(share, &package.manifest, package.keys[1].public()).unwrap();
+    let sealed = seal(share, &SEED, &package.manifest, package.keys[1].public()).unwrap();
 
     // Sealed to another keyholder's key, or opened as another keyholder.
     assert_eq!(
-        seal(share, &package.manifest, package.keys[2].public()).unwrap_err(),
+        seal(share, &SEED, &package.manifest, package.keys[2].public()).unwrap_err(),
         Error::Recipient
     );
     assert_eq!(

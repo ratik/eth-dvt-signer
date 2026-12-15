@@ -34,6 +34,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// A command missing from the committed state after this many blocks is submitted again.
 const RESUBMIT_BLOCKS: u64 = 8;
 
+// A few of these per block: boxing the ceremony would buy nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Message {
     /// A ceremony changed in the committed state.
     Ceremony(Ceremony),

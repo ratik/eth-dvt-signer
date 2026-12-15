@@ -36,6 +36,8 @@ fn the_network_installs_a_leanxmss_key_and_signs_with_it() {
             participants,
             dealer: cluster.keys[0].clone(),
             log_leaves: 7,
+            withdrawal_credentials: [0x01; 32],
+            vrf_depth: 10,
         };
         let start = state::Command::Start(config.clone());
 

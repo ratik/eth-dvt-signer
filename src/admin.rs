@@ -696,6 +696,16 @@ pub fn command(kind: &str, body: &serde_json::Value) -> Result<Command, String> 
                 identities(body, "participants")?,
                 parse_key(field(body, "dealer")?)?,
                 log_leaves,
+                crate::import::unhex_array(field(body, "withdrawal_credentials")?)
+                    .ok_or("withdrawal_credentials: 32 bytes of 0x-hex are required")?,
+                // A validator's VRF tree unless the request says otherwise (tests).
+                match &body["vrf_depth"] {
+                    serde_json::Value::Null => crate::pq::vrf::DEPTH as u8,
+                    depth => depth
+                        .as_u64()
+                        .and_then(|depth| u8::try_from(depth).ok())
+                        .ok_or("vrf_depth: a number below 256")?,
+                },
             );
             let start = crate::pq::state::Command::Start(config);
             Ok(Command::Pq(Box::new(start)))

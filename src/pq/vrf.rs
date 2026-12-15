@@ -121,6 +121,30 @@ impl Tree {
         Self { cut, levels }
     }
 
+    /// The file a node keeps: `depth | cut | the nodes cut levels above the leaves`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let depth = self.cut + self.levels.len() as u32 - 1;
+        let mut bytes = vec![depth as u8, self.cut as u8];
+        bytes.extend_from_slice(self.levels[0].as_flattened());
+        bytes
+    }
+
+    /// The tree of [`Self::to_bytes`]. `None` for other bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (&[depth, cut], nodes) = bytes.split_first_chunk::<2>()?;
+        let (depth, cut) = (u32::from(depth), u32::from(cut));
+        let (nodes, rest) = nodes.as_chunks::<NODE_LEN>();
+        let whole = cut <= depth && depth <= DEPTH && depth - cut <= DEPTH - CUT;
+        if !whole || !rest.is_empty() || nodes.len() != 1 << (depth - cut) {
+            return None;
+        }
+        let mut levels = vec![nodes.to_vec()];
+        for _ in cut..depth {
+            levels.push(above(&levels[levels.len() - 1]));
+        }
+        Some(Self { cut, levels })
+    }
+
     /// `compute_vrf_root`.
     pub fn root(&self) -> Node {
         self.levels[self.levels.len() - 1][0]

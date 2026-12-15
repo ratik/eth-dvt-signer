@@ -25,6 +25,8 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
         "participants": identities,
         "dealer": identities[2],
         "log_leaves": 7,
+        "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
+        "vrf_depth": 10,
     });
     let status = format!("/pq/status/{CEREMONY}");
 
@@ -87,6 +89,8 @@ fn a_node_with_a_policy_takes_a_share_only_from_an_attested_dealer() {
             "participants": identities,
             "dealer": identities[dealer],
             "log_leaves": 1,
+            "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
+            "vrf_depth": 10,
         });
         let (code, body) = network.approved(0, "pq-start", request);
         assert_eq!(code, 202, "{body}");
@@ -170,6 +174,8 @@ fn signing_while_a_leanxmss_key_is_made() {
                 "participants": identities,
                 "dealer": identities[DEALER],
                 "log_leaves": log_leaves,
+                "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
+                "vrf_depth": 10,
             });
             let (code, body) = network.approved(0, "pq-start", request);
             assert_eq!(code, 202, "{body}");

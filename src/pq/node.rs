@@ -7,6 +7,10 @@
 //! - A keyholder, once the manifest is committed, fetches the public file and `cpk` from a
 //!   [`Source`] and checks them against the manifest, opens and stores its share, and
 //!   acknowledges.
+//! - With each share the dealer sends the seed of the validator's VRF tree, whose root is in
+//!   the manifest. A keyholder builds the whole tree from the seed (minutes on every core but
+//!   one, for a tree of depth 32), acknowledges only if the root is the manifest's, and keeps
+//!   the seed with its share and the tree's upper levels.
 //! - A sealed dealer attests the manifest: its platform's evidence for its identity with the
 //!   manifest's digest as the nonce. A keyholder that has a policy ([`Trust`]) acknowledges only
 //!   a manifest whose dealer shows such evidence, of an image and a configuration the policy
@@ -24,6 +28,7 @@ use super::{
     state::{self, Ceremony, Command, Ready, Recipient, SignedManifest},
     threshold::{self, Dealing, Opening, Public, RECORD_LEN},
     tprf::Share,
+    vrf,
 };
 use crate::{
     attestation::{
@@ -273,6 +278,10 @@ impl<E: Storage + Spawner + Clock> Node<E> {
                     Ok::<_, commonware_runtime::Error>((dealing.finish(), first))
                 });
             let (dealt, first) = made.await??;
+            let mut seed = Zeroizing::new([0; 32]);
+            rng.fill_bytes(&mut seed[..]);
+            let tree = self.vrf_tree(&seed, config.vrf_depth).await?;
+            self.put(&name(id, "vrf"), tree.to_bytes()).await?;
             let first: &[u8; RECORD_LEN] = first[..].try_into().expect("one record");
             let first = dealt.public.proof(state::CHECK_LEAF, first);
             let first = first.expect("the key has the leaf");
@@ -283,9 +292,10 @@ impl<E: Storage + Spawner + Clock> Node<E> {
                     recipient: key.digest(),
                 })
                 .collect();
-            let manifest = Manifest::new(id.clone(), config.threshold, members, &dealt.public);
+            let (threshold, root) = (config.threshold, tree.root());
+            let manifest = Manifest::new(id.clone(), threshold, members, &dealt.public, root);
             for (share, recipient) in dealt.shares.iter().zip(recipients) {
-                let sealed = dealing::seal(share, &manifest, recipient)?;
+                let sealed = dealing::seal(share, &seed, &manifest, recipient)?;
                 let name = name(id, &format!("sealed.{}", share.index()));
                 self.put(&name, sealed.encode().to_vec()).await?;
             }
@@ -317,8 +327,17 @@ impl<E: Storage + Spawner + Clock> Node<E> {
             };
             let sealed = sealed.ok_or(Error::Missing("sealed share"))?;
             let sealed = Sealed::decode(Copying(&sealed)).map_err(|_| Error::Dealer("share"))?;
-            let share = dealing::open(&sealed, manifest, index, key)?;
-            let plaintext = Zeroizing::new(share.encode().to_vec());
+            let (share, seed) = dealing::open(&sealed, manifest, index, key)?;
+            // The VRF tree of the seed must be the manifest's. The dealer has its tree already.
+            let tree = match self.get(&name(id, "vrf"), None).await {
+                Some(bytes) => vrf::Tree::from_bytes(&bytes).ok_or(Error::Share)?,
+                None => self.vrf_tree(&seed, config.vrf_depth).await?,
+            };
+            if tree.root() != manifest.vrf_root {
+                return Err(Error::Dealer("VRF seed"));
+            }
+            self.put(&name(id, "vrf"), tree.to_bytes()).await?;
+            let plaintext = Zeroizing::new([&seed[..], &share.encode()].concat());
             let stored = match &self.cipher {
                 Some(cipher) => cipher.seal(&self.share_aad(id), &plaintext),
                 None => plaintext.to_vec(),
@@ -385,6 +404,21 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         drop(blob);
         // The public file last: a node that has it has the whole `cpk`.
         self.put(&name(id, "public"), bytes).await
+    }
+
+    /// The VRF tree of `seed`, built on a thread of its own and on every core but one.
+    async fn vrf_tree(&self, seed: &vrf::Seed, depth: u8) -> Result<vrf::Tree, Error> {
+        let (seed, depth) = (Zeroizing::new(*seed), u32::from(depth));
+        let built = self
+            .context
+            .child("vrf")
+            .dedicated()
+            .spawn(move |_| async move {
+                let threads = std::thread::available_parallelism().map_or(1, usize::from);
+                let threads = threads.saturating_sub(1).max(1);
+                vrf::Tree::build(&seed, depth, depth.min(vrf::CUT), threads)
+            });
+        Ok(built.await?)
     }
 
     /// With a policy: fetches the dealer's attestation of `manifest` from `source`, checks it
@@ -455,22 +489,39 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         self.keyholder_of(&ceremony.config.id, key).await
     }
 
+    /// The validator's VRF proof for `slot`, its RANDAO reveal, from this node's seed and tree
+    /// of the ceremony `id`. `None` if the node does not have them, or the tree not the slot.
+    pub async fn vrf_proof(&self, id: &CeremonyId, slot: u64) -> Option<Vec<vrf::Node>> {
+        let secrets = self.secrets(id).await.ok()??;
+        let seed: &vrf::Seed = secrets.first_chunk()?;
+        let tree = vrf::Tree::from_bytes(&self.get(&name(id, "vrf"), None).await?)?;
+        tree.proof(seed, slot)
+    }
+
+    /// What this node stored of the ceremony `id` in secret: the VRF seed, then its share.
+    async fn secrets(&self, id: &CeremonyId) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
+        let Some(stored) = self.get(&name(id, "share"), None).await else {
+            return Ok(None);
+        };
+        Ok(Some(match &self.cipher {
+            Some(cipher) => cipher
+                .open(&self.share_aad(id), &stored)
+                .ok_or(Error::Share)?,
+            None => Zeroizing::new(stored),
+        }))
+    }
+
     /// This node as a keyholder of `key`, dealt in the ceremony `id`. `None` if it has no share.
     async fn keyholder_of(
         &self,
         id: &CeremonyId,
         key: super::xmss::PublicKey,
     ) -> Result<Option<Keyholder<E::Blob>>, Error> {
-        let Some(stored) = self.get(&name(id, "share"), None).await else {
+        let Some(secrets) = self.secrets(id).await? else {
             return Ok(None);
         };
-        let plaintext = match &self.cipher {
-            Some(cipher) => cipher
-                .open(&self.share_aad(id), &stored)
-                .ok_or(Error::Share)?,
-            None => Zeroizing::new(stored),
-        };
-        let share = Share::decode(Copying(&plaintext)).map_err(|_| Error::Share)?;
+        let share = secrets.get(size_of::<vrf::Seed>()..).ok_or(Error::Share)?;
+        let share = Share::decode(Copying(share)).map_err(|_| Error::Share)?;
         let partition = format!("{}-openings", self.partition);
         Ok(Some(
             Keyholder::init(&self.context, &partition, key, share)

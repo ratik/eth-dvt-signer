@@ -23,6 +23,8 @@ pub(crate) fn ceremony() -> (Vec<PrivateKey>, Config) {
         participants: committee(&signers),
         dealer: signers[0].public_key(),
         log_leaves: 1,
+        withdrawal_credentials: [0x01; 32],
+        vrf_depth: 4,
     };
     (signers, config)
 }
@@ -48,7 +50,14 @@ pub(crate) fn commands(signers: &[PrivateKey], config: &Config) -> Vec<Command> 
             recipient: key.public().digest(),
         })
         .collect();
-    let manifest = Manifest::new(config.id.clone(), config.threshold, members, &dealt.public);
+    let root = vrf::Tree::build(&[9; 32], u32::from(config.vrf_depth), 0, 1).root();
+    let manifest = Manifest::new(
+        config.id.clone(),
+        config.threshold,
+        members,
+        &dealt.public,
+        root,
+    );
 
     let mut commands = vec![Command::Start(config.clone())];
     for (signer, key) in signers.iter().zip(&keys) {
@@ -151,6 +160,10 @@ fn a_start_needs_the_committee_a_supported_shape_and_a_dealer_among_it() {
     );
     assert_eq!(
         refused(|config| config.log_leaves = MAX_LOG_LEAVES + 1),
+        Err(Refusal::Leaves)
+    );
+    assert_eq!(
+        refused(|config| config.vrf_depth = 33),
         Err(Refusal::Leaves)
     );
     let others = crate::dkg::ceremony::tests::committee(&[signers[0].clone(), outsider()]);
@@ -370,6 +383,8 @@ fn the_start_is_drafted_from_its_request() {
         "participants": keys,
         "dealer": crate::admin::format_key(&config.dealer),
         "log_leaves": config.log_leaves,
+        "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
+        "vrf_depth": config.vrf_depth,
     });
     let command = crate::admin::command("pq-start", &request).unwrap();
     let expected = crate::types::Command::Pq(Box::new(Command::Start(config.clone())));
@@ -377,6 +392,23 @@ fn the_start_is_drafted_from_its_request() {
     assert_eq!(crate::admin::endpoint("pq-start"), Some("/pq/start"));
     let description = crate::admin::describe(&command);
     assert!(description.contains("approved.pq-1") && description.contains("3 of 4"));
+    // The approvers read the withdrawal credentials, and that this tree is not a validator's.
+    assert!(description.contains(&"01".repeat(32)) && description.contains("TEST ONLY"));
+
+    // Without a depth the tree is a validator's; the withdrawal credentials are required.
+    let mut whole = request.clone();
+    whole.as_object_mut().unwrap().remove("vrf_depth");
+    let command = crate::admin::command("pq-start", &whole).unwrap();
+    let crate::types::Command::Pq(start) = &command else {
+        unreachable!()
+    };
+    assert!(matches!(&**start, Command::Start(config) if config.vrf_depth == 32));
+    assert!(!crate::admin::describe(&command).contains("TEST ONLY"));
+    whole
+        .as_object_mut()
+        .unwrap()
+        .remove("withdrawal_credentials");
+    assert!(crate::admin::command("pq-start", &whole).is_err());
 
     let mut bad = request.clone();
     bad["log_leaves"] = serde_json::json!(256);

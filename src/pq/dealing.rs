@@ -14,7 +14,7 @@
 //! It cannot check that the share fits the key: that is trusted from the attested dealer, and
 //! tested by the first signature.
 
-use super::{threshold::Public, tprf::Share, xmss};
+use super::{threshold::Public, tprf::Share, vrf, xmss};
 use crate::dkg::CeremonyId;
 use aws_lc_rs::kem::{DecapsulationKey, EncapsulationKey, ML_KEM_768};
 use bytes::BufMut;
@@ -142,11 +142,20 @@ pub struct Manifest {
     pub log_leaves: u8,
     /// SHA-256 of the encoded public file.
     pub public: [u8; 32],
+    /// The root of the validator's VRF tree, of the seed every keyholder gets with its share.
+    pub vrf_root: vrf::Node,
 }
 
 impl Manifest {
-    pub fn new(ceremony: CeremonyId, threshold: u8, members: Vec<Member>, public: &Public) -> Self {
+    pub fn new(
+        ceremony: CeremonyId,
+        threshold: u8,
+        members: Vec<Member>,
+        public: &Public,
+        vrf_root: vrf::Node,
+    ) -> Self {
         Self {
+            vrf_root,
             ceremony,
             threshold,
             members,
@@ -183,6 +192,7 @@ impl Write for Manifest {
         buf.put_slice(&self.key.to_bytes());
         buf.put_u8(self.log_leaves);
         buf.put_slice(&self.public);
+        buf.put_slice(&self.vrf_root);
     }
 }
 
@@ -194,6 +204,7 @@ impl EncodeSize for Manifest {
             + xmss::PUBLIC_KEY_LEN
             + 1
             + 32
+            + vrf::NODE_LEN
     }
 }
 
@@ -224,6 +235,7 @@ impl Read for Manifest {
             key: xmss::PublicKey::from_bytes(&<[u8; xmss::PUBLIC_KEY_LEN]>::read(buf)?),
             log_leaves: u8::read(buf)?,
             public: <[u8; 32]>::read(buf)?,
+            vrf_root: vrf::Node::read(buf)?,
         })
     }
 }
@@ -279,9 +291,10 @@ fn binding(manifest: &Manifest, index: u8, kem_ciphertext: &[u8]) -> Vec<u8> {
     [INFO_DOMAIN, &manifest.digest(), &[index], kem_ciphertext].concat()
 }
 
-/// Seals `share` to the key of its keyholder, which `manifest` names.
+/// Seals `share` and the VRF seed to the key of the share's keyholder, which `manifest` names.
 pub fn seal(
     share: &Share,
+    seed: &vrf::Seed,
     manifest: &Manifest,
     recipient: &RecipientPublic,
 ) -> Result<Sealed, Error> {
@@ -296,7 +309,7 @@ pub fn seal(
     let (kem_ciphertext, secret) = kem.encapsulate().map_err(|_| Error::Encrypt)?;
     let binding = binding(manifest, index, kem_ciphertext.as_ref());
     let psk = PskBundle::new(secret.as_ref(), PSK_ID).map_err(|_| Error::Encrypt)?;
-    let plaintext = Zeroizing::new(share.encode().to_vec());
+    let plaintext = Zeroizing::new([&seed[..], &share.encode()].concat());
     let (encapsulated, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem>(
         &OpModeS::Psk(psk),
         &x25519,
@@ -312,13 +325,13 @@ pub fn seal(
     })
 }
 
-/// Opens the share of keyholder `index` of `manifest` with its `key`.
+/// Opens the share of keyholder `index` of `manifest`, and the VRF seed, with its `key`.
 pub fn open(
     sealed: &Sealed,
     manifest: &Manifest,
     index: u8,
     key: &RecipientKey,
-) -> Result<Share, Error> {
+) -> Result<(Share, Zeroizing<vrf::Seed>), Error> {
     let member = manifest.members.get(usize::from(index));
     if member.map(|member| member.recipient) != Some(key.public.digest()) {
         return Err(Error::Recipient);
@@ -342,13 +355,14 @@ pub fn open(
         )
         .map_err(|_| Error::Decrypt)?,
     );
-    let share =
-        Share::decode(commonware_codec::Copying(plaintext.as_slice())).map_err(|_| Error::Share)?;
+    let (seed, share) = plaintext.split_first_chunk().ok_or(Error::Share)?;
+    let seed = Zeroizing::new(*seed);
+    let share = Share::decode(commonware_codec::Copying(share)).map_err(|_| Error::Share)?;
     let shape = (manifest.members.len() as u8, manifest.threshold);
     if share.index() != index || share.shape() != shape {
         return Err(Error::Share);
     }
-    Ok(share)
+    Ok((share, seed))
 }
 
 #[cfg(test)]

@@ -108,6 +108,14 @@ fn the_committee_runs_a_ceremony_and_signs_with_the_key() {
             threshold::combine(&public, &record, 100, &randomizer, &MESSAGE, &openings).unwrap();
         assert!(xmss::verify(&key, &MESSAGE, &signature));
         assert!(nodes[3].record(&config.id, 128).await.is_none());
+
+        // Every node makes the validator's VRF proofs alone, under the manifest's root.
+        let root = ceremony.manifest().unwrap().vrf_root;
+        for node in &nodes {
+            let proof = node.vrf_proof(&config.id, 9).await.unwrap();
+            assert!(vrf::verify(&root, 9, &proof));
+            assert!(node.vrf_proof(&config.id, 16).await.is_none());
+        }
     });
 }
 

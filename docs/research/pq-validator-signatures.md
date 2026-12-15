@@ -433,7 +433,8 @@ keyholder gets a sealed share and acknowledges it.
 
      ```sh
      mpc-admin --nodes ... draft pq-start --output start.json --request \
-       '{"ceremony_id": "approved.pq-1", "participants": ["0x..", ..], "dealer": "0x..", "log_leaves": 18}'
+       '{"ceremony_id": "approved.pq-1", "participants": ["0x..", ..], "dealer": "0x..", "log_leaves": 18,
+        "withdrawal_credentials": "0x.."}'
      ```
 
      then `sign` and `submit`, as for every protected operation. The threshold is the
@@ -480,9 +481,17 @@ keyholder gets a sealed share and acknowledges it.
      levels from 16 above the leaves up (4.7 MB) and makes the lower part of a proof again from
      the seed. The root and a proof of a tree of depth 12 are the same bytes as the spec's
      functions give (`tests/fixtures/pq/vrf_reference.py`, standard library only).
-   - Not done: the ceremony does not use it yet. To add: the withdrawal credentials as an
-     approved parameter of the ceremony, `vrf_seed` in each sealed share, the VRF root in the
-     manifest.
+   - Done: the ceremony fixes what the preregistration binds. The withdrawal credentials are a
+     parameter of the start, which the approvers read and sign. The dealer draws `vrf_seed`,
+     builds the tree, puts its root in the manifest and seals the seed to each keyholder with
+     its share. Each keyholder builds the whole tree from the seed and acknowledges only if the
+     root is the manifest's (decided 2026-12-15: every node builds it; the dealer does not send
+     the tree). It keeps the seed with its share, sealed at rest, and the tree's upper levels;
+     `Node::vrf_proof` makes a slot's proof from them. For a tree of depth 32 that is about 16
+     minutes on the dealer and 16 on every other node, at the same time. The start may name a
+     smaller depth, for tests; the approvers' text then says TEST ONLY.
+   - Not checked by a test: a keyholder that gets a seed of another root. The sealed share is
+     bound to the manifest, so a test cannot swap the seed without the dealer's code.
    - Put off (decided 2026-12-15): the preregistration signature. See "After the
      preregistration format is fixed" in §6.4.
 
