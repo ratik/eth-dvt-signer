@@ -102,14 +102,18 @@ pub enum Message {
     },
     /// The outcome of an anchor record write (`anchor`).
     Anchored(Anchored),
-    /// Research (`pq`): this node is about to open a leaf of the leanXMSS leaf assignment
-    /// `sequence` in a new session, for the authorized duty `duty` (a validator key and a
-    /// signing root) if it is one's. `Ok` once this keyholder's own checks of the duty pass
-    /// (as for a partial) and its anchor record covers the duty and the assignment (at once
-    /// without an anchor).
+    /// Research (`pq`): this node is about to open `leaf` (the number of a leanXMSS key's
+    /// ceremony, and a leaf of the key) in a new session, for the authorized duty `duty` (a
+    /// validator key and a signing root) if it is one's. `Ok` once this keyholder's own checks
+    /// of the duty pass (as for a partial) and its anchor record covers the duty and the leaf
+    /// (at once without an anchor).
+    /// Research (`pq`): the node stops in good order: answered once this keyholder's anchor
+    /// record has taken back the leaves it reserved and did not open (`Keeper::close`).
+    #[cfg(feature = "pq")]
+    Stop { response: oneshot::Sender<()> },
     #[cfg(feature = "pq")]
     ReserveLeaf {
-        sequence: u64,
+        leaf: (u64, u32),
         duty: Option<(ValidatorKey, Root)>,
         response: oneshot::Sender<Result<(), LeafRefusal>>,
     },
@@ -205,6 +209,14 @@ pub struct AnchorStatus {
     pub marks: crate::anchor::Marks,
     /// The anchored marks read at start: no new duty at or below them.
     pub anchored: crate::anchor::Marks,
+    /// Research (`pq`): the leaf marks of this node's latest record, by the number of each
+    /// leanXMSS key's ceremony.
+    #[cfg(feature = "pq")]
+    pub leaves: std::collections::BTreeMap<u64, u32>,
+    /// Research (`pq`): each key's leaf mark in this node's record at its start: it opens no
+    /// leaf at or below it in a new session. `None`: the anchor did not answer at start.
+    #[cfg(feature = "pq")]
+    pub leaves_at_start: Option<std::collections::BTreeMap<u64, u32>>,
 }
 
 /// State of this node's share of a ceremony.
@@ -250,16 +262,25 @@ impl Client {
         &self.me
     }
 
+    /// Research (`pq`): [Message::Stop], answered.
+    #[cfg(feature = "pq")]
+    pub async fn stop(&self) {
+        let (response, receiver) = oneshot::channel();
+        if self.actor.send(Message::Stop { response }).is_ok() {
+            let _ = receiver.await;
+        }
+    }
+
     /// Research (`pq`): [Message::ReserveLeaf], answered.
     #[cfg(feature = "pq")]
     pub async fn reserve_leaf(
         &self,
-        sequence: u64,
+        leaf: (u64, u32),
         duty: Option<(ValidatorKey, Root)>,
     ) -> Result<(), LeafRefusal> {
         let (response, receiver) = oneshot::channel();
         let reserve = Message::ReserveLeaf {
-            sequence,
+            leaf,
             duty,
             response,
         };
@@ -519,6 +540,9 @@ pub struct Actor<
     /// This keyholder's anchor (`anchor`, docs/anchor.md), if configured: the records it writes
     /// ahead of partials, the anchored marks and the gate it signs under.
     anchor: Option<Keeper<Held>>,
+    /// Research (`pq`): who waits for this keyholder's last anchor record ([Message::Stop]).
+    #[cfg(feature = "pq")]
+    stopping: Option<oneshot::Sender<()>>,
     /// How often an idle keyholder writes a heartbeat record.
     anchor_heartbeat: std::time::Duration,
     /// This actor's own mailbox, for the anchor writer's outcomes.
@@ -643,6 +667,8 @@ impl<
                 .collect(),
             restart_floor,
             anchor: None,
+            #[cfg(feature = "pq")]
+            stopping: None,
             anchor_heartbeat: std::time::Duration::from_secs(600),
             mailbox_sender: None,
             registration_policy: None,
@@ -707,12 +733,21 @@ impl<
                 }
                 Message::Anchored(outcome) => self.on_anchored(outcome),
                 #[cfg(feature = "pq")]
+                Message::Stop { response } => {
+                    let job = self.anchor.as_mut().and_then(Keeper::close);
+                    self.stopping = Some(response);
+                    match job {
+                        Some(job) => self.spawn_anchor_write(job),
+                        None => self.stopped(),
+                    }
+                }
+                #[cfg(feature = "pq")]
                 Message::ReserveLeaf {
-                    sequence,
+                    leaf,
                     duty,
                     response,
-                } => match self.leaf_needs(sequence, duty) {
-                    Ok(needed) => self.give(Some(needed), Held::Leaf(response)),
+                } => match self.leaf_needs(leaf, duty) {
+                    Ok(needed) => self.give_leaf(needed, leaf, Held::Leaf(response)),
                     Err(refusal) => {
                         let _ = response.send(Err(refusal));
                     }
@@ -812,6 +847,13 @@ impl<
                                 .map(|head| head.record.marks)
                                 .unwrap_or_default(),
                             anchored: anchor.anchored(),
+                            #[cfg(feature = "pq")]
+                            leaves: anchor
+                                .head()
+                                .map(|head| head.record.leaves.clone())
+                                .unwrap_or_default(),
+                            #[cfg(feature = "pq")]
+                            leaves_at_start: anchor.leaves_at_start().cloned(),
                         }),
                     });
                 }
@@ -1437,13 +1479,13 @@ impl<
         }
     }
 
-    /// Research (`pq`): what this node's anchor record must cover before it opens a leaf of the
-    /// assignment `sequence` in a new session, or why it opens none: the checks of the duty as
-    /// for a partial, then the anchor's leaf marks.
+    /// Research (`pq`): the marks this node's anchor record must have, beside the leaf's,
+    /// before it opens `leaf` in a new session, or why it does not open it: the checks of the
+    /// duty as for a partial, then the anchor's leaf marks.
     #[cfg(feature = "pq")]
     fn leaf_needs(
         &self,
-        sequence: u64,
+        (key, leaf): (u64, u32),
         duty: Option<(ValidatorKey, Root)>,
     ) -> Result<crate::anchor::Marks, LeafRefusal> {
         let mut needed = crate::anchor::Marks::default();
@@ -1454,11 +1496,38 @@ impl<
             needed = keeper::needed(known.kind, known.period, known.source).unwrap_or_default();
         }
         let anchor = self.anchor.as_ref();
-        if let Some(why) = anchor.and_then(|anchor| anchor.leaf_refusal(sequence)) {
+        if let Some(why) = anchor.and_then(|anchor| anchor.leaf_refusal(key, leaf)) {
             return Err(LeafRefusal::Refused(why));
         }
-        needed.leaf = Some(sequence);
         Ok(needed)
+    }
+
+    /// Research (`pq`): answers [Message::Stop] once no anchor record is being written.
+    #[cfg(feature = "pq")]
+    fn stopped(&mut self) {
+        if !self.anchor.as_ref().is_some_and(Keeper::writing)
+            && let Some(response) = self.stopping.take()
+        {
+            let _ = response.send(());
+        }
+    }
+
+    /// Research (`pq`): [Self::give] for the answer to [Message::ReserveLeaf].
+    #[cfg(feature = "pq")]
+    fn give_leaf(&mut self, needed: crate::anchor::Marks, leaf: (u64, u32), held: Held) {
+        let Some(anchor) = &mut self.anchor else {
+            self.deliver(held);
+            return;
+        };
+        match anchor.step_leaf(needed, leaf, held) {
+            (keeper::Step::Give, Some(held)) => self.deliver(held),
+            (keeper::Step::Hold(job), _) => {
+                if let Some(job) = job {
+                    self.spawn_anchor_write(job);
+                }
+            }
+            (keeper::Step::Give, None) => unreachable!("a given reply is returned"),
+        }
     }
 
     /// What this keyholder checks itself before it signs an authorized duty, whatever key signs
@@ -1770,6 +1839,8 @@ impl<
                 }
             }
         }
+        #[cfg(feature = "pq")]
+        self.stopped();
     }
 
     fn park(&mut self, from: PublicKey, request: sign_wire::Request) {

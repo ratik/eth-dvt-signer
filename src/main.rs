@@ -903,6 +903,32 @@ fn main() {
             pq_channel,
         );
 
+        // On SIGTERM or SIGINT the keyholder's last anchor record takes back the leanXMSS
+        // leaves it reserved and did not open, so the next start passes over none (research,
+        // `pq`). A node that is killed keeps what it reserved.
+        #[cfg(feature = "pq")]
+        for kind in [
+            ::tokio::signal::unix::SignalKind::terminate(),
+            ::tokio::signal::unix::SignalKind::interrupt(),
+        ] {
+            let keyholder = node.dkg.clone();
+            ::tokio::spawn(async move {
+                let Ok(mut signal) = ::tokio::signal::unix::signal(kind) else {
+                    return;
+                };
+                signal.recv().await;
+                info!("stopping in good order");
+                let stopped = keyholder.stop();
+                if ::tokio::time::timeout(Duration::from_secs(5), stopped)
+                    .await
+                    .is_err()
+                {
+                    warn!("the anchor did not take the last record in time");
+                }
+                std::process::exit(0);
+            });
+        }
+
         let router = rpc::router(
             node.client,
             node.dkg,

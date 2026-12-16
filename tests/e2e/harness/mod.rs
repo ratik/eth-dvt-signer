@@ -499,6 +499,21 @@ impl TestNetwork {
         }
     }
 
+    /// Stop node `id` in good order (SIGTERM) and wait until it has exited.
+    #[cfg(feature = "pq")]
+    pub fn terminate_node(&self, id: usize) {
+        let pid = self.pid(id).expect("a running node").to_string();
+        let sent = Command::new("kill").args(["-TERM", &pid]).status();
+        assert!(
+            sent.is_ok_and(|status| status.success()),
+            "kill -TERM {pid}"
+        );
+        let mut nodes = self.nodes.lock().unwrap();
+        let mut child = nodes[id].child.take().expect("a running node");
+        let _ = child.wait();
+        nodes[id].stdin = None;
+    }
+
     /// Restart node `id` on its existing storage; returns once it serves HTTP.
     pub fn restart_node(&self, id: usize) {
         self.stop_node(id);

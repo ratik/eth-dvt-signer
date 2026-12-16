@@ -474,7 +474,6 @@ fn an_installed_key_gives_each_message_one_leaf_until_none_is_left() {
     );
     let first = Assigned {
         leaf: 1,
-        sequence: 0,
         duty: false,
     };
     assert_eq!(state.assigned(&config.id, &message(1)), Some(first));
@@ -491,4 +490,51 @@ fn an_installed_key_gives_each_message_one_leaf_until_none_is_left() {
         message: message(1),
     };
     assert_eq!(state.apply(&unknown, committee, 6), Err(Refusal::Unknown));
+}
+
+#[test]
+fn a_skip_passes_over_leaves_and_never_gives_one_back() {
+    let skip = |config: &Config, leaf| Command::Skip {
+        ceremony: config.id.clone(),
+        leaf,
+    };
+    let (mut state, signers, mut config, _) = applied(0);
+    // Sixteen leaves: the check of the key takes the first.
+    config.log_leaves = 4;
+    let committee = &config.participants;
+    let commands = commands(&signers, &config);
+    assert!(skip(&config, 5).is_protected() && !skip(&config, 5).is_start());
+    assert_eq!(
+        Command::decode(skip(&config, 5).encode()).unwrap(),
+        skip(&config, 5)
+    );
+    for command in &commands[..9] {
+        state.apply(command, committee, 1).unwrap();
+    }
+    assert_eq!(
+        state.apply(&skip(&config, 5), committee, 2),
+        Err(Refusal::NotInstalled)
+    );
+    state.apply(&commands[9], committee, 2).unwrap();
+
+    assert_eq!(
+        state.apply(&skip(&config, 5), committee, 3),
+        Ok(Progress::Skipped(5))
+    );
+    // Not back, and not past the key's last leaf.
+    assert_eq!(
+        state.apply(&skip(&config, 2), committee, 4),
+        Ok(Progress::Skipped(5))
+    );
+    let sign = Command::Sign {
+        ceremony: config.id.clone(),
+        message: [7; xmss::MESSAGE_LEN],
+    };
+    assert_eq!(state.apply(&sign, committee, 5), Ok(Progress::Assigned(5)));
+    assert_eq!(
+        state.apply(&skip(&config, 1_000), committee, 6),
+        Ok(Progress::Skipped(16))
+    );
+    let (_, leaves) = state.get(&config.id).unwrap().installed().unwrap();
+    assert_eq!(leaves.remaining(), 0);
 }

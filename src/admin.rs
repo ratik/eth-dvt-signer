@@ -429,6 +429,11 @@ pub fn endpoint(kind: &str) -> Option<&'static str> {
     if kind == "pq-sign" {
         return Some("/pq/sign");
     }
+    // Research (`pq`): pass over leaves of a leanXMSS key that the anchor refuses.
+    #[cfg(feature = "pq")]
+    if kind == "pq-skip" {
+        return Some("/pq/skip");
+    }
     KINDS
         .iter()
         .find(|(name, _)| *name == kind)
@@ -724,6 +729,18 @@ pub fn command(kind: &str, body: &serde_json::Value) -> Result<Command, String> 
                     .ok_or("signing_root: 32 bytes of 0x-hex are required")?,
             };
             Ok(Command::Pq(Box::new(sign)))
+        }
+        #[cfg(feature = "pq")]
+        "pq-skip" => {
+            let leaf = body["leaf"]
+                .as_u64()
+                .and_then(|leaf| u32::try_from(leaf).ok());
+            let skip = crate::pq::state::Command::Skip {
+                ceremony: CeremonyId::new(field(body, "ceremony_id")?.to_string())
+                    .map_err(|err| err.to_string())?,
+                leaf: leaf.ok_or("leaf: a leaf's number is required")?,
+            };
+            Ok(Command::Pq(Box::new(skip)))
         }
         other => Err(format!(
             "unknown operation {other} (reconfigure, reshare, activate, activate-batch, \
@@ -1090,6 +1107,10 @@ pub fn describe(command: &Command) -> String {
                 "sign the root 0x{} with the leanXMSS key of the ceremony {ceremony}: no rule of \
                  a validator's duties checks this signature, and it uses a leaf of the key",
                 hex::encode(&message[..32])
+            ),
+            crate::pq::state::Command::Skip { ceremony, leaf } => format!(
+                "pass over the leaves below {leaf} of the leanXMSS key of the ceremony \
+                 {ceremony}: they sign nothing, ever"
             ),
             other => format!("{other:?}"),
         },

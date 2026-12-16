@@ -194,6 +194,43 @@ What it means for us **[ours]**:
   10,000 for 5-of-7: 5 x 10^8 and 2.7 x 10^9 hashes for 2^18 leaves, minutes on one core. Estimate,
   not measured.
 
+### 2.4 EIP-8483 and PQ Orbit (read 2026-12-16)
+
+**EIP-8483, "Post-Quantum Material Registration"** (EIPs master, draft). Before the fork, the
+execution address of a validator's withdrawal credentials registers post-quantum material for
+its BLS key through a system contract.
+
+- The material of a validator is 72 bytes: a leanXMSS public key, then 36 bytes the EIP gives
+  no meaning, meant for the VRF root. Our ceremony makes both. The text still has the sizes of
+  before 2026-12-15 (36-byte key, 1,894-byte signature).
+- The contract takes a registration only with a proof of possession: a leanXMSS signature at
+  any leaf over `keccak256(POP_DOMAIN ++ chain_id (32 bytes, big endian) ++ validator's BLS
+  key ++ XMSS key)`, padded with zero bytes to the message length. `POP_DOMAIN` is
+  `keccak256("leanXMSS registration proof of possession v1")`.
+- Calldata: the BLS key (48), `pq_data` (72), a consolidation target BLS key (48), a sweep
+  threshold (2), the signature. The proof does not sign the last two.
+- So the bytes a registration signs are fixed today, which they are not for the
+  preregistration of the `pq` branch (§6.4). We can sign one now: the approvers approve its
+  root with `pq-sign`. Not built: a command that makes the root and the calldata from the
+  chain id, the BLS key and the ceremony.
+- Its leaf rule is ours: one signature at a leaf, the chain id in the message, and a key that
+  signed on a test network never used on mainnet.
+
+**PQ Orbit** (EIPs pull request 12904, in the tree as draft EIP-8558). The other path of the
+fork, beside PQ Gasper (EIP-8530, what the `pq` branch has).
+
+- No proof aggregation and no aggregation committees: validators broadcast single
+  attestations and the proposer groups them. A validator signs the four duties of §4.5 that we
+  have, and no aggregate.
+- Only an attesting set attests in an epoch: a core of the largest validators and an orbit
+  sampled from the rest. A validator outside the core attests about once in 98 epochs, so it
+  uses far fewer leaves than one attestation an epoch.
+- A signature is accepted at any leaf, with no leaf derived from the slot; the draft names the
+  signer's record of used leaves, written before a signature is released, as the main
+  protection. This is what §4.3 and the anchor do.
+- Preregistrations and exits are signed with the XMSS key for a system contract, as in the
+  `pq` branch. Their bytes are not in the draft.
+
 ## 3. Mode: per-key scheme, not a node mode
 
 Proposal: a signing scheme per validator key, not a separate PQ mode of the node.
@@ -364,54 +401,73 @@ Not built:
 
 Tests: the keyholder's rules and a coordinator against four keyholders with real files
 (`tests/unit/pq/signing.rs`: a silent keyholder, a wrong opening, the limit, a second
-randomizer at a leaf); the simulated network (`tests/pq.rs`); real processes with the
-approvers (`tests/e2e/pq.rs`).
+randomizer at a leaf; five of seven with two silent and with a wrong opening); the simulated
+network (`tests/pq.rs`); real processes with the approvers (`tests/e2e/pq.rs`).
 
-#### Leaves under the anchor (2026-12-15)
+#### Leaves under the anchor (2026-12-15, per key since 2026-12-16)
 
 A used leaf must never open for a second message or a second randomizer, whatever is put back:
 a keyholder's record of openings, a node's whole disk, or the state of the whole network. The
 WORM anchor (docs/anchor.md) is outside all of them, so the rule is written there.
 
-- The state numbers the leaf assignments of every key together, from 0, in the order consensus
-  makes them (`pq::state::Assigned::sequence`). The number goes back with the leaf counters when
-  the state is rolled back: the leaves a rollback makes free again are exactly the assignments
-  above the number the state went back to.
-- An anchor record has one mark more, `leaf`: the highest assignment whose leaf its writer may
-  open. Before a keyholder commits in a session that would open a leaf, its record covers the
-  assignment. A record that raises the mark raises it 64 further (`LEAF_RESERVE`), so one write
-  serves the next 64 assignments of the cluster.
-- At start a node reads the anchor as for the BLS marks. In a new session it opens no leaf
-  whose assignment is at or below the leaf mark of its own latest record (it may have opened
-  that leaf before its record of openings was lost), or at or below the anchored one, the
-  second highest of all nodes (the network may have, before its state was). A leaf it did open
-  it still gives again from its record of openings, with the same randomizer.
+- An anchor record has the leaf marks of its writer: for each leanXMSS key, by the number of
+  its ceremony, the highest leaf the writer may open. Before a keyholder commits in a session
+  that would open a leaf, its record covers the leaf. A record that raises a key's mark raises
+  it 64 further (`LEAF_RESERVE`), so one write serves the key's next 64 leaves. A record costs
+  12 bytes more for each key.
+- At start a node reads its own latest record. In a new session it opens no leaf of a key at
+  or below the key's mark there: it may have opened that leaf before its record of openings
+  or its state was put back. A leaf it did open it still gives again from its record of
+  openings, with the same randomizer.
+- The other nodes' marks are not a floor (they were until 2026-12-16; **[ours]**). A leaf that
+  signed was opened by at least t - f honest keyholders, and each of them is held by its own
+  record. The other honest keyholders are at most n - t, and with the f faulty ones that is
+  fewer than t: they cannot open the leaf for another message. A floor from the others' marks
+  added nothing to this, and it made every restart cost what the others had reserved.
+- A node's records carry its marks from one anchor generation to the next: an acknowledged
+  rollback (`mpc-admin anchor acknowledge`) gives no leaf back.
+- A node that stops in good order (SIGTERM or SIGINT) takes back what it reserved: its last
+  record has, for each key, the highest leaf it asked to open, and from then on it opens
+  none. After its restart it opens the key's next leaf. A node that is killed starts under
+  what it reserved.
 - There is no degraded mode for leaves. If the anchor does not answer a write, the keyholder
   opens what its last record covers and nothing above. If the anchor did not answer at start,
   it opens no leaf in a new session until it is restarted with the anchor reachable. The BLS
   partials keep their own rule (the restart floor).
 - A node also keeps in memory the leaves it opened since it started, so a record of openings
   put back under a running node does not open one again.
-- An acknowledged rollback (`mpc-admin anchor acknowledge`) carries the leaf mark as a floor,
-  with the other marks.
+- After a rollback of the state a key's counter is behind its marks, and its duties get
+  leaves that no keyholder opens. The approvers pass over them: `mpc-admin draft pq-skip`
+  with `ceremony_id` and `leaf`, the first leaf to give (`POST /pq/skip`, protected, since it
+  spends leaves). `GET /status` shows each key's mark at the node's start
+  (`anchor.leaves_at_start`), and `mpc-admin anchor check` each node's marks in its latest
+  record; the leaf to give is one above the highest of the nodes'.
+  `GET /pq/status/{ceremony_id}` shows the key's `next_leaf`.
+
+The first version (2026-12-15) had one mark for all keys: the number of the leaf assignment,
+counted over every key. With one key it was right. With two it was not, found on 2026-12-16
+before any run with two keys: after a rollback the duties of one key take the numbers up to
+the mark, and the other key's next duty then has a number above the mark and a leaf that was
+used. The marks are per key since.
 
 What it costs:
-- A keyholder that restarts opens none of the assignments between its last opening and its
-  mark: at most 64, counted over all keys. With one node restarting, the other three sign.
-  Two nodes of four restarting together miss those duties.
-- After an acknowledged rollback of the whole network the state gives out the old leaves
-  again, and every one of them is refused: the validators sign nothing until the assignments
-  pass the mark. Nothing moves the counters forward but duties. To do: an approved command
-  that sets a key's counter past the mark.
+- A keyholder that was killed opens none of a key's leaves between its last opening and its
+  mark: at most 64 for each key. The other three sign. Two nodes of four killed together miss
+  those duties, about 64 epochs of a validator's votes, unless the approvers pass the keys
+  over the marks. A stop in good order costs nothing.
+- The reserve is also how long a key signs while the anchor does not answer: 64 leaves.
 - A build with `pq` writes records of its own version (2): it does not share an anchor with a
   build without it.
 - A node without `--anchor` has none of this, as it has no anchor for BLS.
 
-Tests: the keeper's rules (`tests/unit/anchor.rs`); on real processes with a `file://` anchor,
-a leanXMSS vote is signed, the whole network is put back to before it, the approvers
-acknowledge, the state gives the same leaf to another duty, and no keyholder opens it; 64
-more duties take the assignments up to the mark, none signed, and then the key signs again
-(`tests/e2e/anchor.rs`, an_7).
+Tests: the keeper's rules, two keys with marks of their own, a stop in good order
+(`tests/unit/anchor.rs`); a node stopped in good order opens the next leaf after its restart
+and a killed one does not (`tests/e2e/anchor.rs`, an_8); the
+command (`tests/unit/pq/state.rs`); on real processes with a `file://` anchor, two leanXMSS
+validators vote, the whole network is put back to before the votes, the approvers
+acknowledge, the state gives the same leaves to other duties and no keyholder opens either
+key's; the approvers pass over the leaves, and both keys sign again (`tests/e2e/anchor.rs`,
+an_7).
 
 #### Finding the keyholder that sent a bad share
 
@@ -523,7 +579,7 @@ four duties of the table.
   itself, with the code that checks one before a BLS partial (2026-12-16): the duty's period
   against its own clock, its restart floor, the anchored marks of blocks and attestations, the
   registration policy in force. Its anchor record then covers the duty's slot or epochs and
-  the leaf's assignment in one write. A leaf it has opened it gives again without these checks:
+  the key's leaf in one write. A leaf it has opened it gives again without these checks:
   that is the same signature. A message the approvers approved (`pq-sign`) is not a duty and
   has only the leaf's check.
 - Refused for a leanXMSS key: every other duty kind (`not_a_lean_xmss_duty`).
@@ -549,7 +605,9 @@ is authorized by the rolled-back state and refused by every keyholder for the an
 and a block of the current slot is signed (`tests/e2e/anchor.rs`, an_7); a PTC vote and
 proposer preferences sign on a Gloas chain, preferences the policy refuses do not, and after
 a change of the policy the ones signed before are not given again (`tests/e2e/gloas.rs`,
-gl_6).
+gl_6); preferences authorized under one policy and not yet signed are asked again through a
+coordinator that is held back at that policy, and the keyholders that have the new one open
+no leaf (gl_7).
 
 ### 4.6 Lifecycle
 

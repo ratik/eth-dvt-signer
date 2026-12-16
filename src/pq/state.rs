@@ -7,6 +7,7 @@
 //!                ──> with all n, if every quorum's signature at the first leaf verifies: the
 //!                    key is installed, with its leaf counter
 //! approved Sign  ──> the message has the next leaf of the installed key
+//! approved Skip  ──> the key's leaves below one are passed over
 //! ```
 //!
 //! The check of the key: with its acknowledgment a keyholder gives its opening of one message at
@@ -381,11 +382,19 @@ pub enum Command {
         ceremony: CeremonyId,
         message: xmss::Message,
     },
+    /// Pass over the leaves of the ceremony's installed key below `leaf`: none of them signs.
+    /// For a key whose leaves the anchor refuses after a rollback of the state (`anchor`): its
+    /// keyholders open no leaf at or below their mark, and the state would give those out one
+    /// duty at a time. Protected: it spends leaves.
+    Skip {
+        ceremony: CeremonyId,
+        leaf: u32,
+    },
 }
 
 impl Command {
     pub fn is_protected(&self) -> bool {
-        matches!(self, Self::Start(_) | Self::Sign { .. })
+        matches!(self, Self::Start(_) | Self::Sign { .. } | Self::Skip { .. })
     }
 
     /// Whether the command starts its ceremony.
@@ -400,7 +409,7 @@ impl Command {
             Self::Recipient(recipient) => &recipient.ceremony,
             Self::Manifest(signed) => &signed.manifest.ceremony,
             Self::Ready(ready) => &ready.ceremony,
-            Self::Sign { ceremony, .. } => ceremony,
+            Self::Sign { ceremony, .. } | Self::Skip { ceremony, .. } => ceremony,
         }
     }
 }
@@ -437,6 +446,11 @@ impl Write for Command {
                 4u8.write(buf);
                 ceremony.write(buf);
                 buf.put_slice(message);
+            }
+            Self::Skip { ceremony, leaf } => {
+                5u8.write(buf);
+                ceremony.write(buf);
+                leaf.write(buf);
             }
         }
     }
@@ -492,6 +506,10 @@ impl Read for Command {
                 ceremony: CeremonyId::read(buf)?,
                 message: xmss::Message::read(buf)?,
             }),
+            5 => Ok(Self::Skip {
+                ceremony: CeremonyId::read(buf)?,
+                leaf: u32::read(buf)?,
+            }),
             tag => Err(CodecError::InvalidEnum(tag)),
         }
     }
@@ -512,6 +530,7 @@ impl EncodeSize for Command {
                 ready.ceremony.encode_size() + 32 + signed + openings_size(&ready.openings)
             }
             Self::Sign { ceremony, .. } => ceremony.encode_size() + xmss::MESSAGE_LEN,
+            Self::Skip { ceremony, .. } => ceremony.encode_size() + u32::SIZE,
         }
     }
 }
@@ -520,11 +539,6 @@ impl EncodeSize for Command {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Assigned {
     pub leaf: u32,
-    /// The number of this assignment among all of every key, from 0, in the order consensus
-    /// made them. It goes back with the leaf counters if the state is rolled back, so the mark
-    /// a keyholder writes to the anchor before it opens a leaf (`anchor::Marks::leaf`) names
-    /// every leaf that may be open.
-    pub sequence: u64,
     /// Whether a validator's duty has the leaf, authorized under slashing protection, and not
     /// a message the approvers approved: a keyholder then checks the duty as it checks one
     /// before a BLS partial.
@@ -547,6 +561,8 @@ pub enum Progress {
     Failed,
     /// The message has this leaf of the key.
     Assigned(u32),
+    /// The key's next leaf is this one.
+    Skipped(u32),
 }
 
 /// Why a command did nothing.
@@ -656,6 +672,7 @@ impl Ceremony {
             "installed": installed.is_some(),
             "public_key": installed.map(|(key, _)| format!("0x{}", hex::encode(key.to_bytes()))),
             "leaves_remaining": installed.map(|(_, leaves)| leaves.remaining()),
+            "next_leaf": installed.map(|(_, leaves)| leaves.next()),
         })
     }
 
@@ -961,6 +978,11 @@ impl State {
                 let assigned = Self::assign(&mut self.assigned, ceremony, message, false)?;
                 Ok(Progress::Assigned(assigned.leaf))
             }
+            Command::Skip { leaf, .. } => {
+                let leaves = ceremony.leaves.as_mut().ok_or(Refusal::NotInstalled)?;
+                leaves.skip_to(*leaf);
+                Ok(Progress::Skipped(leaves.next()))
+            }
         }
     }
 
@@ -977,13 +999,7 @@ impl State {
         }
         let leaves = ceremony.leaves.as_mut().ok_or(Refusal::NotInstalled)?;
         let leaf = leaves.take().ok_or(Refusal::Exhausted)?;
-        // Nothing is ever removed: the map's size is the number of assignments made.
-        let sequence = assigned.len() as u64;
-        let new = Assigned {
-            leaf,
-            sequence,
-            duty,
-        };
+        let new = Assigned { leaf, duty };
         assigned.insert(at, new);
         Ok(new)
     }

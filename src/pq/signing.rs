@@ -941,6 +941,10 @@ where
         while let Some(message) = self.mailbox.recv().await {
             match message {
                 Message::Step { from, id, step } => {
+                    if crate::hooks::no_partials() {
+                        debug!(peer = ?from, "test hook: not answering a signing step");
+                        continue;
+                    }
                     if let Some(answer) = self.answer(&from, id, step, &mut context).await {
                         self.reply(from, id, answer);
                     }
@@ -1003,11 +1007,7 @@ where
                 let Ok(Some((ceremony, Some(assigned)))) = committed else {
                     return Some(Answer::Refused(Refusal::NotAssigned));
                 };
-                let Assigned {
-                    leaf,
-                    sequence,
-                    duty,
-                } = assigned;
+                let Assigned { leaf, duty } = assigned;
                 let now = context.current();
                 let (session, at) = ((from, id), (leaf, &message));
                 let answer = self.holder.commit(session, &ceremony, at, now, context);
@@ -1022,7 +1022,8 @@ where
                         let root = message[..32].try_into().expect("32 bytes");
                         (crate::pq::state::validator_key(&key), root)
                     });
-                    let refusal = match keyholder.reserve_leaf(sequence, duty).await {
+                    let at = (ceremony.number, leaf);
+                    let refusal = match keyholder.reserve_leaf(at, duty).await {
                         Ok(()) => None,
                         Err(LeafRefusal::NotYet) => Some(Refusal::NotAssigned),
                         Err(LeafRefusal::Refused(why)) => {

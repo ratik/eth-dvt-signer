@@ -456,6 +456,7 @@ pub fn router(
         .route("/pq/start", post(pq_start))
         .route("/pq/status/{ceremony_id}", get(pq_status))
         .route("/pq/sign", post(pq_sign))
+        .route("/pq/skip", post(pq_skip))
         .route(
             "/pq/signature/{ceremony_id}/{signing_root}",
             get(pq_signature),
@@ -2206,13 +2207,13 @@ async fn set_registration_policy(
 // ---------------------------------------------------------------------------------------------
 // leanXMSS dealer ceremonies (research, `pq`; docs/research/pq-validator-signatures.md)
 
-/// `POST /pq/start`: start a leanXMSS dealer ceremony (protected: the body's `authorization`; the
-/// rest is `ceremony_id`, `participants`, `dealer` and `log_leaves`, as `mpc-admin draft pq-start`
-/// took them). The ceremony then runs by itself; `GET /pq/status/{ceremony_id}` shows it.
+/// A protected leanXMSS operation `kind` (`mpc-admin draft`): the body's `authorization`, and
+/// the rest as the draft took it, which is also the answer.
 #[cfg(feature = "pq")]
-async fn pq_start(
-    State(api): State<Api>,
+async fn pq_protected(
+    api: Api,
     body: Bytes,
+    kind: &str,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let mut body: serde_json::Value = json_body(&body, "request")?;
     let authorization = match body
@@ -2225,55 +2226,50 @@ async fn pq_start(
                 .map_err(|err| (StatusCode::BAD_REQUEST, format!("authorization: {err}")))?,
         ),
     };
-    let command = crate::admin::command("pq-start", &body)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-    let Command::Pq(start) = &command else {
-        unreachable!("the command of pq-start");
+    let command =
+        crate::admin::command(kind, &body).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    let Command::Pq(inner) = &command else {
+        unreachable!("a leanXMSS operation");
     };
-    let ceremony = start.ceremony().to_string();
     let endorsement = authorize(&api, &command, authorization).await?;
     api.client
-        .submit_pq(start.as_ref().clone(), Some(endorsement))
+        .submit_pq(inner.as_ref().clone(), Some(endorsement))
         .map_err(unavailable)?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "ceremony_id": ceremony })),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(body)))
 }
 
-/// `POST /pq/sign`: give `signing_root` a leaf of the installed key of `ceremony_id` (protected:
-/// the body's `authorization`; `mpc-admin draft pq-sign` takes the rest). The nodes sign when
+/// `POST /pq/start`: start a leanXMSS dealer ceremony (protected; `ceremony_id`, `participants`,
+/// `dealer` and `log_leaves`, as `mpc-admin draft pq-start` took them). The ceremony then runs
+/// by itself; `GET /pq/status/{ceremony_id}` shows it.
+#[cfg(feature = "pq")]
+async fn pq_start(
+    State(api): State<Api>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    pq_protected(api, body, "pq-start").await
+}
+
+/// `POST /pq/sign`: give `signing_root` a leaf of the installed key of `ceremony_id`
+/// (protected; `mpc-admin draft pq-sign`). The nodes sign when
 /// `GET /pq/signature/{ceremony_id}/{signing_root}` asks one of them.
 #[cfg(feature = "pq")]
 async fn pq_sign(
     State(api): State<Api>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let mut body: serde_json::Value = json_body(&body, "request")?;
-    let authorization = match body
-        .as_object_mut()
-        .and_then(|object| object.remove("authorization"))
-    {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(
-            serde_json::from_value::<AuthorizationJson>(value)
-                .map_err(|err| (StatusCode::BAD_REQUEST, format!("authorization: {err}")))?,
-        ),
-    };
-    let command = crate::admin::command("pq-sign", &body)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-    let Command::Pq(sign) = &command else {
-        unreachable!("the command of pq-sign");
-    };
-    let ceremony = sign.ceremony().to_string();
-    let endorsement = authorize(&api, &command, authorization).await?;
-    api.client
-        .submit_pq(sign.as_ref().clone(), Some(endorsement))
-        .map_err(unavailable)?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "ceremony_id": ceremony, "signing_root": body["signing_root"] })),
-    ))
+    pq_protected(api, body, "pq-sign").await
+}
+
+/// `POST /pq/skip`: pass over the leaves below `leaf` of the installed key of `ceremony_id`
+/// (protected; `mpc-admin draft pq-skip`): for a key whose next leaves the anchor refuses after
+/// a rollback. `GET /status` shows each key's leaf mark at the node's start, by the number of
+/// its ceremony; the leaf to give is one above it.
+#[cfg(feature = "pq")]
+async fn pq_skip(
+    State(api): State<Api>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    pq_protected(api, body, "pq-skip").await
 }
 
 /// `GET /pq/signature/{ceremony_id}/{signing_root}`: the leanXMSS signature of an approved

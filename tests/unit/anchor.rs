@@ -23,8 +23,6 @@ fn marks(block_slot: u64, source: u64, target: u64) -> Marks {
         block_slot: Some(block_slot),
         source: Some(source),
         target: Some(target),
-        #[cfg(feature = "pq")]
-        leaf: None,
     }
 }
 
@@ -52,6 +50,8 @@ fn record(
             digest: digest_of(height, fork),
             marks,
             written_at: 1_700_000_000_000,
+            #[cfg(feature = "pq")]
+            leaves: Default::default(),
         },
     )
 }
@@ -96,8 +96,6 @@ fn marks_cover_and_combine() {
             block_slot: None,
             source: Some(6),
             target: Some(1),
-            #[cfg(feature = "pq")]
-            leaf: None,
         }),
         marks(10, 6, 5)
     );
@@ -352,52 +350,109 @@ mod keeper_tests {
         );
     }
 
-    /// (Research, `pq`.) A keyholder opens a leaf in a new session only if the leaf's assignment
-    /// is above every leaf mark the anchor had when the node started (its own record's, and the
-    /// second highest of all), and under a record it has written since. A record that raises
-    /// the mark raises it with room to spare.
+    /// (Research, `pq`.) A keyholder opens a leaf of a key in a new session only if it is above
+    /// the key's leaf mark in its own record when the node started, and under a record it has
+    /// written since. A record that raises
+    /// a key's mark raises it with room to spare. Each key has its own marks.
     #[cfg(feature = "pq")]
     #[test]
-    fn a_leaf_is_opened_only_above_the_marks_at_start_and_under_a_written_record() {
-        let leaf = |leaf| Marks {
-            leaf: Some(leaf),
-            ..Marks::default()
+    fn a_leaf_is_opened_only_above_its_keys_marks_at_start_and_under_a_written_record() {
+        use crate::anchor::record::Leaves;
+        // Key 0: marks 120, 130 and 140 on three nodes. Key 1: one node only.
+        let m = Marks::default();
+        let with = |writer: u64, leaves: &[(u64, u32)]| {
+            let mut record = record(&key(writer), 0, None, 150, 0, m).record;
+            record.leaves = leaves.iter().copied().collect();
+            SignedRecord::sign(&key(writer), record)
         };
-        let records = view(&[(160, 0, leaf(120)), (155, 0, leaf(100)), (150, 0, leaf(40))]);
-        let own = record(&key(1), 0, None, 150, 0, leaf(150));
-        let mut anchor = keeper(Some((records, Some(own), true)));
-        assert_eq!(anchor.anchored().leaf, Some(100));
-        for sequence in [0, 100, 101, 150] {
-            assert!(anchor.leaf_refusal(sequence).is_some(), "{sequence}");
+        let records = vec![
+            with(1, &[(0, 120), (1, 9)]),
+            with(2, &[(0, 130)]),
+            with(3, &[(0, 140)]),
+        ];
+        // The other nodes' marks are not this node's floor: its own record's are.
+        let view = View::new(0, records.clone());
+        // This node is writer 1: its own marks are 120 for key 0 and 9 for key 1.
+        let mut anchor = keeper(Some((view, Some(records[0].clone()), true)));
+        for (key, leaf) in [(0, 0), (0, 100), (0, 120), (1, 9)] {
+            assert!(anchor.leaf_refusal(key, leaf).is_some(), "{key} {leaf}");
         }
-        assert_eq!(anchor.leaf_refusal(151), None);
+        for (key, leaf) in [(0, 121), (1, 10), (2, 0)] {
+            assert_eq!(anchor.leaf_refusal(key, leaf), None, "{key} {leaf}");
+        }
 
-        // The first assignment above them: a record up to it and LEAF_RESERVE more.
-        let (Step::Hold(Some(job)), None) = anchor.step(Some(leaf(151)), 1) else {
+        // The first leaf above them: a record up to it and LEAF_RESERVE more, the other marks
+        // as they were.
+        let (Step::Hold(Some(job)), None) = anchor.step_leaf(m, (0, 121), 1) else {
             panic!("a write")
         };
-        assert_eq!(job.marks.leaf, Some(151 + keeper::LEAF_RESERVE));
+        let covered = 121 + keeper::LEAF_RESERVE;
+        assert_eq!(job.leaves, Leaves::from([(0, covered), (1, 9)]));
+        // A leaf of another key waits for the write in flight, and then needs its own.
+        assert_eq!(anchor.step_leaf(m, (1, 10), 2), (Step::Hold(None), None));
         let store = AnchorStore::in_memory(&cluster());
         let written = block_on(keeper::write(&store, &key(1), cluster(), 0, job, at(0)));
-        assert_eq!(anchor.written(written.unwrap()), (vec![1], None));
-        let covered = 151 + keeper::LEAF_RESERVE;
-        assert_eq!(anchor.step(Some(leaf(covered)), 2), (Step::Give, Some(2)));
+        let (given, next) = anchor.written(written.unwrap());
+        assert_eq!(given, vec![1]);
+        let next = next.expect("a second write");
+        assert_eq!(
+            next.leaves,
+            Leaves::from([(0, covered), (1, 10 + keeper::LEAF_RESERVE)])
+        );
+        assert_eq!(anchor.step_leaf(m, (0, covered), 3), (Step::Give, Some(3)));
 
         // The anchor stops answering: what the record covers is opened, nothing beyond it.
-        let (Step::Hold(Some(_)), None) = anchor.step(Some(leaf(covered + 1)), 3) else {
-            panic!("a write")
-        };
-        assert_eq!(anchor.failed(at(1), None), vec![3]);
-        assert_eq!(anchor.leaf_refusal(covered), None);
-        assert!(anchor.leaf_refusal(covered + 1).is_some());
+        assert_eq!(anchor.failed(at(1), None), vec![2]);
+        assert_eq!(anchor.leaf_refusal(0, covered), None);
+        assert!(anchor.leaf_refusal(0, covered + 1).is_some());
+        assert!(anchor.leaf_refusal(1, 10).is_some());
 
         // No answer at start: what this node opened before is not known. A chain that the
         // records do not confirm: nothing. A new anchor: everything.
-        assert!(keeper(None).leaf_refusal(1_000_000).is_some());
-        let unconfirmed = keeper(Some((View::default(), None, false)));
-        assert!(unconfirmed.leaf_refusal(0).is_some());
+        assert!(keeper(None).leaf_refusal(0, 1_000_000).is_some());
+    }
+
+    /// (Research, `pq`.) A node that stops in good order takes back what it reserved: its last
+    /// record has each key's highest leaf it asked to open, and the next process opens the
+    /// leaf after it. A node that is killed starts under what it reserved.
+    #[cfg(feature = "pq")]
+    #[test]
+    fn a_node_that_stops_in_good_order_takes_back_the_leaves_it_reserved() {
+        use crate::anchor::record::Leaves;
+        let m = Marks::default();
+        let store = AnchorStore::in_memory(&cluster());
+        let write = |job: Job| block_on(keeper::write(&store, &key(1), cluster(), 0, job, at(0)));
+        let mut anchor = keeper(Some((View::default(), None, true)));
+        assert_eq!(anchor.close(), None, "nothing reserved");
+        let mut anchor = keeper(Some((View::default(), None, true)));
+        let (Step::Hold(Some(job)), None) = anchor.step_leaf(m, (0, 7), 1) else {
+            panic!("a write")
+        };
+        let reserved = write(job).unwrap();
         assert_eq!(
-            keeper(Some((View::default(), None, true))).leaf_refusal(0),
+            reserved.record.leaves,
+            Leaves::from([(0, 7 + keeper::LEAF_RESERVE)])
+        );
+        anchor.written(reserved.clone());
+        assert_eq!(anchor.step_leaf(m, (0, 9), 2), (Step::Give, Some(2)));
+
+        // Killed here, the next process opens nothing of the key up to the reserve.
+        let killed = keeper(Some((View::default(), Some(reserved), true)));
+        assert!(killed.leaf_refusal(0, 7 + keeper::LEAF_RESERVE).is_some());
+
+        // Stopped in good order: the last record has leaf 9, and no leaf opens after.
+        let job = anchor.close().expect("a last record");
+        assert!(anchor.leaf_refusal(0, 10).is_some());
+        let last = write(job).unwrap();
+        assert_eq!(last.record.leaves, Leaves::from([(0, 9)]));
+        assert_eq!(anchor.written(last.clone()), (vec![], None));
+        let next = keeper(Some((View::default(), Some(last), true)));
+        assert!(next.leaf_refusal(0, 9).is_some());
+        assert_eq!(next.leaf_refusal(0, 10), None);
+        let unconfirmed = keeper(Some((View::default(), None, false)));
+        assert!(unconfirmed.leaf_refusal(0, 0).is_some());
+        assert_eq!(
+            keeper(Some((View::default(), None, true))).leaf_refusal(0, 0),
             None
         );
     }
@@ -460,8 +515,6 @@ mod keeper_tests {
                 block_slot: None,
                 source: Some(3),
                 target: Some(4),
-                #[cfg(feature = "pq")]
-                leaf: None,
             }
         );
         let record = block_on(keeper::write(
@@ -553,6 +606,10 @@ mod keeper_tests {
                 head,
                 refresh,
                 attempt: None,
+                #[cfg(feature = "pq")]
+                leaves: Default::default(),
+                #[cfg(feature = "pq")]
+                lower: false,
             };
             let first = keeper::write(&store, &key(1), cluster(), 0, job(None, false), at(0))
                 .await
@@ -602,6 +659,10 @@ mod lost_write_tests {
             head,
             refresh,
             attempt,
+            #[cfg(feature = "pq")]
+            leaves: Default::default(),
+            #[cfg(feature = "pq")]
+            lower: false,
         }
     }
 

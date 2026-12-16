@@ -3455,7 +3455,7 @@ fn a_pq_ceremony_survives_restart() {
             .await
             .unwrap();
         let assigned = store.pq_assigned(&config.id, &message).unwrap();
-        assert_eq!((assigned.leaf, assigned.sequence), (1, 0));
+        assert_eq!((assigned.leaf, assigned.duty), (1, false));
         let (_, leaves) = store.pq_ceremony(&config.id).unwrap().installed().unwrap();
         assert_eq!(leaves.remaining(), 0);
     });

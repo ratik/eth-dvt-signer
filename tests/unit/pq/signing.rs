@@ -7,7 +7,7 @@ use crate::pq::{
     state::{self, Command, Progress, State},
 };
 use commonware_codec::DecodeExt as _;
-use commonware_runtime::{Runner as _, deterministic};
+use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use rand::{SeedableRng as _, rngs::StdRng};
 
 const MESSAGE: xmss::Message = [0x42; xmss::MESSAGE_LEN];
@@ -24,7 +24,32 @@ struct Cluster {
 
 impl Cluster {
     async fn new(context: &deterministic::Context) -> Self {
-        let (mut nodes, mut config) = nodes(context, None);
+        let (nodes, config) = nodes(context, None);
+        Self::of(nodes, config).await
+    }
+
+    /// The keyholders of an installed 5-of-7 key of eight leaves.
+    async fn five_of_seven(context: &deterministic::Context) -> Self {
+        use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+        use commonware_utils::TryCollect as _;
+        let mut signers: Vec<_> = (0..7).map(PrivateKey::from_seed).collect();
+        signers.sort_by_key(|signer| signer.public_key());
+        let (_, mut config) = state::tests::ceremony();
+        config.threshold = 5;
+        let keys = signers.iter().map(|signer| signer.public_key());
+        config.participants = keys.try_collect().unwrap();
+        config.dealer = signers[0].public_key();
+        let node = |(index, signer)| {
+            let context = context.child("seven").with_attribute("index", index);
+            crate::pq::node::Node::new(context, format!("seven{index}-pq"), signer, None)
+        };
+        Self::of(signers.into_iter().enumerate().map(node).collect(), config).await
+    }
+
+    async fn of(
+        mut nodes: Vec<crate::pq::node::Node<deterministic::Context>>,
+        mut config: state::Config,
+    ) -> Self {
         config.log_leaves = 3;
         let mut state = State::default();
         run(&mut state, &mut nodes, &config).await;
@@ -231,6 +256,61 @@ fn a_wrong_opening_is_passed_by_while_another_quorum_answers() {
             panic!("signed with a wrong opening");
         };
         assert_eq!((step, got), ("gave openings that combine", 3));
+    });
+}
+
+/// Five of seven: each keyholder gives its openings for the 15 quorums it is in, and the
+/// coordinator combines one of the 21 whose keyholders all answered.
+#[test]
+fn five_of_seven_sign_with_two_silent_and_past_a_wrong_opening() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut cluster = Cluster::five_of_seven(&context).await;
+        let key = cluster.ceremony().installed().unwrap().0;
+        let message = |byte| [byte; xmss::MESSAGE_LEN];
+        let mut sessions = 0;
+        let mut sign =
+            async |cluster: &mut Cluster, byte, behave: fn(usize, Answer) -> Option<Answer>| {
+                sessions += 1;
+                cluster.assign(message(byte));
+                cluster
+                    .sign(&context, sessions, message(byte), behave)
+                    .await
+            };
+
+        let all = sign(&mut cluster, 1, |_, answer| {
+            if let Answer::Opened { openings, .. } = &answer {
+                assert_eq!(openings.len(), 15);
+            }
+            Some(answer)
+        });
+        assert!(xmss::verify(&key, &message(1), &all.await.unwrap()));
+
+        // Two are silent: the other five are one quorum.
+        let five = sign(&mut cluster, 2, |index, answer| {
+            (index > 1).then_some(answer)
+        });
+        assert!(xmss::verify(&key, &message(2), &five.await.unwrap()));
+
+        // One of seven gives wrong openings: a quorum without it signs.
+        let wrong = sign(&mut cluster, 3, |index, mut answer| {
+            if let (2, Answer::Opened { openings, .. }) = (index, &mut answer) {
+                openings.iter_mut().for_each(|opening| opening[0][0] ^= 1);
+            }
+            Some(answer)
+        });
+        assert!(xmss::verify(&key, &message(3), &wrong.await.unwrap()));
+
+        // Three are silent: four are not enough.
+        let four = sign(&mut cluster, 4, |index, answer| {
+            (index > 2).then_some(answer)
+        });
+        let Err(SignError::Incomplete {
+            step, got, needed, ..
+        }) = four.await
+        else {
+            panic!("signed with four keyholders");
+        };
+        assert_eq!((step, got, needed), ("committed", 4, 5));
     });
 }
 

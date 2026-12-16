@@ -369,8 +369,6 @@ fn an_4_a_forged_record_of_one_node_is_ignored() {
                 block_slot: Some(u64::MAX / 2),
                 source: Some(u64::MAX / 2),
                 target: Some(u64::MAX / 2),
-                #[cfg(feature = "pq")]
-                leaf: None,
             },
             ..head.record.clone()
         },
@@ -512,25 +510,31 @@ fn an_6_an_acknowledged_rollback_resumes_under_the_anchored_marks() {
     let _ = std::fs::remove_dir_all(&files);
 }
 
-/// (Research, `pq`.) A leanXMSS validator signs under the anchor: each keyholder writes the
-/// assignment's number to its record before it opens the leaf. After a whole-network rollback
-/// that the approvers acknowledge, the state gives the same leaf to another duty, and the
-/// keyholders refuse to open it: the acknowledged leaf mark is at or above its assignment.
-/// Once the assignments pass the mark the key signs again, under the anchored marks of blocks
-/// and attestations, which each keyholder checks itself.
+/// (Research, `pq`.) Two leanXMSS validators sign under the anchor: each keyholder writes the
+/// key's leaf mark to its record before it opens a leaf. After a whole-network rollback that
+/// the approvers acknowledge, the state gives the same leaves to other duties, and the
+/// keyholders open neither key's: each key has its own mark, at or above its leaf. The
+/// approvers pass over the leaves up to the marks (`pq-skip`), and the keys sign again, under
+/// the anchored marks of blocks and attestations, which each keyholder checks itself.
 #[cfg(feature = "pq")]
 #[test]
 fn an_7_a_rolled_back_network_opens_no_leaf_a_second_time() {
-    const CEREMONY: &str = "approved.pq-anchor";
+    const CEREMONIES: [&str; 2] = ["approved.pq-anchor-a", "approved.pq-anchor-b"];
     let dir = anchor_dir("an7");
     let files = anchor_dir("an7-files");
     std::fs::create_dir_all(&files).unwrap();
     let (network, _) = start(&dir, Vec::new());
     let cluster = format!("0x{}", cluster(&network));
-    // 128 leaves: more than a record reserves.
-    let (key, public) = crate::pq::install(&network, CEREMONY, 7);
-    crate::eth2::activate_everywhere(&network, 0, &key);
-    let status = format!("/pq/status/{CEREMONY}");
+    // 128 leaves each: more than a record reserves.
+    let keys = CEREMONIES.map(|ceremony| crate::pq::install(&network, ceremony, 7));
+    for (key, _) in &keys {
+        crate::eth2::activate_everywhere(&network, 0, key);
+    }
+    let status =
+        |node: usize, ceremony: &str| network.get(node, &format!("/pq/status/{ceremony}")).1;
+    let numbers = CEREMONIES.map(|ceremony| status(0, ceremony)["number"].to_string());
+    let next_leaf =
+        |node: usize| CEREMONIES.map(|ceremony| status(node, ceremony)["next_leaf"].clone());
 
     for node in network.all() {
         network.stop_node(node);
@@ -541,24 +545,32 @@ fn an_7_a_rolled_back_network_opens_no_leaf_a_second_time() {
     }
     network.wait_for_ready(&network.all());
     wait_state(&network, &network.all(), "confirmed");
-    // A vote at the key's first free leaf, the first assignment of all.
+    // Each key votes, at its first free leaf.
     let target = next_epoch(&network);
-    let (code, answer) = sign(&network, 1, &key, &attestation(target - 1, target, 1));
-    assert_eq!(code, 200, "{answer}");
-    assert_eq!(network.get(1, &status).1["leaves_remaining"], 126);
-    // The records of the keyholders that opened it have the leaf mark, with room to spare.
-    let reserve = eth_dvt_signer::anchor::keeper::LEAF_RESERVE;
-    let marked = |node: usize| anchor_of(&network, node)["marks"]["leaf"] == json!(reserve);
-    network.wait_until("three keyholders' records have the leaf mark", || {
-        network
-            .all()
-            .into_iter()
-            .filter(|node| marked(*node))
-            .count()
-            >= 3
+    for (key, _) in &keys {
+        let (code, answer) = sign(&network, 1, key, &attestation(target - 1, target, 1));
+        assert_eq!(code, 200, "{answer}");
+    }
+    assert_eq!(next_leaf(1), [json!(2), json!(2)]);
+    // The records of the keyholders that opened them have each key's mark, with room to spare.
+    let mark = json!(1 + eth_dvt_signer::anchor::keeper::LEAF_RESERVE);
+    // Whether three keyholders or more have the mark of each key in `field` of their status.
+    let marked = |field: &str| {
+        let nodes = network.all().into_iter();
+        let anchors: Vec<Value> = nodes.map(|node| anchor_of(&network, node)).collect();
+        let holders = |number: &String| {
+            anchors
+                .iter()
+                .filter(|anchor| anchor[field][number] == mark)
+                .count()
+        };
+        numbers.iter().all(|number| holders(number) >= 3)
+    };
+    network.wait_until("three keyholders' records have each key's mark", || {
+        marked("leaves")
     });
 
-    // The whole network goes back to before the vote, and the approvers acknowledge it.
+    // The whole network goes back to before the votes, and the approvers acknowledge it.
     for node in network.all() {
         network.stop_node(node);
         network.restore(node, &format!("before-{node}"));
@@ -571,45 +583,65 @@ fn an_7_a_rolled_back_network_opens_no_leaf_a_second_time() {
         assert_eq!(status.code(), Some(77), "node {node}: {status:?}");
     }
     let signed_by = acknowledge(&dir, &files, &cluster);
+    // The operator's check of the anchor shows each node's leaf marks.
+    let location = format!("file://{}", dir.display());
+    let approvers = files.join("approvers.json").display().to_string();
+    let checked = admin(&[
+        "anchor",
+        "check",
+        "--anchor",
+        &location,
+        "--cluster",
+        &cluster,
+        "--approvers",
+        &approvers,
+    ]);
+    let shown = format!("{}: {mark}, {}: {mark}", numbers[0], numbers[1]);
+    assert!(checked.contains(&shown), "{checked}");
     for node in network.all() {
         network.restart_node_with_args(node, &["--anchor-acknowledgment", &signed_by]);
     }
     network.wait_for_ready(&network.all());
     wait_state(&network, &network.all(), "confirmed");
-    for node in network.all() {
-        let anchor = anchor_of(&network, node);
-        assert_eq!(anchor["anchored"]["leaf"], json!(reserve), "{anchor}");
-    }
-    assert_eq!(network.get(1, &status).1["leaves_remaining"], 127);
+    // Each keyholder that opened the leaves starts under its own marks: enough of them that
+    // the others cannot open one.
+    assert!(marked("leaves_at_start"));
+    assert_eq!(next_leaf(1), [json!(1), json!(1)]);
 
-    // A block: the rolled-back state gives it the leaf of the vote. No keyholder opens it.
-    let (code, answer) = sign(&network, 2, &key, &block(slot(), 2));
-    assert_eq!(code, 503, "a second message at a used leaf: {answer}");
-    assert_eq!(network.get(2, &status).1["leaves_remaining"], 126);
+    // Blocks: the rolled-back state gives each the leaf of its key's vote. No keyholder opens
+    // one, however many duties the other key had since.
     let refused = |pattern: &str| -> usize {
         let nodes = network.all().into_iter();
         nodes.map(|node| network.count(node, pattern)).sum()
     };
+    let old = slot() - 100;
+    for (key, at) in [(&keys[0].0, 0), (&keys[0].0, 1), (&keys[1].0, 0)] {
+        let (code, answer) = sign(&network, 2, key, &block(old + at, 2));
+        assert_eq!(code, 503, "a second message at a used leaf: {answer}");
+    }
     assert!(
-        refused("not opening the leaf") >= 2,
-        "refused for the leaf mark"
+        refused("not opening the leaf") >= 6,
+        "refused for the leaf marks"
     );
+    assert_eq!(next_leaf(2), [json!(3), json!(2)]);
 
-    // The assignments up to the mark are lost: duties take them, and none is signed.
-    let old = slot() - 10_000;
-    let lost: Vec<Value> = (0..reserve).map(|at| block(old + at, 1)).collect();
-    std::thread::scope(|scope| {
-        for (at, body) in lost.iter().enumerate() {
-            let (network, key) = (&network, &key);
-            scope.spawn(move || assert_ne!(sign(network, at % NODES, key, body).0, 200));
-        }
-    });
-    // Past the mark the leaves open again, under the other anchored marks: a vote that
-    // surrounds the one signed before the rollback is refused by every keyholder, though the
-    // rolled-back state authorizes it; a block of the current slot is signed.
+    // The approvers pass over each key's leaves up to its mark.
+    let above = mark.as_u64().unwrap() + 1;
+    for ceremony in CEREMONIES {
+        let skip = json!({ "ceremony_id": ceremony, "leaf": above });
+        assert_eq!(network.post(0, "/pq/skip", &skip).0, 403);
+        assert_eq!(network.approved(0, "pq-skip", skip).0, 202);
+        network.wait_until("every node passed over the key's leaves", || {
+            let mut nodes = network.all().into_iter();
+            nodes.all(|node| status(node, ceremony)["next_leaf"] == json!(above))
+        });
+    }
+    // The leaves open again, under the other anchored marks: a vote that surrounds the one
+    // signed before the rollback is refused by every keyholder, though the rolled-back state
+    // authorizes it; blocks of the current slot are signed.
     let before = refused("anchor: not signing");
     let epoch = next_epoch(&network);
-    let (code, answer) = sign(&network, 1, &key, &attestation(0, epoch, 3));
+    let (code, answer) = sign(&network, 1, &keys[0].0, &attestation(0, epoch, 3));
     assert_eq!(
         code, 503,
         "a surround vote after the acknowledgment: {answer}"
@@ -618,9 +650,77 @@ fn an_7_a_rolled_back_network_opens_no_leaf_a_second_time() {
         refused("anchor: not signing") > before,
         "refused for the anchored marks"
     );
-    let current = block(slot(), 4);
-    let root = crate::eth2::signing_root(&current);
-    crate::pq::signed(&network, 2, (&key, &public), &current, root);
+    for (key, public) in &keys {
+        let current = block(slot(), 4);
+        let root = crate::eth2::signing_root(&current);
+        let signature = crate::pq::signed(&network, 2, (key, public), &current, root);
+        assert!(
+            u64::from(signature.leaf) >= above,
+            "leaf {}",
+            signature.leaf
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&files);
+}
+
+/// (Research, `pq`.) A node that stops in good order takes back the leaves it reserved: after
+/// its restart it opens the key's next leaf. A node that is killed starts under what it
+/// reserved, and opens none of those leaves; the others sign.
+#[cfg(feature = "pq")]
+#[test]
+fn an_8_a_node_stopped_in_good_order_passes_over_no_leaf() {
+    const CEREMONY: &str = "approved.pq-stop";
+    let dir = anchor_dir("an8");
+    let (network, _) = start(&dir, Vec::new());
+    let (key, public) = crate::pq::install(&network, CEREMONY, 7);
+    crate::eth2::activate_everywhere(&network, 0, &key);
+    let number = network.get(0, &format!("/pq/status/{CEREMONY}")).1["number"].to_string();
+    let sign = |via: usize, body: &Value| {
+        let root = crate::eth2::signing_root(body);
+        crate::pq::signed(&network, via, (&key, &public), body, root)
+    };
+
+    // A vote at leaf 1: every keyholder that opened it reserved up to leaf 65.
+    let target = next_epoch(&network);
+    assert_eq!(sign(0, &attestation(target - 1, target, 1)).leaf, 1);
+    let reserved = json!(1 + eth_dvt_signer::anchor::keeper::LEAF_RESERVE);
+    let mark = |node: usize, field: &str| anchor_of(&network, node)[field][&number].clone();
+    let holders = || -> Vec<usize> {
+        let nodes = network.all().into_iter();
+        nodes
+            .filter(|node| mark(*node, "leaves") == reserved)
+            .collect()
+    };
+    network.wait_until("three keyholders reserved the key's leaves", || {
+        holders().len() >= 3
+    });
+    let [stopped, killed, other] = holders()[..3] else {
+        unreachable!("three holders");
+    };
+
+    // One of them stops in good order, another is killed.
+    network.terminate_node(stopped);
+    network.stop_node(killed);
+    network.restart_node(stopped);
+    network.restart_node(killed);
+    network.wait_for_ready(&network.all());
+    wait_state(&network, &network.all(), "confirmed");
+    assert_eq!(mark(stopped, "leaves_at_start"), json!(1));
+    assert_eq!(mark(killed, "leaves_at_start"), reserved);
+
+    // The next leaf, past the restarted nodes' floors: the first opens it and reserves anew,
+    // the second does not. Asked again, a signature is given again, and a keyholder that has
+    // not opened the leaf is asked to.
+    next_epoch(&network);
+    let next = block(slot(), 1);
+    assert_eq!(sign(other, &next).leaf, 2);
+    let anew = json!(2 + eth_dvt_signer::anchor::keeper::LEAF_RESERVE);
+    network.wait_until("the two restarted keyholders answer for the leaf", || {
+        sign(other, &next);
+        mark(stopped, "leaves") == anew && network.count(killed, "not opening the leaf") > 0
+    });
+    assert_eq!(network.count(stopped, "not opening the leaf"), 0);
+    assert_eq!(mark(killed, "leaves"), reserved);
+    let _ = std::fs::remove_dir_all(&dir);
 }

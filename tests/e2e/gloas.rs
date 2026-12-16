@@ -707,3 +707,69 @@ fn gl_6_a_leanxmss_validator_signs_ptc_votes_and_preferences_under_the_policy() 
     );
     signed(3, &other);
 }
+
+/// (Research, `pq`.) A keyholder checks the policy itself before it opens a leaf, whatever the
+/// coordinator's says. Preferences are authorized under a policy that allows them, and not
+/// signed (two keyholders are silent). The policy changes on every node but the coordinator,
+/// which is held back. Asked again, the coordinator still allows them, and the keyholders
+/// with the new policy open no leaf.
+#[cfg(feature = "pq")]
+#[test]
+fn gl_7_a_keyholder_with_a_newer_policy_than_the_coordinator_opens_no_leaf() {
+    let files = std::env::temp_dir().join(format!(
+        "eth-mpc-signer-gl7-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&files).unwrap();
+    let (silent, hold) = (files.join("silent"), files.join("hold"));
+    let hooks = [silent.display().to_string(), hold.display().to_string()];
+    let network = TestNetwork::start_with_args(NODES, args(), move |node| match node {
+        0 => vec![("ETH_MPC_SIGNER_HOLD_FILE".into(), hooks[1].clone())],
+        2 | 3 => vec![("ETH_MPC_SIGNER_NO_PARTIALS_FILE".into(), hooks[0].clone())],
+        _ => Vec::new(),
+    });
+    network.wait_for_ready(&network.all());
+    let (key, public) = crate::pq::install(&network, "approved.pq-policy", 4);
+    crate::eth2::activate_everywhere(&network, 0, &key);
+    set_policy(&network, 0, policy(&[A]), &network.all());
+    let wanted = preferences(GLOAS_SLOT + 300, A, 60_000_000, 1);
+    let status = "/pq/status/approved.pq-policy";
+
+    // Authorized and given a leaf, with two keyholders silent: not signed.
+    std::fs::write(&silent, b"").unwrap();
+    let (code, answer) = network.eth2_sign(0, &key, &wanted);
+    assert_eq!(code, 503, "{answer}");
+    assert_eq!(network.get(0, status).1["next_leaf"], 2);
+    std::fs::remove_file(&silent).unwrap();
+
+    // The policy changes; node 0 does not apply the change.
+    std::fs::write(&hold, b"").unwrap();
+    set_policy(&network, 1, policy(&[B]), &[1, 2, 3]);
+    let (code, answer) = network.eth2_sign(0, &key, &wanted);
+    assert_eq!(code, 503, "{answer}");
+    let logged =
+        |pattern: &str| -> usize { (1..NODES).map(|node| network.count(node, pattern)).sum() };
+    assert!(logged("not signing a duty the registration policy refuses") >= 2);
+    assert!(logged("not opening the leaf") >= 2);
+    assert_eq!(network.count(0, "not opening the leaf"), 0);
+
+    // Node 0 catches up: its coordinator refuses too. Preferences the new policy allows sign.
+    std::fs::remove_file(&hold).unwrap();
+    set_policy(&network, 1, policy(&[B]), &[0]);
+    refused(
+        &network,
+        0,
+        &key,
+        &wanted,
+        412,
+        "registration",
+        "fee_recipient",
+    );
+    let allowed = preferences(GLOAS_SLOT + 300, B, 60_000_000, 2);
+    crate::pq::signed(&network, 0, (&key, &public), &allowed, root(&allowed));
+    let _ = std::fs::remove_dir_all(&files);
+}
