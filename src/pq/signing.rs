@@ -473,39 +473,63 @@ impl<E: Storage + Spawner + Clock> Holder<E> {
         Answer::Reveal(*session.value)
     }
 
-    /// Answers `Open`: with a value for every commitment it revealed for, the randomizer they
-    /// give and this keyholder's openings under it, recorded for the leaf.
-    pub async fn open(&mut self, (from, id): (&PublicKey, u64), reveals: &[Value]) -> Answer {
-        let at = (from.clone(), id);
-        let Some(session) = self.sessions.get(&at) else {
-            return Answer::Refused(Refusal::Session);
+    /// The first part of `Open`: with a value for every commitment it revealed for, the search
+    /// for the randomizer they give. The search needs no secret and nothing of this keyholder:
+    /// the caller runs it where it does not hold up other sessions.
+    pub fn prepare(
+        &self,
+        (from, id): (&PublicKey, u64),
+        reveals: &[Value],
+    ) -> Result<Search, Answer> {
+        let Some(session) = self.sessions.get(&(from.clone(), id)) else {
+            return Err(Answer::Refused(Refusal::Session));
         };
         let Some(commitments) = &session.commitments else {
-            return Answer::Refused(Refusal::Session);
+            return Err(Answer::Refused(Refusal::Session));
         };
-        let (key, leaf, message) = (&session.key, session.leaf, &session.message);
+        let (key, leaf, message) = (session.key, session.leaf, session.message);
         let matches = reveals.len() == commitments.len()
             && commitments
                 .iter()
                 .zip(reveals)
                 .all(|((index, committed), value)| {
-                    commitment(key, leaf, message, *index, value) == *committed
+                    commitment(&key, leaf, &message, *index, value) == *committed
                 });
         if !matches {
-            return Answer::Refused(Refusal::Reveals);
+            return Err(Answer::Refused(Refusal::Reveals));
         }
         let indices = commitments.iter().map(|(index, _)| *index);
         let revealed: Vec<_> = indices.zip(reveals.iter().copied()).collect();
-        let base = base(key, leaf, message, &revealed);
-        let Some(keyholder) = self.keyholders.get_mut(&session.ceremony) else {
+        let base = base(&key, leaf, &message, &revealed);
+        Ok(Search {
+            key,
+            leaf,
+            base,
+            message,
+        })
+    }
+
+    /// The second part of `Open`: this keyholder's openings under the randomizer its search
+    /// found, recorded for the leaf.
+    pub async fn finish(
+        &mut self,
+        (from, id): (&PublicKey, u64),
+        randomizer: Option<xmss::Digest>,
+    ) -> Answer {
+        let Some(session) = self.sessions.remove(&(from.clone(), id)) else {
+            return Answer::Refused(Refusal::Session);
+        };
+        let (Some(keyholder), Some(randomizer)) =
+            (self.keyholders.get_mut(&session.ceremony), randomizer)
+        else {
             return Answer::Refused(Refusal::NoShare);
         };
-        // shortcut: the search (about 130,000 hashes) and the record's sync run here, so this
-        // node opens one leaf at a time; give each key a task when many validators sign in a slot.
-        let opened = keyholder.open_all(leaf, &base, message).await;
-        let session = self.sessions.remove(&at).expect("looked up above");
-        match opened {
-            Ok((randomizer, openings)) => {
+        let leaf = session.leaf;
+        match keyholder
+            .open_with(leaf, &randomizer, &session.message)
+            .await
+        {
+            Ok(openings) => {
                 self.opened.insert((session.ceremony.clone(), leaf));
                 self.revealed.remove(&(session.ceremony, leaf));
                 Answer::Opened {
@@ -516,6 +540,30 @@ impl<E: Storage + Spawner + Clock> Holder<E> {
             Err(keyholder::Error::Used(_)) => Answer::Refused(Refusal::Used),
             Err(_) => Answer::Refused(Refusal::Storage),
         }
+    }
+
+    /// Answers `Open`, the search made here.
+    pub async fn open(&mut self, at: (&PublicKey, u64), reveals: &[Value]) -> Answer {
+        match self.prepare(at, reveals) {
+            Ok(search) => self.finish(at, search.run()).await,
+            Err(answer) => answer,
+        }
+    }
+}
+
+/// The search for a session's randomizer: the first from the session's base that gives a
+/// codeword, about 84,000 hashes.
+pub struct Search {
+    key: xmss::PublicKey,
+    leaf: u32,
+    base: xmss::Digest,
+    message: xmss::Message,
+}
+
+impl Search {
+    pub fn run(&self) -> Option<xmss::Digest> {
+        let found = self.key.grind(self.leaf, &self.base, &self.message);
+        found.map(|(randomizer, _)| randomizer)
     }
 }
 
@@ -801,6 +849,13 @@ pub enum Message {
         message: xmss::Message,
         response: oneshot::Sender<Result<Signed, SignError>>,
     },
+    /// A search this keyholder made for the session `id` of `from` ended
+    /// (`Holder::prepare`).
+    Found {
+        from: PublicKey,
+        id: u64,
+        randomizer: Option<xmss::Digest>,
+    },
     /// The validator's VRF proof for `slot`, from this node's seed and tree (`Node::vrf_proof`).
     Vrf {
         ceremony: CeremonyId,
@@ -886,17 +941,17 @@ where
         while let Some(message) = self.mailbox.recv().await {
             match message {
                 Message::Step { from, id, step } => {
-                    let answer = self.answer(&from, id, step, &mut context).await;
-                    if let Answer::Refused(refusal) = &answer {
-                        debug!(peer = ?from, %refusal, "leanXMSS signing step refused");
+                    if let Some(answer) = self.answer(&from, id, step, &mut context).await {
+                        self.reply(from, id, answer);
                     }
-                    if from == self.identity {
-                        self.answers.dispatch(from, id, answer);
-                    } else {
-                        let answer = wire::Message::Signed { id, answer };
-                        let mut sender = self.sender.lock().expect("not poisoned");
-                        sender.send(Recipients::One(from), answer.encode(), false);
-                    }
+                }
+                Message::Found {
+                    from,
+                    id,
+                    randomizer,
+                } => {
+                    let answer = self.holder.finish((&from, id), randomizer).await;
+                    self.reply(from, id, answer);
                 }
                 Message::Sign {
                     ceremony,
@@ -919,12 +974,34 @@ where
         }
     }
 
-    async fn answer(&mut self, from: &PublicKey, id: u64, step: Step, context: &mut E) -> Answer {
-        match step {
+    /// Gives a coordinator this keyholder's answer.
+    fn reply(&self, from: PublicKey, id: u64, answer: Answer) {
+        if let Answer::Refused(refusal) = &answer {
+            debug!(peer = ?from, %refusal, "leanXMSS signing step refused");
+        }
+        if from == self.identity {
+            self.answers.dispatch(from, id, answer);
+        } else {
+            let answer = wire::Message::Signed { id, answer };
+            let mut sender = self.sender.lock().expect("not poisoned");
+            sender.send(Recipients::One(from), answer.encode(), false);
+        }
+    }
+
+    /// This keyholder's answer to `step`. `None`: the answer to an `Open` comes when its
+    /// search ends ([`Message::Found`]).
+    async fn answer(
+        &mut self,
+        from: &PublicKey,
+        id: u64,
+        step: Step,
+        context: &mut E,
+    ) -> Option<Answer> {
+        Some(match step {
             Step::Commit { ceremony, message } => {
                 let committed = self.executor.pq_assigned(ceremony, message).await;
                 let Ok(Some((ceremony, Some(Assigned { leaf, sequence })))) = committed else {
-                    return Answer::Refused(Refusal::NotAssigned);
+                    return Some(Answer::Refused(Refusal::NotAssigned));
                 };
                 let now = context.current();
                 let (session, at) = ((from, id), (leaf, &message));
@@ -937,22 +1014,30 @@ where
                 {
                     warn!(ceremony = %ceremony.config.id, leaf, %why, "anchor: not opening the leaf");
                     self.holder.forget(session);
-                    return Answer::Refused(Refusal::Anchor);
+                    return Some(Answer::Refused(Refusal::Anchor));
                 }
                 answer
             }
             Step::Reveal { commitments } => self.holder.reveal((from, id), commitments),
-            Step::Open { reveals } => {
-                let started = context.current();
-                let answer = self.holder.open((from, id), &reveals).await;
-                let took = context
-                    .current()
-                    .duration_since(started)
-                    .unwrap_or_default();
-                debug!(peer = ?from, ?took, ?answer, "leanXMSS leaf opened");
-                answer
-            }
-        }
+            // The search runs beside the sessions: this actor goes on with the next step, and
+            // records the leaf when the search ends.
+            Step::Open { reveals } => match self.holder.prepare((from, id), &reveals) {
+                Ok(search) => {
+                    let (own, from) = (self.own.clone(), from.clone());
+                    let task = context.child("search").shared(true);
+                    task.spawn(move |_| async move {
+                        let randomizer = search.run();
+                        let _ = own.send(Message::Found {
+                            from,
+                            id,
+                            randomizer,
+                        });
+                    });
+                    return None;
+                }
+                Err(answer) => answer,
+            },
+        })
     }
 
     /// What this node's committed state and files give for the signature of `message`.

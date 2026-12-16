@@ -359,7 +359,8 @@ Not built:
 - Duties. The key signs nothing by itself: no duty types, no slashing rules for them, no
   Web3Signer endpoint (§4.5). Each signature needs the approvers.
 - Done since (below): the leaves under the anchor.
-- A keyholder searches and syncs its record inside its actor: one opening at a time per node.
+- Done since: a keyholder's search for the randomizer runs beside its sessions (§6.3). It
+  still records and syncs one leaf at a time.
 
 Tests: the keyholder's rules and a coordinator against four keyholders with real files
 (`tests/unit/pq/signing.rs`: a silent keyholder, a wrong opening, the limit, a second
@@ -807,6 +808,33 @@ On a GCP confidential VM, after the tests on the remote server:
     and on 2 cores one thread finished early and its core idled. Fixed after the run: the
     threads take the next subtree from a shared counter.
   - Not measured apart: the transfer of `cpk` (inside the 63 minutes).
+- leanXMSS signing of a validator's duties (2026-12-16, the ignored e2e test
+  `leanxmss_signing_capacity`, release build, the 160-bit parameters): four processes on
+  loopback on the same server, 3 of 4, no anchor. A request is a vote at the Web3Signer
+  endpoint: the consensus commit under slashing protection, then the session of §4.4.
+  Milliseconds until the answer:
+
+  | | First version | Searches beside the sessions |
+  |---|---|---|
+  | One at a time, 40 requests, p50 / p95 / max | 471 / 927 / 977 | 421-449 / 654-738 / 708-743 |
+  | First through a node that just restarted | 295 | 419-512 |
+  | 10 at once, the last answer | 1,102 | 612-795 |
+  | 30 at once, the last answer | 2,026 | 1,161-1,563 |
+  | 100 at once, the last answer | 4,636 | 2,666-2,711 |
+  | 100 at once, answered within 4 s | 80 | 100 |
+
+  In the first version a keyholder made its search for the randomizer (11 to 120 ms, by luck)
+  inside its actor, one leaf at a time. Now the search runs on the runtime's blocking pool and
+  the actor records the leaf when it ends (two runs in the right column). No request failed.
+  - One request costs about what a BLS one costs here (301 ms, above): the consensus commit,
+    which on this disk is the sync.
+  - The 100 at once are votes of one key for 100 epochs, not 100 validators: a keyholder's
+    work per signature is the same, but its record of openings is one file.
+  - In a burst about 2 s pass before a session has its randomizer: the commits and reveals of
+    100 sessions go through each keyholder's actor one after another, each commit with a read
+    of the committed state and of the record. Not looked into.
+  - Not measured: with the anchor (one record write per 64 assignments), on separate machines,
+    in a TEE, with 5 of 7.
 - Transfer time of `cpk` to the nodes.
 - Signing on a WAN against the attestation deadline: three round trips, the search for `R`, and
   the repeat of the search by each keyholder.

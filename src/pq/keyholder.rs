@@ -112,9 +112,24 @@ impl<B: Blob> Keyholder<B> {
             .key
             .grind(leaf, base, message)
             .ok_or(Error::NoCodeword)?;
-        let openings = self.openings(leaf, &randomizer, message);
-        self.claim(leaf, message, &randomizer).await?;
+        let openings = self.open_with(leaf, &randomizer, message).await?;
         Ok((randomizer, openings))
+    }
+
+    /// [`Keyholder::open_all`] with the search made already: `randomizer` is what
+    /// `PublicKey::grind` found from the session's base.
+    pub async fn open_with(
+        &mut self,
+        leaf: u32,
+        randomizer: &Digest,
+        message: &Message,
+    ) -> Result<Vec<Opening>, Error> {
+        let openings = self.openings(leaf, randomizer, message);
+        if openings.is_empty() {
+            return Err(Error::NoCodeword);
+        }
+        self.claim(leaf, message, randomizer).await?;
+        Ok(openings)
     }
 
     /// What [`Keyholder::open_all`] gave for `message` at `leaf`, again: `None` while the leaf

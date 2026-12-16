@@ -505,3 +505,109 @@ fn signing_while_a_leanxmss_key_is_made() {
         }
     }
 }
+
+/// A measurement, not a check: how fast four processes on one machine sign a leanXMSS
+/// validator's duties. One request at a time through each node in turn; the first request
+/// through a node that has just restarted; then bursts of requests at once, as the attestations
+/// of many validators in one slot arrive (here: votes of one key for different epochs, so every
+/// keyholder's record of openings is one file).
+///
+/// ```sh
+/// cargo test --release --features test-hooks,pq --test e2e leanxmss_signing_capacity -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "a measurement: a release build, minutes"]
+fn leanxmss_signing_capacity() {
+    use std::time::Instant;
+    const CEREMONY: &str = "approved.pq-capacity";
+    /// The attestation deadline of a 12-second slot.
+    const DEADLINE_MS: f64 = 4000.0;
+    let network = TestNetwork::start(NODES);
+    network.wait_for_ready(&network.all());
+    let (key, _) = install(&network, CEREMONY, 12);
+    crate::eth2::activate_everywhere(&network, 0, &key);
+
+    let mut target = 1u64;
+    let mut vote = || {
+        target += 1;
+        crate::eth2::attestation(target - 1, target, 1)
+    };
+    // Milliseconds until the answer, and whether it is a signature.
+    let time = |via: usize, body: &Value| {
+        let sent = Instant::now();
+        let (code, answer) = network.eth2_sign(via, &key, body);
+        if code != 200 {
+            println!("  not signed through node {via}: {code} {answer}");
+        }
+        (sent.elapsed().as_secs_f64() * 1000.0, code == 200)
+    };
+    let report = |what: &str, mut times: Vec<f64>, signed: usize, wall: f64| {
+        times.sort_by(f64::total_cmp);
+        let pick = |p: usize| times[(times.len() * p / 100).min(times.len() - 1)];
+        let in_time = times.iter().filter(|ms| **ms <= DEADLINE_MS).count();
+        println!(
+            "  {what:<22} n {:>4}  signed {signed:>4}  within 4 s {in_time:>4}  p50 {:>7.0}  p95 {:>7.0}  max {:>7.0}  all in {wall:>7.0} ms",
+            times.len(),
+            pick(50),
+            pick(95),
+            times[times.len() - 1],
+        );
+    };
+
+    println!("\n4 processes on loopback, one machine, release build; 3 of 4, 2^12 leaves");
+    let started = Instant::now();
+    let one: Vec<(f64, bool)> = (0..40).map(|at| time(at % NODES, &vote())).collect();
+    let signed = one.iter().filter(|sample| sample.1).count();
+    let wall = started.elapsed().as_secs_f64() * 1000.0;
+    report(
+        "one at a time",
+        one.iter().map(|sample| sample.0).collect(),
+        signed,
+        wall,
+    );
+
+    network.restart_node(3);
+    network.wait_for_ready(&[3]);
+    let (first, signed) = time(3, &vote());
+    report(
+        "first after a restart",
+        vec![first],
+        usize::from(signed),
+        first,
+    );
+
+    for burst in [10, 30, 100] {
+        let bodies: Vec<Value> = (0..burst).map(|_| vote()).collect();
+        let time = &time;
+        let started = Instant::now();
+        let samples: Vec<(f64, bool)> = std::thread::scope(|scope| {
+            let requests: Vec<_> = bodies
+                .iter()
+                .enumerate()
+                .map(|(at, body)| scope.spawn(move || time(at % NODES, body)))
+                .collect();
+            let answers = requests.into_iter().map(|request| request.join().unwrap());
+            answers.collect()
+        });
+        let signed = samples.iter().filter(|sample| sample.1).count();
+        let wall = started.elapsed().as_secs_f64() * 1000.0;
+        let times = samples.iter().map(|sample| sample.0).collect();
+        report(&format!("{burst} at once"), times, signed, wall);
+    }
+
+    // Where a session's time goes, from the coordinators' logs.
+    for node in network.all() {
+        let log = network.log(node);
+        let found: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("randomizer found") || line.contains("leaf opened"))
+            .collect();
+        for line in found.iter().rev().take(3) {
+            let fields: Vec<&str> = line
+                .split_whitespace()
+                .filter(|field| field.contains('=') && !field.starts_with("answer"))
+                .collect();
+            println!("  node {node}: {}", fields.join(" "));
+        }
+    }
+}
