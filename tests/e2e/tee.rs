@@ -557,14 +557,14 @@ fn tee_5_the_mtls_api_refuses_clients_without_the_operators_certificate() {
     }
 }
 
-const ADMIN: &str = env!("CARGO_BIN_EXE_mpc-admin");
+pub(crate) const ADMIN: &str = env!("CARGO_BIN_EXE_mpc-admin");
 const KEYTOOL: &str = env!("CARGO_BIN_EXE_mpc-keytool");
 
-fn run(program: &str, args: &[String]) -> std::process::Output {
+pub(crate) fn run(program: &str, args: &[String]) -> std::process::Output {
     Command::new(program).args(args).output().unwrap()
 }
 
-fn text(output: &std::process::Output) -> String {
+pub(crate) fn text(output: &std::process::Output) -> String {
     format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

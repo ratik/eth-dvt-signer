@@ -145,6 +145,16 @@ pub(crate) fn install(
     ceremony: &str,
     log_leaves: u8,
 ) -> (String, eth_dvt_signer::pq::xmss::PublicKey) {
+    install_from(network, ceremony, 1, log_leaves)
+}
+
+/// [`install`] with the node `dealer` as the dealer.
+pub(crate) fn install_from(
+    network: &TestNetwork,
+    ceremony: &str,
+    dealer: usize,
+    log_leaves: u8,
+) -> (String, eth_dvt_signer::pq::xmss::PublicKey) {
     use eth_dvt_signer::pq::xmss;
     let identities: Vec<Value> = network
         .all()
@@ -154,7 +164,7 @@ pub(crate) fn install(
     let request = json!({
         "ceremony_id": ceremony,
         "participants": identities,
-        "dealer": identities[1],
+        "dealer": identities[dealer],
         "log_leaves": log_leaves,
         "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
         "vrf_depth": 10,
@@ -489,6 +499,144 @@ fn a_dealer_on_sev_snp_attests_its_manifest_in_report_data() {
             .all(|node| network.count(node, "error=the dealer's attestation: ") > 0)
     });
     assert_eq!(network.get(0, &checked).1["installed"], false);
+}
+
+/// One cluster on two platforms: nodes 0 and 1 are sealed on fake SEV-SNP chips, nodes 2 and 3 on
+/// the fake `gcp-tdx` platform. A dealer on `gcp-tdx` attests its manifest, and the SEV-SNP
+/// nodes check Google's attestation of it as the others do. The key signs duties through a
+/// node of either platform, a BLS key of the same nodes signs too, and a node of each platform
+/// reopens its vault after a restart. An operator needs a policy for each platform.
+///
+/// With real chips the nodes could carry the dealer policy of either platform. Here a fake
+/// chip's report is not signed by a VCEK, so only the `gcp-tdx` dealer passes.
+#[test]
+fn a_cluster_on_two_platforms_makes_a_leanxmss_key_and_signs_with_it() {
+    use crate::eth2::{activate_everywhere, attestation, block, signing_root};
+    use crate::tee::{ADMIN, run, snp_vault_args, text};
+    const SNP: [usize; 2] = [0, 1];
+    let (network, gcp, operator, statements) = crate::tee::network_with_vault(
+        |gcp, id| {
+            if SNP.contains(&id) {
+                snp_vault_args(id as u8 + 1)
+            } else {
+                gcp.vault_args(id)
+            }
+        },
+        |_| Vec::new(),
+    );
+    for (id, statement) in statements.iter().enumerate() {
+        let platform = if SNP.contains(&id) {
+            "sev-snp"
+        } else {
+            "gcp-tdx"
+        };
+        let evidence = statement.evidence.as_ref().expect("a sealed node");
+        assert_eq!(evidence.platform, platform, "node {id}");
+    }
+
+    // The operator's check: the `gcp-tdx` policy verifies the two `gcp-tdx` nodes and tells
+    // the other two apart by their platform.
+    let file = |name: &str, contents: String| {
+        let path = network.dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.display().to_string()
+    };
+    let policy = file(
+        "gcp-policy.json",
+        serde_json::to_string(&gcp.policy()).unwrap(),
+    );
+    let jwks = file("gcp-jwks.json", serde_json::to_string(&gcp.jwks()).unwrap());
+    let nodes: Vec<_> = network
+        .all()
+        .into_iter()
+        .map(|id| format!("https://{}", network.https_addr(id)))
+        .collect();
+    let attest = [
+        "--nodes".to_string(),
+        nodes.join(","),
+        "--tls-cert".into(),
+        operator.cert_path.display().to_string(),
+        "--tls-key".into(),
+        operator.key_path.display().to_string(),
+        "attest".into(),
+        "--policy".into(),
+        policy.clone(),
+        "--jwks".into(),
+        jwks.clone(),
+    ];
+    let output = run(ADMIN, &attest);
+    assert!(!output.status.success(), "{}", text(&output));
+    assert_eq!(
+        text(&output).matches(" attested (gcp-tdx").count(),
+        2,
+        "{}",
+        text(&output)
+    );
+    let other = "the evidence is sev-snp's, the policy gcp-tdx's";
+    assert_eq!(text(&output).matches(other).count(), 2, "{}", text(&output));
+
+    // Every node, of either platform, takes a share only from a dealer that Google attests.
+    let flags = [
+        "--pq-dealer-policy".to_string(),
+        policy,
+        "--pq-dealer-jwks".to_string(),
+        jwks,
+    ];
+    for node in network.all() {
+        network.restart_node_with_more_args(node, &flags);
+    }
+    network.wait_for_ready(&network.all());
+    let (key, public) = install_from(&network, "approved.pq-two-platforms", 2, 3);
+    for node in [0, 1, 3] {
+        let checked = network.count(node, "the dealer's attestation of the manifest verifies");
+        assert!(checked > 0, "node {node}");
+    }
+
+    // The key signs a validator's duties, whichever platform the coordinator is on.
+    activate_everywhere(&network, 0, &key);
+    let vote = attestation(2, 5, 1);
+    let through_snp = signed(&network, 0, (&key, &public), &vote, signing_root(&vote));
+    let through_tdx = signed(&network, 3, (&key, &public), &vote, signing_root(&vote));
+    assert_eq!(through_snp.to_bytes(), through_tdx.to_bytes());
+    // And a BLS key of the same nodes.
+    let bls = crate::tee::validator(&network);
+    crate::eth2::signed(&network, 1, &bls, &attestation(2, 5, 1));
+
+    // A node of each platform restarts: its vault opens, and it signs with the others.
+    for node in [1, 2] {
+        network.restart_node(node);
+    }
+    network.wait_for_ready(&network.all());
+    let next = block(10, 1);
+    assert_eq!(
+        signed(&network, 1, (&key, &public), &next, signing_root(&next)).leaf,
+        2
+    );
+    crate::eth2::signed(&network, 2, &bls, &block(10, 1));
+
+    // A dealer on a fake SEV-SNP chip: the `gcp-tdx` policy is not its platform's, and no
+    // other node takes a share.
+    let identities: Vec<Value> = network
+        .all()
+        .into_iter()
+        .map(|node| network.get(node, "/identity").1["identity"].clone())
+        .collect();
+    let request = json!({
+        "ceremony_id": "approved.pq-snp-dealer",
+        "participants": identities,
+        "dealer": identities[0],
+        "log_leaves": 1,
+        "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
+        "vrf_depth": 10,
+    });
+    assert_eq!(network.approved(0, "pq-start", request).0, 202);
+    network.wait_until("the other nodes refuse the SEV-SNP dealer", || {
+        (1..NODES).all(|node| network.count(node, other) > 0)
+    });
+    assert_eq!(
+        network.get(0, "/pq/status/approved.pq-snp-dealer").1["installed"],
+        false
+    );
 }
 
 /// A measurement, not a check: BLS attestation signing on the same four processes before a

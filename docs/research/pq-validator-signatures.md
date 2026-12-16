@@ -646,6 +646,16 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
 5. Done: signing (commit, reveal, open) for messages the approvers approve (§4.4).
 6. PQ duties: done for the block, the attestation, the PTC vote and the proposer's preferences
    (§4.5). Not done: the aggregate, the exit, the preregistration, a validator client.
+   A cluster on two platforms (2026-12-16, decided for the hardware run: two SEV-SNP hosts and
+   two GCP Confidential VMs). With threshold 3 of 4 and two nodes on each, a break of one
+   platform gives two shares, one fewer than a signature needs. On real processes with the
+   two fake platforms (`tests/e2e/pq.rs`): nodes sealed on fake SEV-SNP chips and on fake
+   `gcp-tdx` form one cluster; a `gcp-tdx` dealer attests its manifest and the SEV-SNP nodes
+   check Google's attestation of it; the key signs duties through a coordinator of either
+   platform; a BLS key of the same nodes signs; a node of each platform reopens its vault
+   after a restart. `mpc-admin attest` with one policy verifies the nodes of its platform and
+   names the others: an operator runs it once for each platform. A dealer on SEV-SNP checked
+   by `gcp-tdx` nodes needs a real chip: a fake one's report is not signed by a VCEK.
 7. Devnet: a pq-devnet that runs the same `py-lean-pq` version. Tests run on the remote server, as
    for every run.
 8. Measurements of §6.3 on a GCP confidential VM, after the tests on the remote server. The VM
