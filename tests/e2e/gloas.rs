@@ -663,3 +663,47 @@ fn gl_5_an_envelope_through_a_node_behind_its_block() {
     );
     assert_eq!(signed(&network, 0, &key, &body), answer["signature"]);
 }
+
+/// (Research, `pq`.) The two Gloas duties of a leanXMSS validator: its PTC vote, and its
+/// proposer preferences, which the registration policy binds as it binds a BLS key's.
+#[cfg(feature = "pq")]
+#[test]
+fn gl_6_a_leanxmss_validator_signs_ptc_votes_and_preferences_under_the_policy() {
+    let (network, _) = start(None);
+    let (key, public) = crate::pq::install(&network, "approved.pq-gloas", 4);
+    crate::eth2::activate_everywhere(&network, 0, &key);
+    set_policy(&network, 0, policy(&[A]), &network.all());
+    let signed = |via: usize, body: &Value| {
+        crate::pq::signed(&network, via, (&key, &public), body, root(body))
+    };
+
+    let vote = ptc_vote(GLOAS_SLOT + 100, true);
+    let first = signed(0, &vote);
+    assert_eq!(signed(2, &vote).to_bytes(), first.to_bytes());
+
+    let proposal = GLOAS_SLOT + 300;
+    let allowed = preferences(proposal, A, 60_000_000, 1);
+    signed(1, &allowed);
+    let other = preferences(proposal, B, 60_000_000, 3);
+    refused(
+        &network,
+        2,
+        &key,
+        &other,
+        412,
+        "registration",
+        "fee_recipient",
+    );
+    // The policy changes: the preferences signed under the old one are not given again.
+    set_policy(&network, 0, policy(&[B]), &network.all());
+    refused(
+        &network,
+        3,
+        &key,
+        &allowed,
+        412,
+        "registration",
+        "fee_recipient",
+    );
+    signed(3, &other);
+}

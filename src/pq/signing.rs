@@ -132,8 +132,8 @@ pub enum Refusal {
     Storage = 7,
     #[error("it holds too many sessions")]
     Busy = 8,
-    #[error("its anchor does not let it open the leaf (its log says why)")]
-    Anchor = 9,
+    #[error("its own checks of the duty, or its anchor, refuse (its log says why)")]
+    Checks = 9,
 }
 
 const REFUSALS: [Refusal; 10] = [
@@ -146,7 +146,7 @@ const REFUSALS: [Refusal; 10] = [
     Refusal::Used,
     Refusal::Storage,
     Refusal::Busy,
-    Refusal::Anchor,
+    Refusal::Checks,
 ];
 
 fn read_count(buf: &mut impl Buf) -> Result<usize, CodecError> {
@@ -1000,21 +1000,40 @@ where
         Some(match step {
             Step::Commit { ceremony, message } => {
                 let committed = self.executor.pq_assigned(ceremony, message).await;
-                let Ok(Some((ceremony, Some(Assigned { leaf, sequence })))) = committed else {
+                let Ok(Some((ceremony, Some(assigned)))) = committed else {
                     return Some(Answer::Refused(Refusal::NotAssigned));
                 };
+                let Assigned {
+                    leaf,
+                    sequence,
+                    duty,
+                } = assigned;
                 let now = context.current();
                 let (session, at) = ((from, id), (leaf, &message));
                 let answer = self.holder.commit(session, &ceremony, at, now, context);
                 let answer = answer.await;
-                // A commitment is the start of a session that opens the leaf: this node's
-                // anchor record covers the assignment first, or the session is not held.
-                if let (Answer::Commitment(_), Some(keyholder)) = (&answer, &self.keyholder)
-                    && let Err(why) = keyholder.reserve_leaf(sequence).await
-                {
-                    warn!(ceremony = %ceremony.config.id, leaf, %why, "anchor: not opening the leaf");
-                    self.holder.forget(session);
-                    return Some(Answer::Refused(Refusal::Anchor));
+                // A commitment is the start of a session that opens the leaf. First this node
+                // checks the duty itself, as before a BLS partial (its clock, its restart
+                // floor, the policy, the anchored marks), and its anchor record covers the duty
+                // and the assignment. Otherwise the session is not held.
+                if let (Answer::Commitment(_), Some(keyholder)) = (&answer, &self.keyholder) {
+                    use crate::dkg::actor::LeafRefusal;
+                    let duty = ceremony.installed().filter(|_| duty).map(|(key, _)| {
+                        let root = message[..32].try_into().expect("32 bytes");
+                        (crate::pq::state::validator_key(&key), root)
+                    });
+                    let refusal = match keyholder.reserve_leaf(sequence, duty).await {
+                        Ok(()) => None,
+                        Err(LeafRefusal::NotYet) => Some(Refusal::NotAssigned),
+                        Err(LeafRefusal::Refused(why)) => {
+                            warn!(ceremony = %ceremony.config.id, leaf, %why, "not opening the leaf");
+                            Some(Refusal::Checks)
+                        }
+                    };
+                    if let Some(refusal) = refusal {
+                        self.holder.forget(session);
+                        return Some(Answer::Refused(refusal));
+                    }
                 }
                 answer
             }

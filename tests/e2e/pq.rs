@@ -131,6 +131,66 @@ pub(crate) fn install(
     (key, xmss::PublicKey::from_bytes(&public))
 }
 
+/// The signature of `body`'s duty, whose signing root is `root`, through node `via`: checked
+/// against the leanXMSS key.
+pub(crate) fn signed(
+    network: &TestNetwork,
+    via: usize,
+    (key, public): (&str, &eth_dvt_signer::pq::xmss::PublicKey),
+    body: &Value,
+    root: [u8; 32],
+) -> eth_dvt_signer::pq::xmss::Signature {
+    use eth_dvt_signer::pq::{state::message_of_root, xmss};
+    let (code, answer) = network.eth2_sign(via, key, body);
+    assert_eq!(code, 200, "node {via}: {answer}");
+    let hex = answer["signature"].as_str().unwrap();
+    let bytes = hex::decode(hex.trim_start_matches("0x")).unwrap();
+    let bytes: [u8; xmss::SIGNATURE_LEN] = bytes.try_into().unwrap();
+    let signature = xmss::Signature::from_bytes(&bytes);
+    let message = message_of_root(&root);
+    assert!(xmss::verify(public, &message, &signature), "{answer}");
+    signature
+}
+
+/// One keyholder's clock is a minute behind: a vote of the current epoch is ahead of it. The
+/// other three sign; that one checks the duty against its own clock and opens no leaf.
+#[test]
+fn a_keyholder_whose_clock_is_behind_opens_no_leaf_for_a_duty_ahead_of_it() {
+    use crate::eth2::{activate_everywhere, attestation, signing_root};
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let offset = std::env::temp_dir().join(format!(
+        "eth-mpc-signer-pq-clock-{}-{}",
+        std::process::id(),
+        now().unwrap().as_nanos()
+    ));
+    std::fs::write(&offset, "0").unwrap();
+    let path = offset.display().to_string();
+    let network = TestNetwork::start_with_args(NODES, Vec::new(), move |node| {
+        let clock = ("ETH_MPC_SIGNER_CLOCK_OFFSET_FILE".into(), path.clone());
+        if node == 3 { vec![clock] } else { Vec::new() }
+    });
+    network.wait_for_ready(&network.all());
+    let (key, public) = install(&network, "approved.pq-clock", 3);
+    activate_everywhere(&network, 0, &key);
+
+    std::fs::write(&offset, "-60").unwrap();
+    let epoch = now().unwrap().as_secs() / 32;
+    let vote = attestation(epoch - 1, epoch, 1);
+    signed(&network, 0, (&key, &public), &vote, signing_root(&vote));
+    network.wait_until("node 3 refuses the vote by its own clock", || {
+        network.count(3, "not signing a duty beyond this node's horizon") > 0
+            && network.count(3, "not opening the leaf") > 0
+    });
+    for node in 0..3 {
+        assert_eq!(
+            network.count(node, "not opening the leaf"),
+            0,
+            "node {node}"
+        );
+    }
+    let _ = std::fs::remove_file(&offset);
+}
+
 /// The key of an installed ceremony is a validator key, named by 48 bytes as a deposit names it.
 /// Once the approvers activate it, a validator client's requests for it are authorized under
 /// the slashing protection of any key and signed by its keyholders, each at a leaf of its own.
@@ -139,27 +199,14 @@ fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
     use crate::eth2::{
         activate_everywhere, attestation, block, fixture, refused, sign, signing_root,
     };
-    use eth_dvt_signer::pq::{state::message_of_root, xmss};
     const CEREMONY: &str = "approved.pq-duties";
     let network = TestNetwork::start(NODES);
     network.wait_for_ready(&network.all());
     // Eight leaves: the check of the key takes one.
     let (key, public) = install(&network, CEREMONY, 3);
     let status = format!("/pq/status/{CEREMONY}");
-    // The signature of `body`'s duty through node `via`, checked against the key.
-    let signed = |via: usize, body: &Value| {
-        let (code, answer) = sign(&network, via, &key, body);
-        assert_eq!(code, 200, "node {via}: {answer}");
-        let hex = answer["signature"]
-            .as_str()
-            .unwrap()
-            .trim_start_matches("0x");
-        let bytes: [u8; xmss::SIGNATURE_LEN] = hex::decode(hex).unwrap().try_into().unwrap();
-        let signature = xmss::Signature::from_bytes(&bytes);
-        let message = message_of_root(&signing_root(body));
-        assert!(xmss::verify(&public, &message, &signature), "{answer}");
-        signature
-    };
+    let signed =
+        |via: usize, body: &Value| signed(&network, via, (&key, &public), body, signing_root(body));
 
     // Before its activation the key signs nothing.
     let vote = attestation(2, 5, 1);
@@ -187,6 +234,42 @@ fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
     assert_eq!(signed(2, &vote).to_bytes(), first.to_bytes());
     refused(&network, 2, &key, &block(10, 2), "double_proposal");
     assert_eq!(signed(2, &block(11, 1)).leaf, 3);
+}
+
+/// A keyholder checks a leanXMSS duty itself before it opens the leaf, as it does before a BLS
+/// partial. Here its restart floor: consensus authorizes a block of a slot from before the
+/// nodes started, and no node opens a leaf for it.
+#[test]
+fn a_keyholder_checks_a_leanxmss_duty_itself_before_it_opens_a_leaf() {
+    use crate::eth2::{activate_everywhere, block, sign};
+    const CEREMONY: &str = "approved.pq-floor";
+    let slot = || {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.unwrap().as_secs()
+    };
+    let before = slot() - 10;
+    let floor = |_| vec![("ETH_MPC_SIGNER_NO_RESTART_FLOOR".into(), "0".into())];
+    let network = TestNetwork::start_with_args(NODES, Vec::new(), floor);
+    network.wait_for_ready(&network.all());
+    let (key, _) = install(&network, CEREMONY, 3);
+    activate_everywhere(&network, 0, &key);
+    let status = format!("/pq/status/{CEREMONY}");
+
+    // A block of the current slot is above every node's floor.
+    let (code, answer) = sign(&network, 1, &key, &block(slot(), 1));
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(network.get(1, &status).1["leaves_remaining"], 6);
+
+    // One of a slot before the start: authorized, given a leaf, and not signed.
+    let (code, answer) = sign(&network, 2, &key, &block(before, 1));
+    assert_eq!(code, 503, "{answer}");
+    assert_eq!(network.get(2, &status).1["leaves_remaining"], 5);
+    let refused = |pattern: &str| -> usize {
+        let nodes = network.all().into_iter();
+        nodes.map(|node| network.count(node, pattern)).sum()
+    };
+    assert!(refused("at or below this process's restart floor") >= 2);
+    assert!(refused("not opening the leaf") >= 2);
 }
 
 /// Nodes 0 to 2 are sealed (the fake `gcp-tdx` platform), node 3 is plain, and every node has the

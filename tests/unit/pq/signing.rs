@@ -354,7 +354,7 @@ fn the_messages_survive_the_wire() {
             randomizer: [7; xmss::N],
             openings: vec![[[8; xmss::N]; xmss::V]; 3],
         },
-        Answer::Refused(Refusal::Anchor),
+        Answer::Refused(Refusal::Checks),
     ];
     for answer in answers {
         let message = wire::Message::Signed { id: 7, answer };

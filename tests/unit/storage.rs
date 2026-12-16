@@ -380,8 +380,16 @@ mod validator {
                     ),
                 ]
             );
-            // The DKG actor is told of no duty: the key's keyholders read the leaf.
-            assert!(applied.duties.is_empty());
+            // The keyholder actor is told of each, as of a BLS duty: it checks the duty itself
+            // before this node opens the leaf.
+            let told: Vec<_> = applied
+                .duties
+                .iter()
+                .map(|duty| duty.signing_root)
+                .collect();
+            let roots = [&vote, &vote, &proposal].map(DutyRequest::signing_root);
+            assert_eq!(told, roots);
+            assert!(applied.duties.iter().all(|duty| duty.validator == key));
             assert_eq!(
                 (leaf(&store, &vote), leaf(&store, &proposal)),
                 (Some(1), Some(2))

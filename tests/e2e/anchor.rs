@@ -516,6 +516,8 @@ fn an_6_an_acknowledged_rollback_resumes_under_the_anchored_marks() {
 /// assignment's number to its record before it opens the leaf. After a whole-network rollback
 /// that the approvers acknowledge, the state gives the same leaf to another duty, and the
 /// keyholders refuse to open it: the acknowledged leaf mark is at or above its assignment.
+/// Once the assignments pass the mark the key signs again, under the anchored marks of blocks
+/// and attestations, which each keyholder checks itself.
 #[cfg(feature = "pq")]
 #[test]
 fn an_7_a_rolled_back_network_opens_no_leaf_a_second_time() {
@@ -525,7 +527,8 @@ fn an_7_a_rolled_back_network_opens_no_leaf_a_second_time() {
     std::fs::create_dir_all(&files).unwrap();
     let (network, _) = start(&dir, Vec::new());
     let cluster = format!("0x{}", cluster(&network));
-    let (key, _) = crate::pq::install(&network, CEREMONY, 3);
+    // 128 leaves: more than a record reserves.
+    let (key, public) = crate::pq::install(&network, CEREMONY, 7);
     crate::eth2::activate_everywhere(&network, 0, &key);
     let status = format!("/pq/status/{CEREMONY}");
 
@@ -542,7 +545,7 @@ fn an_7_a_rolled_back_network_opens_no_leaf_a_second_time() {
     let target = next_epoch(&network);
     let (code, answer) = sign(&network, 1, &key, &attestation(target - 1, target, 1));
     assert_eq!(code, 200, "{answer}");
-    assert_eq!(network.get(1, &status).1["leaves_remaining"], 6);
+    assert_eq!(network.get(1, &status).1["leaves_remaining"], 126);
     // The records of the keyholders that opened it have the leaf mark, with room to spare.
     let reserve = eth_dvt_signer::anchor::keeper::LEAF_RESERVE;
     let marked = |node: usize| anchor_of(&network, node)["marks"]["leaf"] == json!(reserve);
@@ -577,19 +580,47 @@ fn an_7_a_rolled_back_network_opens_no_leaf_a_second_time() {
         let anchor = anchor_of(&network, node);
         assert_eq!(anchor["anchored"]["leaf"], json!(reserve), "{anchor}");
     }
-    assert_eq!(network.get(1, &status).1["leaves_remaining"], 7);
+    assert_eq!(network.get(1, &status).1["leaves_remaining"], 127);
 
-    // Another vote: the rolled-back state gives it the leaf of the first. No keyholder opens.
-    let epoch = next_epoch(&network);
-    let (code, answer) = sign(&network, 2, &key, &attestation(epoch - 1, epoch, 2));
+    // A block: the rolled-back state gives it the leaf of the vote. No keyholder opens it.
+    let (code, answer) = sign(&network, 2, &key, &block(slot(), 2));
     assert_eq!(code, 503, "a second message at a used leaf: {answer}");
-    assert_eq!(network.get(2, &status).1["leaves_remaining"], 6);
-    let refused: usize = network
-        .all()
-        .iter()
-        .map(|node| network.count(*node, "anchor: not opening the leaf"))
-        .sum();
-    assert!(refused >= 2, "the keyholders refused it for the leaf mark");
+    assert_eq!(network.get(2, &status).1["leaves_remaining"], 126);
+    let refused = |pattern: &str| -> usize {
+        let nodes = network.all().into_iter();
+        nodes.map(|node| network.count(node, pattern)).sum()
+    };
+    assert!(
+        refused("not opening the leaf") >= 2,
+        "refused for the leaf mark"
+    );
+
+    // The assignments up to the mark are lost: duties take them, and none is signed.
+    let old = slot() - 10_000;
+    let lost: Vec<Value> = (0..reserve).map(|at| block(old + at, 1)).collect();
+    std::thread::scope(|scope| {
+        for (at, body) in lost.iter().enumerate() {
+            let (network, key) = (&network, &key);
+            scope.spawn(move || assert_ne!(sign(network, at % NODES, key, body).0, 200));
+        }
+    });
+    // Past the mark the leaves open again, under the other anchored marks: a vote that
+    // surrounds the one signed before the rollback is refused by every keyholder, though the
+    // rolled-back state authorizes it; a block of the current slot is signed.
+    let before = refused("anchor: not signing");
+    let epoch = next_epoch(&network);
+    let (code, answer) = sign(&network, 1, &key, &attestation(0, epoch, 3));
+    assert_eq!(
+        code, 503,
+        "a surround vote after the acknowledgment: {answer}"
+    );
+    assert!(
+        refused("anchor: not signing") > before,
+        "refused for the anchored marks"
+    );
+    let current = block(slot(), 4);
+    let root = crate::eth2::signing_root(&current);
+    crate::pq::signed(&network, 2, (&key, &public), &current, root);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&files);
 }

@@ -103,12 +103,15 @@ pub enum Message {
     /// The outcome of an anchor record write (`anchor`).
     Anchored(Anchored),
     /// Research (`pq`): this node is about to open a leaf of the leanXMSS leaf assignment
-    /// `sequence` in a new session. `Ok` once its anchor record covers the assignment (at once
-    /// without an anchor); `Err` with the reason if the anchor refuses it or does not answer.
+    /// `sequence` in a new session, for the authorized duty `duty` (a validator key and a
+    /// signing root) if it is one's. `Ok` once this keyholder's own checks of the duty pass
+    /// (as for a partial) and its anchor record covers the duty and the assignment (at once
+    /// without an anchor).
     #[cfg(feature = "pq")]
     ReserveLeaf {
         sequence: u64,
-        response: oneshot::Sender<Result<(), String>>,
+        duty: Option<(ValidatorKey, Root)>,
+        response: oneshot::Sender<Result<(), LeafRefusal>>,
     },
     /// The executor confirmed this node's chain against the anchor's records.
     AnchorConfirmed,
@@ -249,10 +252,18 @@ impl Client {
 
     /// Research (`pq`): [Message::ReserveLeaf], answered.
     #[cfg(feature = "pq")]
-    pub async fn reserve_leaf(&self, sequence: u64) -> Result<(), String> {
+    pub async fn reserve_leaf(
+        &self,
+        sequence: u64,
+        duty: Option<(ValidatorKey, Root)>,
+    ) -> Result<(), LeafRefusal> {
         let (response, receiver) = oneshot::channel();
-        let reserve = Message::ReserveLeaf { sequence, response };
-        let stopping = || "the keyholder is stopping".to_string();
+        let reserve = Message::ReserveLeaf {
+            sequence,
+            duty,
+            response,
+        };
+        let stopping = || LeafRefusal::Refused("the keyholder is stopping".to_string());
         self.actor.send(reserve).map_err(|_| stopping())?;
         receiver.await.map_err(|_| stopping())?
     }
@@ -419,6 +430,16 @@ struct KnownDuty {
     source: Option<u64>,
 }
 
+/// Research (`pq`): why this keyholder opens no leaf for [Message::ReserveLeaf].
+#[cfg(feature = "pq")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeafRefusal {
+    /// This actor has not been told of the duty's authorization yet: ask again.
+    NotYet,
+    /// Its checks of the duty or its anchor refuse, or the anchor does not answer.
+    Refused(String),
+}
+
 /// The outcome of an anchor record write.
 #[derive(Debug)]
 // One per record write, consumed at once: its size does not matter.
@@ -448,7 +469,7 @@ pub enum Held {
     Peer(PublicKey, sign_wire::Message),
     /// Research (`pq`): the answer to [Message::ReserveLeaf].
     #[cfg(feature = "pq")]
-    Leaf(oneshot::Sender<Result<(), String>>),
+    Leaf(oneshot::Sender<Result<(), LeafRefusal>>),
 }
 
 pub struct Actor<
@@ -686,24 +707,16 @@ impl<
                 }
                 Message::Anchored(outcome) => self.on_anchored(outcome),
                 #[cfg(feature = "pq")]
-                Message::ReserveLeaf { sequence, response } => {
-                    let refusal = self
-                        .anchor
-                        .as_ref()
-                        .and_then(|anchor| anchor.leaf_refusal(sequence));
-                    match refusal {
-                        Some(why) => {
-                            let _ = response.send(Err(why));
-                        }
-                        None => {
-                            let needed = crate::anchor::Marks {
-                                leaf: Some(sequence),
-                                ..Default::default()
-                            };
-                            self.give(Some(needed), Held::Leaf(response));
-                        }
+                Message::ReserveLeaf {
+                    sequence,
+                    duty,
+                    response,
+                } => match self.leaf_needs(sequence, duty) {
+                    Ok(needed) => self.give(Some(needed), Held::Leaf(response)),
+                    Err(refusal) => {
+                        let _ = response.send(Err(refusal));
                     }
-                }
+                },
                 Message::AnchorConfirmed => {
                     if let Some(anchor) = &mut self.anchor {
                         anchor.confirm();
@@ -1414,83 +1427,113 @@ impl<
                 if self.validators.get(validator) != Some(&round) {
                     return Err(Refusal::NotAuthorized);
                 }
-                let KnownDuty {
-                    kind,
-                    period,
-                    terms,
-                    source,
-                } = *self
+                let known = *self
                     .duty_roots
                     .get(&(*validator, *payload_hash))
                     .ok_or(Refusal::NotAuthorized)?;
-                // No trusted time: no partial for a time-bound duty.
-                let now = crate::clock::now_or_refuse(self.context.current());
-                if let Err(beyond) = self.horizon.authorized(kind, period, now, Horizon::VOTE) {
-                    warn!(?kind, period, %beyond, "not signing a duty beyond this node's horizon");
-                    return Err(Refusal::BeyondHorizon);
-                }
-                // Not a duty of a slot (an attestation: an epoch) this process may have signed
-                // for before it started (L-1), even one loaded at start: after a whole-network
-                // rollback the state may hold a conflicting duty it authorized since, refused by
-                // the previous process's floor (audit BUG-10). The peer is told so, for good.
-                if let Some(floor) = self.restart_floor
-                    && !floor.admits(kind, period)
-                {
-                    warn!(
-                        ?kind,
-                        period,
-                        floor_slot = floor.slot,
-                        floor_epoch = floor.epoch(),
-                        "not signing a duty at or below this process's restart floor"
-                    );
-                    return Err(Refusal::RestartFloor);
-                }
-                // Nothing new before this node's chain is confirmed against the anchor (it may be
-                // soon: told as for the horizon), and no block or attestation the anchored marks
-                // refuse (a surround vote included; for good), one loaded at start included: after a
-                // whole-network rollback it may conflict with what the anchor recorded (audit
-                // BUG-11). The floor already refuses what the previous process signed.
-                if let Some(anchor) = self.anchor.as_ref() {
-                    if let Some(why) = anchor.gate_refusal() {
-                        warn!(?kind, period, %why, "anchor: not signing");
-                        return Err(Refusal::BeyondHorizon);
-                    }
-                    if let Some(why) =
-                        keeper::anchored_refusal(&anchor.anchored(), kind, period, source)
-                    {
-                        warn!(?kind, period, ?source, %why, "anchor: not signing");
-                        return Err(Refusal::AnchoredMarks);
-                    }
-                }
-                // A registration, Gloas preferences or an envelope only while the policy in force
-                // allows its terms (a registration also its window), an authorized one asked
-                // again included (`eth::registration`).
-                if kind.is_policy_bound() {
-                    let checked = match (&self.registration_policy, terms) {
-                        (Some(policy), Some(terms)) => policy
-                            .allows(&terms)
-                            .map_err(|refusal| (refusal, Refusal::NotAuthorized))
-                            .and_then(|()| {
-                                if kind == DutyKind::ValidatorRegistration {
-                                    policy
-                                        .window(period, now, Horizon::VOTE)
-                                        .map_err(|refusal| (refusal, Refusal::BeyondHorizon))
-                                } else {
-                                    Ok(())
-                                }
-                            }),
-                        // No policy, or a duty recorded without its terms (written before the
-                        // terms were kept: not signed again).
-                        _ => Err((RegistrationRefusal::NoPolicy, Refusal::NotAuthorized)),
-                    };
-                    if let Err((why, refusal)) = checked {
-                        warn!(?kind, %why, "not signing a duty the registration policy refuses");
-                        return Err(refusal);
-                    }
-                }
+                self.duty_refusal(&known)?;
                 Ok(self.sign(round, payload_hash, share))
             }
         }
+    }
+
+    /// Research (`pq`): what this node's anchor record must cover before it opens a leaf of the
+    /// assignment `sequence` in a new session, or why it opens none: the checks of the duty as
+    /// for a partial, then the anchor's leaf marks.
+    #[cfg(feature = "pq")]
+    fn leaf_needs(
+        &self,
+        sequence: u64,
+        duty: Option<(ValidatorKey, Root)>,
+    ) -> Result<crate::anchor::Marks, LeafRefusal> {
+        let mut needed = crate::anchor::Marks::default();
+        if let Some(duty) = duty {
+            let known = *self.duty_roots.get(&duty).ok_or(LeafRefusal::NotYet)?;
+            self.duty_refusal(&known)
+                .map_err(|refusal| LeafRefusal::Refused(format!("{refusal:?}")))?;
+            needed = keeper::needed(known.kind, known.period, known.source).unwrap_or_default();
+        }
+        let anchor = self.anchor.as_ref();
+        if let Some(why) = anchor.and_then(|anchor| anchor.leaf_refusal(sequence)) {
+            return Err(LeafRefusal::Refused(why));
+        }
+        needed.leaf = Some(sequence);
+        Ok(needed)
+    }
+
+    /// What this keyholder checks itself before it signs an authorized duty, whatever key signs
+    /// it: its clock, its restart floor, the anchor, the registration policy in force.
+    fn duty_refusal(&self, known: &KnownDuty) -> Result<(), Refusal> {
+        let KnownDuty {
+            kind,
+            period,
+            terms,
+            source,
+        } = *known;
+        // No trusted time: no partial for a time-bound duty.
+        let now = crate::clock::now_or_refuse(self.context.current());
+        if let Err(beyond) = self.horizon.authorized(kind, period, now, Horizon::VOTE) {
+            warn!(?kind, period, %beyond, "not signing a duty beyond this node's horizon");
+            return Err(Refusal::BeyondHorizon);
+        }
+        // Not a duty of a slot (an attestation: an epoch) this process may have signed
+        // for before it started (L-1), even one loaded at start: after a whole-network
+        // rollback the state may hold a conflicting duty it authorized since, refused by
+        // the previous process's floor (audit BUG-10). The peer is told so, for good.
+        if let Some(floor) = self.restart_floor
+            && !floor.admits(kind, period)
+        {
+            warn!(
+                ?kind,
+                period,
+                floor_slot = floor.slot,
+                floor_epoch = floor.epoch(),
+                "not signing a duty at or below this process's restart floor"
+            );
+            return Err(Refusal::RestartFloor);
+        }
+        // Nothing new before this node's chain is confirmed against the anchor (it may be
+        // soon: told as for the horizon), and no block or attestation the anchored marks
+        // refuse (a surround vote included; for good), one loaded at start included: after a
+        // whole-network rollback it may conflict with what the anchor recorded (audit
+        // BUG-11). The floor already refuses what the previous process signed.
+        if let Some(anchor) = self.anchor.as_ref() {
+            if let Some(why) = anchor.gate_refusal() {
+                warn!(?kind, period, %why, "anchor: not signing");
+                return Err(Refusal::BeyondHorizon);
+            }
+            if let Some(why) = keeper::anchored_refusal(&anchor.anchored(), kind, period, source) {
+                warn!(?kind, period, ?source, %why, "anchor: not signing");
+                return Err(Refusal::AnchoredMarks);
+            }
+        }
+        // A registration, Gloas preferences or an envelope only while the policy in force
+        // allows its terms (a registration also its window), an authorized one asked
+        // again included (`eth::registration`).
+        if kind.is_policy_bound() {
+            let checked = match (&self.registration_policy, terms) {
+                (Some(policy), Some(terms)) => policy
+                    .allows(&terms)
+                    .map_err(|refusal| (refusal, Refusal::NotAuthorized))
+                    .and_then(|()| {
+                        if kind == DutyKind::ValidatorRegistration {
+                            policy
+                                .window(period, now, Horizon::VOTE)
+                                .map_err(|refusal| (refusal, Refusal::BeyondHorizon))
+                        } else {
+                            Ok(())
+                        }
+                    }),
+                // No policy, or a duty recorded without its terms (written before the
+                // terms were kept: not signed again).
+                _ => Err((RegistrationRefusal::NoPolicy, Refusal::NotAuthorized)),
+            };
+            if let Err((why, refusal)) = checked {
+                warn!(?kind, %why, "not signing a duty the registration policy refuses");
+                return Err(refusal);
+            }
+        }
+        Ok(())
     }
 
     /// `payload_hash` signed with `share` of `round`, computed once while it is in
@@ -1717,7 +1760,8 @@ impl<
                     #[cfg(feature = "pq")]
                     let held = match held {
                         Held::Leaf(response) => {
-                            let _ = response.send(Err(format!("the anchor did not answer: {why}")));
+                            let why = format!("the anchor did not answer: {why}");
+                            let _ = response.send(Err(LeafRefusal::Refused(why)));
                             continue;
                         }
                         held => held,

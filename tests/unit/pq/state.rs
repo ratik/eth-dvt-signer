@@ -475,6 +475,7 @@ fn an_installed_key_gives_each_message_one_leaf_until_none_is_left() {
     let first = Assigned {
         leaf: 1,
         sequence: 0,
+        duty: false,
     };
     assert_eq!(state.assigned(&config.id, &message(1)), Some(first));
     assert_eq!(

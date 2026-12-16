@@ -525,6 +525,10 @@ pub struct Assigned {
     /// a keyholder writes to the anchor before it opens a leaf (`anchor::Marks::leaf`) names
     /// every leaf that may be open.
     pub sequence: u64,
+    /// Whether a validator's duty has the leaf, authorized under slashing protection, and not
+    /// a message the approvers approved: a keyholder then checks the duty as it checks one
+    /// before a BLS partial.
+    pub duty: bool,
 }
 
 /// What a command did.
@@ -954,7 +958,7 @@ impl State {
             Command::Manifest(signed) => ceremony.deal(signed),
             Command::Ready(ready) => ceremony.ready(ready),
             Command::Sign { message, .. } => {
-                let assigned = Self::assign(&mut self.assigned, ceremony, message)?;
+                let assigned = Self::assign(&mut self.assigned, ceremony, message, false)?;
                 Ok(Progress::Assigned(assigned.leaf))
             }
         }
@@ -965,6 +969,7 @@ impl State {
         assigned: &mut BTreeMap<(u64, xmss::Message), Assigned>,
         ceremony: &mut Ceremony,
         message: &xmss::Message,
+        duty: bool,
     ) -> Result<Assigned, Refusal> {
         let at = (ceremony.number, *message);
         if let Some(assigned) = assigned.get(&at) {
@@ -974,7 +979,11 @@ impl State {
         let leaf = leaves.take().ok_or(Refusal::Exhausted)?;
         // Nothing is ever removed: the map's size is the number of assignments made.
         let sequence = assigned.len() as u64;
-        let new = Assigned { leaf, sequence };
+        let new = Assigned {
+            leaf,
+            sequence,
+            duty,
+        };
         assigned.insert(at, new);
         Ok(new)
     }
@@ -999,7 +1008,7 @@ impl State {
             .values_mut()
             .find(|ceremony| ceremony.number == number)
             .ok_or(Refusal::Unknown)?;
-        let assigned = Self::assign(&mut self.assigned, ceremony, message)?;
+        let assigned = Self::assign(&mut self.assigned, ceremony, message, true)?;
         Ok((assigned, ceremony))
     }
 

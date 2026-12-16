@@ -185,7 +185,7 @@ enum Value {
     /// The message a threshold leanXMSS key signs at a leaf (stored under its ceremony's number
     /// and the leaf), and the number of the assignment among all.
     #[cfg(feature = "pq")]
-    PqAssigned(crate::pq::xmss::Message, u64),
+    PqAssigned(crate::pq::xmss::Message, u64, bool),
 }
 
 fn write_optional_u64(value: Option<u64>, buf: &mut impl BufMut) {
@@ -428,10 +428,11 @@ impl Write for Value {
                 ceremony.write(buf);
             }
             #[cfg(feature = "pq")]
-            Self::PqAssigned(message, sequence) => {
+            Self::PqAssigned(message, sequence, duty) => {
                 20u8.write(buf);
                 buf.put_slice(message);
                 sequence.write(buf);
+                duty.write(buf);
             }
         }
     }
@@ -565,6 +566,7 @@ impl Read for Value {
             20 => Ok(Self::PqAssigned(
                 crate::pq::xmss::Message::read(buf)?,
                 u64::read(buf)?,
+                bool::read(buf)?,
             )),
             tag => Err(CodecError::InvalidEnum(tag)),
         }
@@ -604,7 +606,7 @@ impl EncodeSize for Value {
             #[cfg(feature = "pq")]
             Self::PqCeremony(ceremony) => ceremony.encode_size(),
             #[cfg(feature = "pq")]
-            Self::PqAssigned(..) => crate::pq::xmss::MESSAGE_LEN + u64::SIZE,
+            Self::PqAssigned(..) => crate::pq::xmss::MESSAGE_LEN + u64::SIZE + bool::SIZE,
         }
     }
 }
@@ -932,11 +934,12 @@ impl<E: Context> Store<E> {
                 #[cfg(feature = "pq")]
                 (
                     (PQ_ASSIGNED_PREFIX, number, leaf),
-                    Some(Value::PqAssigned(message, sequence)),
+                    Some(Value::PqAssigned(message, sequence, duty)),
                 ) => {
                     let assigned = crate::pq::state::Assigned {
                         leaf: leaf as u32,
                         sequence: *sequence,
+                        duty: *duty,
                     };
                     pq.restore_assigned(number, *message, assigned);
                 }
@@ -1369,13 +1372,8 @@ impl<E: Context> Store<E> {
                                 .validator_of(&request.validator)
                                 .expect("authorized for a known validator");
                             let kind = request.duty.kind();
-                            // The duty gets its leaf in the block that authorizes it. The
-                            // key's keyholders read it from the state (`pq::signing`): the DKG
-                            // actor is not told.
-                            #[cfg(feature = "pq")]
-                            let bls = leanxmss.is_none();
-                            #[cfg(not(feature = "pq"))]
-                            let bls = true;
+                            // The duty gets its leaf in the block that authorizes it: the
+                            // key's keyholders read it from the state (`pq::signing`).
                             #[cfg(feature = "pq")]
                             if let Some(number) = leanxmss {
                                 let message = crate::pq::state::message_of_root(&root);
@@ -1389,11 +1387,11 @@ impl<E: Context> Store<E> {
                                     );
                                     metadata.put_value(
                                         key(PQ_ASSIGNED_PREFIX, number, leaf),
-                                        Value::PqAssigned(message, assigned.sequence),
+                                        Value::PqAssigned(message, assigned.sequence, true),
                                     );
                                 }
                             }
-                            if bls && self.protection.is_signable(id, kind, &root) {
+                            if self.protection.is_signable(id, kind, &root) {
                                 duties.push(self.protection.duty_authorization(
                                     id,
                                     kind,
@@ -1640,7 +1638,7 @@ impl<E: Context> Store<E> {
                             {
                                 metadata.put_value(
                                     key(PQ_ASSIGNED_PREFIX, ceremony.number, u64::from(leaf)),
-                                    Value::PqAssigned(*message, assigned.sequence),
+                                    Value::PqAssigned(*message, assigned.sequence, assigned.duty),
                                 );
                             }
                         }

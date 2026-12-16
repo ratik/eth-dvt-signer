@@ -409,7 +409,8 @@ What it costs:
 
 Tests: the keeper's rules (`tests/unit/anchor.rs`); on real processes with a `file://` anchor,
 a leanXMSS vote is signed, the whole network is put back to before it, the approvers
-acknowledge, the state gives the same leaf to another vote, and no keyholder opens it
+acknowledge, the state gives the same leaf to another duty, and no keyholder opens it; 64
+more duties take the assignments up to the mark, none signed, and then the key signs again
 (`tests/e2e/anchor.rs`, an_7).
 
 #### Finding the keyholder that sent a bad share
@@ -517,7 +518,14 @@ four duties of the table.
   the key's next leaf. A retry has the same leaf. A duty the rules refuse takes none. With no
   leaf left the duty is refused before anything is recorded.
 - The key's keyholders then sign at that leaf by the protocol of §4.4, and the answer is the
-  2,264-byte signature. The DKG actor is told nothing of these duties.
+  2,264-byte signature.
+- Before a keyholder commits in a session that opens the leaf of a duty, it checks the duty
+  itself, with the code that checks one before a BLS partial (2026-12-16): the duty's period
+  against its own clock, its restart floor, the anchored marks of blocks and attestations, the
+  registration policy in force. Its anchor record then covers the duty's slot or epochs and
+  the leaf's assignment in one write. A leaf it has opened it gives again without these checks:
+  that is the same signature. A message the approvers approved (`pq-sign`) is not a duty and
+  has only the leaf's check.
 - Refused for a leanXMSS key: every other duty kind (`not_a_lean_xmss_duty`).
 - The changes to the BLS path are behind the `pq` feature: the store's block application and
   its checks at start, the executor's validator lookup, the endpoint. In the coordinator the
@@ -525,9 +533,6 @@ four duties of the table.
 
 Not built:
 - `AggregateAndProof` in its new form, the exit and the preregistration.
-- A keyholder checks only that its committed state gives the message a leaf. For a BLS duty
-  a keyholder also checks the duty's period against its own clock, the registration policy in
-  force and its anchor record; for a leanXMSS duty only the coordinator and consensus do.
 - The fork version of the post-quantum fork is in no network of `eth::network`: the tests sign
   with the versions of today's forks.
 - EIP-3076 import and export for a leanXMSS key are not tried, and neither is a validator
@@ -535,7 +540,16 @@ Not built:
 
 Tests: the store (`tests/unit/storage.rs`: activation, the rules, the leaves, none left, a
 restart); real processes (`tests/e2e/pq.rs`: the endpoint, the same signature from another
-node, the refusals, a restarted node).
+node, the refusals, a restarted node). A keyholder's own checks, each on real processes with
+a leanXMSS key: with the restart floor on, a block of a slot from before the nodes started is
+authorized and no node opens a leaf for it; a node whose clock is a minute behind opens no
+leaf for a vote of the current epoch while the other three sign it (`tests/e2e/pq.rs`); after
+an acknowledged rollback and past the leaf mark, a vote that surrounds the one signed before
+is authorized by the rolled-back state and refused by every keyholder for the anchored marks,
+and a block of the current slot is signed (`tests/e2e/anchor.rs`, an_7); a PTC vote and
+proposer preferences sign on a Gloas chain, preferences the policy refuses do not, and after
+a change of the policy the ones signed before are not given again (`tests/e2e/gloas.rs`,
+gl_6).
 
 ### 4.6 Lifecycle
 
