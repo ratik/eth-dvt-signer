@@ -1604,7 +1604,7 @@ impl<E: Context> Store<E> {
                     }
                     #[cfg(feature = "pq")]
                     Command::Pq(command) => {
-                        use crate::pq::state::{Command, Progress};
+                        use crate::pq::state::Progress;
                         let committee = &self.epochs.current().committee;
                         let outcome = self.pq.apply(command, committee, height);
                         if outcome.is_ok()
@@ -1625,14 +1625,13 @@ impl<E: Context> Store<E> {
                                 let id = self.protection.register(round, validator);
                                 persist(&mut metadata, &self.protection, Record::Validator(id));
                             }
-                            if let (Ok(Progress::Assigned(leaf)), Command::Sign { message, .. }) =
-                                (outcome, command.as_ref())
-                                && let Some(assigned) =
-                                    self.pq.assigned(command.ceremony(), message)
+                            if let (Ok(Progress::Assigned(leaf)), Some((installed, _))) =
+                                (outcome, ceremony.installed())
+                                && let Some(message) = command.message(&installed)
                             {
                                 metadata.put_value(
                                     key(PQ_ASSIGNED_PREFIX, ceremony.number, u64::from(leaf)),
-                                    Value::PqAssigned(*message, assigned.duty),
+                                    Value::PqAssigned(message, false),
                                 );
                             }
                         }

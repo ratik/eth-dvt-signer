@@ -8,6 +8,7 @@
 //!                    key is installed, with its leaf counter
 //! approved Sign  ──> the message has the next leaf of the installed key
 //! approved Skip  ──> the key's leaves below one are passed over
+//! approved Register ──> the key's proof of possession (EIP-8483) has its next leaf
 //! ```
 //!
 //! The check of the key: with its acknowledgment a keyholder gives its opening of one message at
@@ -86,6 +87,28 @@ pub fn message_of_root(root: &[u8; 32]) -> xmss::Message {
     let mut message = [0; xmss::MESSAGE_LEN];
     message[..32].copy_from_slice(root);
     message
+}
+
+/// What the proof of possession of EIP-8483 signs: the leanXMSS key `key` is registered for
+/// the BLS validator key `validator` on the chain `chain_id`.
+///
+/// `keccak256(POP_DOMAIN ++ chain_id (32 bytes, big endian) ++ validator ++ key)`, then zero
+/// bytes up to a message's length. The EIP's text of 2026-12-16 has the key of 36 bytes and
+/// four zero bytes; the `pq` branch has 40 and eight since 2026-12-15, and so does this.
+pub fn registration_message(
+    key: &xmss::PublicKey,
+    chain_id: u64,
+    validator: &ValidatorKey,
+) -> xmss::Message {
+    let domain = xmss::keccak(&[b"leanXMSS registration proof of possession v1"]);
+    let mut chain = [0; 32];
+    chain[24..].copy_from_slice(&chain_id.to_be_bytes());
+    message_of_root(&xmss::keccak(&[
+        &domain,
+        &chain,
+        validator,
+        &key.to_bytes(),
+    ]))
 }
 
 /// A leanXMSS key as a validator key, the 48 bytes a deposit names it by (`XMSS_DEPOSIT_PREFIX`
@@ -382,6 +405,15 @@ pub enum Command {
         ceremony: CeremonyId,
         message: xmss::Message,
     },
+    /// Give the proof of possession of EIP-8483 the next leaf of the ceremony's installed key
+    /// ([`registration_message`]): the key is registered for the BLS validator key `validator`
+    /// on the chain `chain_id`. Protected. The state makes the message from the key it holds,
+    /// so the approvers approve a chain and a validator, not a hash.
+    Register {
+        ceremony: CeremonyId,
+        chain_id: u64,
+        validator: ValidatorKey,
+    },
     /// Pass over the leaves of the ceremony's installed key below `leaf`: none of them signs.
     /// For a key whose leaves the anchor refuses after a rollback of the state (`anchor`): its
     /// keyholders open no leaf at or below their mark, and the state would give those out one
@@ -394,7 +426,10 @@ pub enum Command {
 
 impl Command {
     pub fn is_protected(&self) -> bool {
-        matches!(self, Self::Start(_) | Self::Sign { .. } | Self::Skip { .. })
+        !matches!(
+            self,
+            Self::Recipient(_) | Self::Manifest(_) | Self::Ready(_)
+        )
     }
 
     /// Whether the command starts its ceremony.
@@ -409,7 +444,22 @@ impl Command {
             Self::Recipient(recipient) => &recipient.ceremony,
             Self::Manifest(signed) => &signed.manifest.ceremony,
             Self::Ready(ready) => &ready.ceremony,
-            Self::Sign { ceremony, .. } | Self::Skip { ceremony, .. } => ceremony,
+            Self::Sign { ceremony, .. }
+            | Self::Skip { ceremony, .. }
+            | Self::Register { ceremony, .. } => ceremony,
+        }
+    }
+
+    /// The message the command gives a leaf of `key`, the ceremony's installed key.
+    pub fn message(&self, key: &xmss::PublicKey) -> Option<xmss::Message> {
+        match self {
+            Self::Sign { message, .. } => Some(*message),
+            Self::Register {
+                chain_id,
+                validator,
+                ..
+            } => Some(registration_message(key, *chain_id, validator)),
+            _ => None,
         }
     }
 }
@@ -451,6 +501,16 @@ impl Write for Command {
                 5u8.write(buf);
                 ceremony.write(buf);
                 leaf.write(buf);
+            }
+            Self::Register {
+                ceremony,
+                chain_id,
+                validator,
+            } => {
+                6u8.write(buf);
+                ceremony.write(buf);
+                chain_id.write(buf);
+                buf.put_slice(validator);
             }
         }
     }
@@ -510,6 +570,11 @@ impl Read for Command {
                 ceremony: CeremonyId::read(buf)?,
                 leaf: u32::read(buf)?,
             }),
+            6 => Ok(Self::Register {
+                ceremony: CeremonyId::read(buf)?,
+                chain_id: u64::read(buf)?,
+                validator: ValidatorKey::read(buf)?,
+            }),
             tag => Err(CodecError::InvalidEnum(tag)),
         }
     }
@@ -531,6 +596,7 @@ impl EncodeSize for Command {
             }
             Self::Sign { ceremony, .. } => ceremony.encode_size() + xmss::MESSAGE_LEN,
             Self::Skip { ceremony, .. } => ceremony.encode_size() + u32::SIZE,
+            Self::Register { ceremony, .. } => ceremony.encode_size() + u64::SIZE + 48,
         }
     }
 }
@@ -974,8 +1040,10 @@ impl State {
             Command::Recipient(recipient) => ceremony.publish(recipient),
             Command::Manifest(signed) => ceremony.deal(signed),
             Command::Ready(ready) => ceremony.ready(ready),
-            Command::Sign { message, .. } => {
-                let assigned = Self::assign(&mut self.assigned, ceremony, message, false)?;
+            Command::Sign { .. } | Command::Register { .. } => {
+                let (key, _) = ceremony.installed().ok_or(Refusal::NotInstalled)?;
+                let message = command.message(&key).expect("a command that signs");
+                let assigned = Self::assign(&mut self.assigned, ceremony, &message, false)?;
                 Ok(Progress::Assigned(assigned.leaf))
             }
             Command::Skip { leaf, .. } => {

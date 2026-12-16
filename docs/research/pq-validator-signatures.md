@@ -210,9 +210,21 @@ its BLS key through a system contract.
 - Calldata: the BLS key (48), `pq_data` (72), a consolidation target BLS key (48), a sweep
   threshold (2), the signature. The proof does not sign the last two.
 - So the bytes a registration signs are fixed today, which they are not for the
-  preregistration of the `pq` branch (§6.4). We can sign one now: the approvers approve its
-  root with `pq-sign`. Not built: a command that makes the root and the calldata from the
-  chain id, the BLS key and the ceremony.
+  preregistration of the `pq` branch (§6.4).
+- Built (2026-12-16): the approvers approve a registration with `mpc-admin draft pq-register`
+  (`ceremony_id`, `chain_id`, `validator_pubkey`, the BLS key), then `sign` and `submit`. They
+  approve a chain and a validator, not a hash: the state makes the message from the key it
+  holds and gives it the key's next leaf. `GET
+  /pq/registration/{ceremony_id}/{chain_id}/{validator_pubkey}` on any node then gives the
+  proof of possession, `pq_data` (the key, then the VRF root) and the contract's calldata;
+  `target_pubkey` and `sweep_threshold`, which the proof does not sign, are query parameters,
+  zero if absent. Asked again, the proof is the same.
+- With the sizes of the `pq` branch since 2026-12-15, not the EIP's text: a 40-byte key, eight
+  zero bytes after the hash, `pq_data` of 80 bytes, calldata of 2,442 bytes. If the EIP keeps
+  36-byte keys, this proof is not the one its contract checks.
+- Not checked: against the contract or a test vector. The EIP has none ("TBD"); the unit test
+  makes the hash a second time from the EIP's formula (`tests/unit/pq/state.rs`), and on real
+  processes the proof verifies under the key for that message (`tests/e2e/pq.rs`).
 - Its leaf rule is ours: one signature at a leaf, the chain id in the message, and a key that
   signed on a test network never used on mainnet.
 

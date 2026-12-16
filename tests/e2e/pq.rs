@@ -71,6 +71,53 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
     assert_eq!(network.get(3, &signature).1, signed);
     assert_eq!(network.get(0, &status).1["leaves_remaining"], 126);
 
+    // The registration of EIP-8483: the approvers approve a chain and a BLS validator key, the
+    // state makes the message, and a node gives the proof of possession and the calldata.
+    use eth_dvt_signer::pq::{state::registration_message, xmss};
+    let validator = format!("0x{}", "b1".repeat(48));
+    let request =
+        json!({ "ceremony_id": CEREMONY, "chain_id": 560_048, "validator_pubkey": validator });
+    let registration = format!("/pq/registration/{CEREMONY}/560048/{validator}");
+    assert_eq!(network.get(1, &registration).0, 404);
+    assert_eq!(network.post(0, "/pq/register", &request).0, 403);
+    assert_eq!(network.approved(0, "pq-register", request).0, 202);
+    network.wait_until("a node signs the registration", || {
+        network.get(2, &registration).0 == 200
+    });
+    let (_, registered) = network.get(2, &registration);
+    assert_eq!(registered["leaf"], 2);
+    let bytes =
+        |field: &Value| hex::decode(field.as_str().unwrap().trim_start_matches("0x")).unwrap();
+    let public: [u8; xmss::PUBLIC_KEY_LEN] = bytes(&installed[0]["public_key"]).try_into().unwrap();
+    let public = xmss::PublicKey::from_bytes(&public);
+    let proof: [u8; xmss::SIGNATURE_LEN] = bytes(&registered["signature"]).try_into().unwrap();
+    let message = registration_message(&public, 560_048, &[0xb1; 48]);
+    assert_eq!(bytes(&registered["message"]), message);
+    assert!(xmss::verify(
+        &public,
+        &message,
+        &xmss::Signature::from_bytes(&proof)
+    ));
+    // `pq_data` is the key, then the VRF root; the calldata has no target and no threshold
+    // unless the query names them.
+    let pq_data = [
+        bytes(&installed[0]["public_key"]),
+        bytes(&installed[0]["vrf_root"]),
+    ]
+    .concat();
+    assert_eq!(bytes(&registered["pq_data"]), pq_data);
+    let calldata = |target: [u8; 48], threshold: [u8; 2]| {
+        [&[0xb1; 48][..], &pq_data, &target, &threshold, &proof].concat()
+    };
+    assert_eq!(bytes(&registered["calldata"]), calldata([0; 48], [0; 2]));
+    let target = format!(
+        "{registration}?target_pubkey=0x{}&sweep_threshold=258",
+        "c2".repeat(48)
+    );
+    let (_, again) = network.get(3, &target);
+    assert_eq!(bytes(&again["calldata"]), calldata([0xc2; 48], [2, 1]));
+    assert_eq!(network.get(0, &status).1["leaves_remaining"], 125);
+
     // Every node makes the validator's RANDAO reveal alone: the same proof, under the root of
     // the ceremony. The tree of this test has 2^10 slots.
     let proofs: Vec<Value> = network

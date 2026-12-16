@@ -434,6 +434,11 @@ pub fn endpoint(kind: &str) -> Option<&'static str> {
     if kind == "pq-skip" {
         return Some("/pq/skip");
     }
+    // Research (`pq`): the proof of possession of EIP-8483 for a leanXMSS key.
+    #[cfg(feature = "pq")]
+    if kind == "pq-register" {
+        return Some("/pq/register");
+    }
     KINDS
         .iter()
         .find(|(name, _)| *name == kind)
@@ -741,6 +746,20 @@ pub fn command(kind: &str, body: &serde_json::Value) -> Result<Command, String> 
                 leaf: leaf.ok_or("leaf: a leaf's number is required")?,
             };
             Ok(Command::Pq(Box::new(skip)))
+        }
+        #[cfg(feature = "pq")]
+        "pq-register" => {
+            let validator = field(body, "validator_pubkey")?;
+            let register = crate::pq::state::Command::Register {
+                ceremony: CeremonyId::new(field(body, "ceremony_id")?.to_string())
+                    .map_err(|err| err.to_string())?,
+                chain_id: body["chain_id"]
+                    .as_u64()
+                    .ok_or("chain_id: a number is required")?,
+                validator: crate::import::unhex_array(validator)
+                    .ok_or("validator_pubkey: 48 bytes of 0x-hex are required")?,
+            };
+            Ok(Command::Pq(Box::new(register)))
         }
         other => Err(format!(
             "unknown operation {other} (reconfigure, reshare, activate, activate-batch, \
@@ -1107,6 +1126,16 @@ pub fn describe(command: &Command) -> String {
                 "sign the root 0x{} with the leanXMSS key of the ceremony {ceremony}: no rule of \
                  a validator's duties checks this signature, and it uses a leaf of the key",
                 hex::encode(&message[..32])
+            ),
+            crate::pq::state::Command::Register {
+                ceremony,
+                chain_id,
+                validator,
+            } => format!(
+                "sign the proof of possession (EIP-8483) that registers the leanXMSS key of \
+                 the ceremony {ceremony} for the BLS validator key 0x{} on the chain with id \
+                 {chain_id}: it uses a leaf of the key",
+                hex::encode(validator)
             ),
             crate::pq::state::Command::Skip { ceremony, leaf } => format!(
                 "pass over the leaves below {leaf} of the leanXMSS key of the ceremony \
