@@ -54,7 +54,7 @@ impl Cluster {
     /// What keyholder 3 coordinates with for `message`.
     async fn job(&self, message: xmss::Message) -> Job {
         let id = &self.config.id;
-        let leaf = self.state.assigned(id, &message).unwrap();
+        let leaf = self.state.assigned(id, &message).unwrap().leaf;
         let node = &self.holders[3].node;
         let public = node.public_file(id).await.unwrap();
         let record = node.record(id, leaf).await.unwrap();
@@ -76,7 +76,7 @@ impl Cluster {
         let holder = &mut self.holders[index];
         match step {
             Step::Commit { message, .. } => {
-                let leaf = self.state.assigned(&self.config.id, &message).unwrap();
+                let leaf = self.state.assigned(&self.config.id, &message).unwrap().leaf;
                 let rng = &mut self.rng;
                 holder
                     .commit(at, &ceremony, (leaf, &message), now, rng)
@@ -354,7 +354,7 @@ fn the_messages_survive_the_wire() {
             randomizer: [7; xmss::N],
             openings: vec![[[8; xmss::N]; xmss::V]; 3],
         },
-        Answer::Refused(Refusal::Busy),
+        Answer::Refused(Refusal::Anchor),
     ];
     for answer in answers {
         let message = wire::Message::Signed { id: 7, answer };

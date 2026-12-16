@@ -320,7 +320,7 @@ pub async fn start_network_with(
             pq_signer,
             None,
             (None, None),
-            node.client.clone(),
+            (node.client.clone(), Some(node.dkg.clone())),
             control
                 .register(eth_dvt_signer::pq::actor::CHANNEL, quota)
                 .await

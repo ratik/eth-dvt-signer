@@ -226,6 +226,70 @@ fn roll_back_everything(network: &TestNetwork, key: &str) -> u64 {
     target
 }
 
+/// The approvers acknowledge the rollback that the anchor at `dir` shows (`mpc-admin anchor
+/// acknowledge`, then two of them `sign`): the path of the signed document, in `files`.
+fn acknowledge(dir: &Path, files: &Path, cluster: &str) -> String {
+    let approvers = files.join("approvers.json");
+    std::fs::write(&approvers, approvers_json()).unwrap();
+    let location = format!("file://{}", dir.display());
+    let path = |name: &str| files.join(name).display().to_string();
+    let checked = admin(&[
+        "anchor",
+        "check",
+        "--anchor",
+        &location,
+        "--cluster",
+        cluster,
+        "--approvers",
+        &path("approvers.json"),
+    ]);
+    assert!(checked.contains("generation 0:"), "{checked}");
+    admin(&[
+        "anchor",
+        "acknowledge",
+        "--anchor",
+        &location,
+        "--cluster",
+        cluster,
+        "--approvers",
+        &path("approvers.json"),
+        "--output",
+        &path("ack.json"),
+    ]);
+    let mut signed_by = path("ack.json");
+    for (index, approver) in approver_keys().iter().take(2).enumerate() {
+        let key_file = path(&format!("approver-{index}.key"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&key_file)
+            .unwrap();
+        writeln!(file, "0x{}", hex::encode(approver.encode())).unwrap();
+        let output = path(&format!("ack-{index}.json"));
+        admin(&[
+            "sign",
+            "--command",
+            &signed_by,
+            "--key",
+            &key_file,
+            "--output",
+            &output,
+            "--yes",
+        ]);
+        signed_by = output;
+    }
+    let shown = admin(&[
+        "show",
+        "--command",
+        &signed_by,
+        "--approvers",
+        &path("approvers.json"),
+    ]);
+    assert!(shown.contains("2 valid approvals of 2 required"), "{shown}");
+    signed_by
+}
+
 /// `POST /api/v1/eth2/sign/{key}` on node `via`: its status and answer, `None` if the node does
 /// not answer (it stopped).
 fn try_sign(network: &TestNetwork, via: usize, key: &str, body: &Value) -> Option<(u16, String)> {
@@ -305,6 +369,8 @@ fn an_4_a_forged_record_of_one_node_is_ignored() {
                 block_slot: Some(u64::MAX / 2),
                 source: Some(u64::MAX / 2),
                 target: Some(u64::MAX / 2),
+                #[cfg(feature = "pq")]
+                leaf: None,
             },
             ..head.record.clone()
         },
@@ -389,64 +455,9 @@ fn an_6_an_acknowledged_rollback_resumes_under_the_anchored_marks() {
     let cluster = format!("0x{}", cluster(&network));
     let target = roll_back_everything(&network, &key);
 
-    let approvers = files.join("approvers.json");
-    std::fs::write(&approvers, approvers_json()).unwrap();
     let location = format!("file://{}", dir.display());
     let path = |name: &str| files.join(name).display().to_string();
-    let checked = admin(&[
-        "anchor",
-        "check",
-        "--anchor",
-        &location,
-        "--cluster",
-        &cluster,
-        "--approvers",
-        &path("approvers.json"),
-    ]);
-    assert!(checked.contains("generation 0:"), "{checked}");
-    admin(&[
-        "anchor",
-        "acknowledge",
-        "--anchor",
-        &location,
-        "--cluster",
-        &cluster,
-        "--approvers",
-        &path("approvers.json"),
-        "--output",
-        &path("ack.json"),
-    ]);
-    let mut signed_by = path("ack.json");
-    for (index, approver) in approver_keys().iter().take(2).enumerate() {
-        let key_file = path(&format!("approver-{index}.key"));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&key_file)
-            .unwrap();
-        writeln!(file, "0x{}", hex::encode(approver.encode())).unwrap();
-        let output = path(&format!("ack-{index}.json"));
-        admin(&[
-            "sign",
-            "--command",
-            &signed_by,
-            "--key",
-            &key_file,
-            "--output",
-            &output,
-            "--yes",
-        ]);
-        signed_by = output;
-    }
-    let shown = admin(&[
-        "show",
-        "--command",
-        &signed_by,
-        "--approvers",
-        &path("approvers.json"),
-    ]);
-    assert!(shown.contains("2 valid approvals of 2 required"), "{shown}");
+    let signed_by = acknowledge(&dir, &files, &cluster);
 
     for node in network.all() {
         network.restart_node_with_args(node, &["--anchor-acknowledgment", &signed_by]);
@@ -497,6 +508,88 @@ fn an_6_an_acknowledged_rollback_resumes_under_the_anchored_marks() {
         &path("approvers.json"),
     ]);
     assert!(checked.contains("generation 1:"), "{checked}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&files);
+}
+
+/// (Research, `pq`.) A leanXMSS validator signs under the anchor: each keyholder writes the
+/// assignment's number to its record before it opens the leaf. After a whole-network rollback
+/// that the approvers acknowledge, the state gives the same leaf to another duty, and the
+/// keyholders refuse to open it: the acknowledged leaf mark is at or above its assignment.
+#[cfg(feature = "pq")]
+#[test]
+fn an_7_a_rolled_back_network_opens_no_leaf_a_second_time() {
+    const CEREMONY: &str = "approved.pq-anchor";
+    let dir = anchor_dir("an7");
+    let files = anchor_dir("an7-files");
+    std::fs::create_dir_all(&files).unwrap();
+    let (network, _) = start(&dir, Vec::new());
+    let cluster = format!("0x{}", cluster(&network));
+    let (key, _) = crate::pq::install(&network, CEREMONY, 3);
+    crate::eth2::activate_everywhere(&network, 0, &key);
+    let status = format!("/pq/status/{CEREMONY}");
+
+    for node in network.all() {
+        network.stop_node(node);
+        network.snapshot(node, &format!("before-{node}"));
+    }
+    for node in network.all() {
+        network.restart_node(node);
+    }
+    network.wait_for_ready(&network.all());
+    wait_state(&network, &network.all(), "confirmed");
+    // A vote at the key's first free leaf, the first assignment of all.
+    let target = next_epoch(&network);
+    let (code, answer) = sign(&network, 1, &key, &attestation(target - 1, target, 1));
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(network.get(1, &status).1["leaves_remaining"], 6);
+    // The records of the keyholders that opened it have the leaf mark, with room to spare.
+    let reserve = eth_dvt_signer::anchor::keeper::LEAF_RESERVE;
+    let marked = |node: usize| anchor_of(&network, node)["marks"]["leaf"] == json!(reserve);
+    network.wait_until("three keyholders' records have the leaf mark", || {
+        network
+            .all()
+            .into_iter()
+            .filter(|node| marked(*node))
+            .count()
+            >= 3
+    });
+
+    // The whole network goes back to before the vote, and the approvers acknowledge it.
+    for node in network.all() {
+        network.stop_node(node);
+        network.restore(node, &format!("before-{node}"));
+    }
+    for node in network.all() {
+        network.restart_node(node);
+    }
+    for node in network.all() {
+        let status = network.wait_exit(node);
+        assert_eq!(status.code(), Some(77), "node {node}: {status:?}");
+    }
+    let signed_by = acknowledge(&dir, &files, &cluster);
+    for node in network.all() {
+        network.restart_node_with_args(node, &["--anchor-acknowledgment", &signed_by]);
+    }
+    network.wait_for_ready(&network.all());
+    wait_state(&network, &network.all(), "confirmed");
+    for node in network.all() {
+        let anchor = anchor_of(&network, node);
+        assert_eq!(anchor["anchored"]["leaf"], json!(reserve), "{anchor}");
+    }
+    assert_eq!(network.get(1, &status).1["leaves_remaining"], 7);
+
+    // Another vote: the rolled-back state gives it the leaf of the first. No keyholder opens.
+    let epoch = next_epoch(&network);
+    let (code, answer) = sign(&network, 2, &key, &attestation(epoch - 1, epoch, 2));
+    assert_eq!(code, 503, "a second message at a used leaf: {answer}");
+    assert_eq!(network.get(2, &status).1["leaves_remaining"], 6);
+    let refused: usize = network
+        .all()
+        .iter()
+        .map(|node| network.count(*node, "anchor: not opening the leaf"))
+        .sum();
+    assert!(refused >= 2, "the keyholders refused it for the leaf mark");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&files);
 }

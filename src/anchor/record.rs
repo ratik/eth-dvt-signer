@@ -16,8 +16,13 @@ use serde::{Deserialize, Serialize};
 /// Domain separation of anchor records from every other Ed25519 signature.
 pub const NAMESPACE: &[u8] = b"_ETH_MPC_SIGNER_ANCHOR";
 
-/// Version of the record's layout.
+/// Version of the record's layout. A build with `pq` (research) has a mark more in every
+/// record, and reads and writes its own version only: its anchor is not one a build without it
+/// shares.
+#[cfg(not(feature = "pq"))]
 const VERSION: u8 = 1;
+#[cfg(feature = "pq")]
+const VERSION: u8 = 2;
 
 /// The cluster-wide maxima a keyholder may sign up to (decision: one set of marks for every
 /// validator key): the latest block slot, and the highest attestation source and target epochs.
@@ -28,6 +33,12 @@ pub struct Marks {
     pub block_slot: Option<u64>,
     pub source: Option<u64>,
     pub target: Option<u64>,
+    /// Research (`pq`): the highest leaf assignment whose leaf a keyholder may open, counted
+    /// over every leanXMSS key (`pq::state::Assigned::sequence`). A keyholder writes it before
+    /// it opens a leaf, so a rolled-back state or record never opens that leaf again.
+    #[cfg(feature = "pq")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<u64>,
 }
 
 fn at_most(needed: Option<u64>, have: Option<u64>) -> bool {
@@ -44,6 +55,17 @@ impl Marks {
         at_most(needed.block_slot, self.block_slot)
             && at_most(needed.source, self.source)
             && at_most(needed.target, self.target)
+            && self.covers_leaf(needed)
+    }
+
+    #[cfg(feature = "pq")]
+    fn covers_leaf(&self, needed: &Self) -> bool {
+        at_most(needed.leaf, self.leaf)
+    }
+
+    #[cfg(not(feature = "pq"))]
+    const fn covers_leaf(&self, _: &Self) -> bool {
+        true
     }
 
     /// Each mark the higher of the two.
@@ -52,6 +74,8 @@ impl Marks {
             block_slot: higher(self.block_slot, other.block_slot),
             source: higher(self.source, other.source),
             target: higher(self.target, other.target),
+            #[cfg(feature = "pq")]
+            leaf: higher(self.leaf, other.leaf),
         }
     }
 }
@@ -80,6 +104,8 @@ impl Write for Marks {
         write_optional(self.block_slot, buf);
         write_optional(self.source, buf);
         write_optional(self.target, buf);
+        #[cfg(feature = "pq")]
+        write_optional(self.leaf, buf);
     }
 }
 
@@ -90,13 +116,20 @@ impl Read for Marks {
             block_slot: read_optional(buf)?,
             source: read_optional(buf)?,
             target: read_optional(buf)?,
+            #[cfg(feature = "pq")]
+            leaf: read_optional(buf)?,
         })
     }
 }
 
 impl EncodeSize for Marks {
     fn encode_size(&self) -> usize {
-        optional_size(self.block_slot) + optional_size(self.source) + optional_size(self.target)
+        let size = optional_size(self.block_slot)
+            + optional_size(self.source)
+            + optional_size(self.target);
+        #[cfg(feature = "pq")]
+        let size = size + optional_size(self.leaf);
+        size
     }
 }
 

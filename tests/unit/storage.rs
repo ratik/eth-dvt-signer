@@ -325,7 +325,8 @@ mod validator {
 
             let leaf = |store: &Store<_>, request: &DutyRequest| {
                 let message = state::message_of_root(&request.signing_root());
-                store.pq_assigned(&config.id, &message)
+                let assigned = store.pq_assigned(&config.id, &message);
+                assigned.map(|assigned| assigned.leaf)
             };
             let left = |store: &Store<_>| {
                 let (_, leaves) = store.pq_ceremony(&config.id).unwrap().installed().unwrap();
@@ -3445,7 +3446,8 @@ fn a_pq_ceremony_survives_restart() {
         let store = Store::init(context.child("fourth"), "node", committee)
             .await
             .unwrap();
-        assert_eq!(store.pq_assigned(&config.id, &message), Some(1));
+        let assigned = store.pq_assigned(&config.id, &message).unwrap();
+        assert_eq!((assigned.leaf, assigned.sequence), (1, 0));
         let (_, leaves) = store.pq_ceremony(&config.id).unwrap().installed().unwrap();
         assert_eq!(leaves.remaining(), 0);
     });

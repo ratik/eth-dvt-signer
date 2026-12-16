@@ -208,6 +208,8 @@ fn record(writer: &PrivateKey, sequence: u64, previous: Option<&SignedRecord>) -
                 block_slot: Some(100 + sequence),
                 source: Some(3),
                 target: Some(4),
+                #[cfg(feature = "pq")]
+                leaf: None,
             },
             written_at: 1_794_000_000_000,
         },

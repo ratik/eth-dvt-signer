@@ -29,7 +29,7 @@
 use super::{
     keyholder::{self, Keyholder},
     node::Node,
-    state::{Ceremony, openings_size, quorums_of, read_openings, write_openings},
+    state::{Assigned, Ceremony, openings_size, quorums_of, read_openings, write_openings},
     threshold::{self, LeafProof, Opening, Public},
     tprf::{self, Parties},
     vrf, wire, xmss,
@@ -132,9 +132,11 @@ pub enum Refusal {
     Storage = 7,
     #[error("it holds too many sessions")]
     Busy = 8,
+    #[error("its anchor does not let it open the leaf (its log says why)")]
+    Anchor = 9,
 }
 
-const REFUSALS: [Refusal; 9] = [
+const REFUSALS: [Refusal; 10] = [
     Refusal::NotAssigned,
     Refusal::NoShare,
     Refusal::Session,
@@ -144,6 +146,7 @@ const REFUSALS: [Refusal; 9] = [
     Refusal::Used,
     Refusal::Storage,
     Refusal::Busy,
+    Refusal::Anchor,
 ];
 
 fn read_count(buf: &mut impl Buf) -> Result<usize, CodecError> {
@@ -345,6 +348,9 @@ pub struct Holder<E: Storage + Spawner + Clock> {
     // shortcut: in memory, so a restart of this node gives every open leaf MAX_REVEALS more;
     // put the count in the keyholder's record if restarts can be forced from outside.
     revealed: BTreeMap<(CeremonyId, u32), u8>,
+    /// The leaves this process opened. The record on disk says the same, unless the disk was
+    /// put back under the running node: then this refuses a second randomizer.
+    opened: BTreeSet<(CeremonyId, u32)>,
 }
 
 impl<E: Storage + Spawner + Clock> Holder<E> {
@@ -354,7 +360,13 @@ impl<E: Storage + Spawner + Clock> Holder<E> {
             keyholders: BTreeMap::new(),
             sessions: HashMap::new(),
             revealed: BTreeMap::new(),
+            opened: BTreeSet::new(),
         }
+    }
+
+    /// Forgets the session `id` of `from`: its keyholder may not open the leaf.
+    pub fn forget(&mut self, (from, id): (&PublicKey, u64)) {
+        self.sessions.remove(&(from.clone(), id));
     }
 
     /// Answers `Commit`. `ceremony` and `leaf` are what this node's committed state has for the
@@ -394,6 +406,9 @@ impl<E: Storage + Spawner + Clock> Holder<E> {
                     randomizer,
                     openings,
                 };
+            }
+            Ok(None) if self.opened.contains(&(config.id.clone(), leaf)) => {
+                return Answer::Refused(Refusal::Used);
             }
             Ok(None) => {}
             Err(keyholder::Error::Used(_)) => return Answer::Refused(Refusal::Used),
@@ -491,6 +506,7 @@ impl<E: Storage + Spawner + Clock> Holder<E> {
         let session = self.sessions.remove(&at).expect("looked up above");
         match opened {
             Ok((randomizer, openings)) => {
+                self.opened.insert((session.ceremony.clone(), leaf));
                 self.revealed.remove(&(session.ceremony, leaf));
                 Answer::Opened {
                     randomizer,
@@ -658,6 +674,9 @@ pub async fn coordinate(
     }
 
     // 2. Their values, each checked against its commitment.
+    let started = deadline - STEP_TIMEOUT;
+    let since = |from: SystemTime| clock.current().duration_since(from).unwrap_or_default();
+    debug!(leaf, keyholders = committed.len(), after = ?since(started), "leanXMSS session: committed");
     let commitments: Vec<(u8, Value)> = committed.into_iter().collect();
     let members = |commitments: &[(u8, Value)]| {
         let peers = commitments
@@ -705,16 +724,22 @@ pub async fn coordinate(
 
     // 3. Their openings under the randomizer that all the values give.
     let revealed: Vec<(u8, Value)> = values.into_iter().collect();
+    debug!(leaf, after = ?since(started), "leanXMSS session: revealed");
+    let searching = clock.current();
     let (randomizer, _) = key
         .grind(leaf, &base(key, leaf, message, &revealed), message)
         .ok_or(SignError::NoCodeword)?;
+    // Every keyholder makes the same search before it answers: the number of trials is a
+    // matter of luck, and this node has just seen how long this one takes.
+    let search = since(searching);
+    debug!(leaf, ?search, after = ?since(started), "leanXMSS session: randomizer found");
     let open = Step::Open {
         reveals: revealed.iter().map(|(_, value)| *value).collect(),
     };
     members.iter().for_each(|peer| send(peer, &open));
     let mut have = BTreeMap::new();
     let (mut tried, mut answered) = (BTreeSet::new(), BTreeSet::new());
-    let deadline = clock.current() + STEP_TIMEOUT;
+    let deadline = clock.current() + STEP_TIMEOUT + 2 * search;
     loop {
         select! {
             answer = answers.recv() => {
@@ -845,6 +870,9 @@ struct Actor<E: Storage + Spawner + Clock, S> {
     executor: executor::Client,
     sender: Arc<Mutex<S>>,
     answers: Answers,
+    /// This node's BLS keyholder actor, which writes its anchor records: asked before a leaf is
+    /// opened. `None` in tests that have none.
+    keyholder: Option<crate::dkg::actor::Client>,
     /// The public file of each key this node has coordinated for.
     public: BTreeMap<CeremonyId, Public>,
 }
@@ -895,17 +923,35 @@ where
         match step {
             Step::Commit { ceremony, message } => {
                 let committed = self.executor.pq_assigned(ceremony, message).await;
-                let Ok(Some((ceremony, Some(leaf)))) = committed else {
+                let Ok(Some((ceremony, Some(Assigned { leaf, sequence })))) = committed else {
                     return Answer::Refused(Refusal::NotAssigned);
                 };
                 let now = context.current();
-                let at = (leaf, &message);
-                self.holder
-                    .commit((from, id), &ceremony, at, now, context)
-                    .await
+                let (session, at) = ((from, id), (leaf, &message));
+                let answer = self.holder.commit(session, &ceremony, at, now, context);
+                let answer = answer.await;
+                // A commitment is the start of a session that opens the leaf: this node's
+                // anchor record covers the assignment first, or the session is not held.
+                if let (Answer::Commitment(_), Some(keyholder)) = (&answer, &self.keyholder)
+                    && let Err(why) = keyholder.reserve_leaf(sequence).await
+                {
+                    warn!(ceremony = %ceremony.config.id, leaf, %why, "anchor: not opening the leaf");
+                    self.holder.forget(session);
+                    return Answer::Refused(Refusal::Anchor);
+                }
+                answer
             }
             Step::Reveal { commitments } => self.holder.reveal((from, id), commitments),
-            Step::Open { reveals } => self.holder.open((from, id), &reveals).await,
+            Step::Open { reveals } => {
+                let started = context.current();
+                let answer = self.holder.open((from, id), &reveals).await;
+                let took = context
+                    .current()
+                    .duration_since(started)
+                    .unwrap_or_default();
+                debug!(peer = ?from, ?took, ?answer, "leanXMSS leaf opened");
+                answer
+            }
         }
     }
 
@@ -916,7 +962,7 @@ where
             .map_err(|_| SignError::Stopped)?
             .ok_or(SignError::Unknown)?;
         let (key, _) = ceremony.installed().ok_or(SignError::NotInstalled)?;
-        let leaf = leaf.ok_or(SignError::NotAssigned)?;
+        let leaf = leaf.ok_or(SignError::NotAssigned)?.leaf;
         let node = &self.holder.node;
         if !self.public.contains_key(&id) {
             let public = node.public_file(&id).await.ok_or(SignError::Files)?;
@@ -971,14 +1017,15 @@ where
     }
 }
 
-/// Starts this node's signing actor: `node` reads the files the ceremonies left, and `sender`
-/// is the leanXMSS p2p channel. The caller routes `wire::Message::Sign` to the returned mailbox
+/// Starts this node's signing actor: `node` reads the files the ceremonies left, `keyholder`
+/// writes this node's anchor records, and `sender` is the leanXMSS p2p channel. The caller routes `wire::Message::Sign` to the returned mailbox
 /// and `wire::Message::Signed` to the returned [`Answers`].
 pub fn start<E, S>(
     context: E,
     node: Node<E>,
     identity: PublicKey,
     executor: executor::Client,
+    keyholder: Option<crate::dkg::actor::Client>,
     sender: S,
 ) -> (Handle<()>, mpsc::UnboundedSender<Message>, Answers)
 where
@@ -995,6 +1042,7 @@ where
         executor,
         sender: Arc::new(Mutex::new(sender)),
         answers: answers.clone(),
+        keyholder,
         public: BTreeMap::new(),
     };
     let handle = context.spawn(move |context| actor.run(context));

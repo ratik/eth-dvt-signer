@@ -516,6 +516,17 @@ impl EncodeSize for Command {
     }
 }
 
+/// Where a key signs a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Assigned {
+    pub leaf: u32,
+    /// The number of this assignment among all of every key, from 0, in the order consensus
+    /// made them. It goes back with the leaf counters if the state is rolled back, so the mark
+    /// a keyholder writes to the anchor before it opens a leaf (`anchor::Marks::leaf`) names
+    /// every leaf that may be open.
+    pub sequence: u64,
+}
+
 /// What a command did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
@@ -902,8 +913,8 @@ impl EncodeSize for Ceremony {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct State {
     ceremonies: BTreeMap<CeremonyId, Ceremony>,
-    /// The leaf of each message a key signs, by the ceremony's number.
-    assigned: BTreeMap<(u64, xmss::Message), u32>,
+    /// Where each message of a key is signed, by the ceremony's number.
+    assigned: BTreeMap<(u64, xmss::Message), Assigned>,
 }
 
 impl State {
@@ -943,26 +954,29 @@ impl State {
             Command::Manifest(signed) => ceremony.deal(signed),
             Command::Ready(ready) => ceremony.ready(ready),
             Command::Sign { message, .. } => {
-                let leaf = Self::assign(&mut self.assigned, ceremony, message)?;
-                Ok(Progress::Assigned(leaf))
+                let assigned = Self::assign(&mut self.assigned, ceremony, message)?;
+                Ok(Progress::Assigned(assigned.leaf))
             }
         }
     }
 
     /// The leaf of `message`: the one it has, or the key's next.
     fn assign(
-        assigned: &mut BTreeMap<(u64, xmss::Message), u32>,
+        assigned: &mut BTreeMap<(u64, xmss::Message), Assigned>,
         ceremony: &mut Ceremony,
         message: &xmss::Message,
-    ) -> Result<u32, Refusal> {
+    ) -> Result<Assigned, Refusal> {
         let at = (ceremony.number, *message);
-        if let Some(leaf) = assigned.get(&at) {
-            return Ok(*leaf);
+        if let Some(assigned) = assigned.get(&at) {
+            return Ok(*assigned);
         }
         let leaves = ceremony.leaves.as_mut().ok_or(Refusal::NotInstalled)?;
         let leaf = leaves.take().ok_or(Refusal::Exhausted)?;
-        assigned.insert(at, leaf);
-        Ok(leaf)
+        // Nothing is ever removed: the map's size is the number of assignments made.
+        let sequence = assigned.len() as u64;
+        let new = Assigned { leaf, sequence };
+        assigned.insert(at, new);
+        Ok(new)
     }
 
     /// The ceremony numbered `number`.
@@ -979,14 +993,14 @@ impl State {
         &mut self,
         number: u64,
         message: &xmss::Message,
-    ) -> Result<(u32, &Ceremony), Refusal> {
+    ) -> Result<(Assigned, &Ceremony), Refusal> {
         let ceremony = self
             .ceremonies
             .values_mut()
             .find(|ceremony| ceremony.number == number)
             .ok_or(Refusal::Unknown)?;
-        let leaf = Self::assign(&mut self.assigned, ceremony, message)?;
-        Ok((leaf, ceremony))
+        let assigned = Self::assign(&mut self.assigned, ceremony, message)?;
+        Ok((assigned, ceremony))
     }
 
     /// Whether [`Self::assign_duty`] would give `message` a leaf.
@@ -999,14 +1013,14 @@ impl State {
     }
 
     /// The leaf that the key of the ceremony `id` signs `message` at, if it has one.
-    pub fn assigned(&self, id: &CeremonyId, message: &xmss::Message) -> Option<u32> {
+    pub fn assigned(&self, id: &CeremonyId, message: &xmss::Message) -> Option<Assigned> {
         let number = self.ceremonies.get(id)?.number;
         self.assigned.get(&(number, *message)).copied()
     }
 
     /// Puts back an assignment read from disk.
-    pub fn restore_assigned(&mut self, number: u64, message: xmss::Message, leaf: u32) {
-        self.assigned.insert((number, message), leaf);
+    pub fn restore_assigned(&mut self, number: u64, message: xmss::Message, assigned: Assigned) {
+        self.assigned.insert((number, message), assigned);
     }
 
     pub fn get(&self, id: &CeremonyId) -> Option<&Ceremony> {

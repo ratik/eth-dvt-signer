@@ -90,33 +90,29 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
     assert_eq!(network.get(0, &format!("/pq/vrf/{CEREMONY}/1024")).0, 404);
 }
 
-/// The key of an installed ceremony is a validator key, named by 48 bytes as a deposit names it.
-/// Once the approvers activate it, a validator client's requests for it are authorized under
-/// the slashing protection of any key and signed by its keyholders, each at a leaf of its own.
-#[test]
-fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
-    use crate::eth2::{
-        activate_everywhere, attestation, block, fixture, refused, sign, signing_root,
-    };
-    use eth_dvt_signer::pq::{state::message_of_root, xmss};
-    const CEREMONY: &str = "approved.pq-duties";
-    let network = TestNetwork::start(NODES);
-    network.wait_for_ready(&network.all());
+/// The approvers start the ceremony `ceremony` of a key of `2^log_leaves` leaves that node 1
+/// deals, and every node installs it: the key as a validator key (48 bytes of 0x-hex) and as
+/// leanXMSS has it.
+pub(crate) fn install(
+    network: &TestNetwork,
+    ceremony: &str,
+    log_leaves: u8,
+) -> (String, eth_dvt_signer::pq::xmss::PublicKey) {
+    use eth_dvt_signer::pq::xmss;
     let identities: Vec<Value> = network
         .all()
         .into_iter()
         .map(|node| network.get(node, "/identity").1["identity"].clone())
         .collect();
-    // Eight leaves: the check of the key takes one.
     let request = json!({
-        "ceremony_id": CEREMONY,
+        "ceremony_id": ceremony,
         "participants": identities,
         "dealer": identities[1],
-        "log_leaves": 3,
+        "log_leaves": log_leaves,
         "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
         "vrf_depth": 10,
     });
-    let status = format!("/pq/status/{CEREMONY}");
+    let status = format!("/pq/status/{ceremony}");
     assert_eq!(network.approved(0, "pq-start", request).0, 202);
     network.wait_until("every node installs the leanXMSS key", || {
         network
@@ -132,7 +128,24 @@ fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
         .to_string();
     let key = format!("0x{}{public}", "00".repeat(8));
     let public: [u8; xmss::PUBLIC_KEY_LEN] = hex::decode(&public).unwrap().try_into().unwrap();
-    let public = xmss::PublicKey::from_bytes(&public);
+    (key, xmss::PublicKey::from_bytes(&public))
+}
+
+/// The key of an installed ceremony is a validator key, named by 48 bytes as a deposit names it.
+/// Once the approvers activate it, a validator client's requests for it are authorized under
+/// the slashing protection of any key and signed by its keyholders, each at a leaf of its own.
+#[test]
+fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
+    use crate::eth2::{
+        activate_everywhere, attestation, block, fixture, refused, sign, signing_root,
+    };
+    use eth_dvt_signer::pq::{state::message_of_root, xmss};
+    const CEREMONY: &str = "approved.pq-duties";
+    let network = TestNetwork::start(NODES);
+    network.wait_for_ready(&network.all());
+    // Eight leaves: the check of the key takes one.
+    let (key, public) = install(&network, CEREMONY, 3);
+    let status = format!("/pq/status/{CEREMONY}");
     // The signature of `body`'s duty through node `via`, checked against the key.
     let signed = |via: usize, body: &Value| {
         let (code, answer) = sign(&network, via, &key, body);

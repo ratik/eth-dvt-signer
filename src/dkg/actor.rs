@@ -102,6 +102,14 @@ pub enum Message {
     },
     /// The outcome of an anchor record write (`anchor`).
     Anchored(Anchored),
+    /// Research (`pq`): this node is about to open a leaf of the leanXMSS leaf assignment
+    /// `sequence` in a new session. `Ok` once its anchor record covers the assignment (at once
+    /// without an anchor); `Err` with the reason if the anchor refuses it or does not answer.
+    #[cfg(feature = "pq")]
+    ReserveLeaf {
+        sequence: u64,
+        response: oneshot::Sender<Result<(), String>>,
+    },
     /// The executor confirmed this node's chain against the anchor's records.
     AnchorConfirmed,
     /// A message from a peer on the DKG channel (the sender is authenticated by p2p).
@@ -237,6 +245,16 @@ impl Client {
     /// This node's identity.
     pub const fn me(&self) -> &PublicKey {
         &self.me
+    }
+
+    /// Research (`pq`): [Message::ReserveLeaf], answered.
+    #[cfg(feature = "pq")]
+    pub async fn reserve_leaf(&self, sequence: u64) -> Result<(), String> {
+        let (response, receiver) = oneshot::channel();
+        let reserve = Message::ReserveLeaf { sequence, response };
+        let stopping = || "the keyholder is stopping".to_string();
+        self.actor.send(reserve).map_err(|_| stopping())?;
+        receiver.await.map_err(|_| stopping())?
     }
 
     /// Participants of every ceremony.
@@ -428,6 +446,9 @@ pub enum Held {
     ),
     /// For a peer's request: the reply to send.
     Peer(PublicKey, sign_wire::Message),
+    /// Research (`pq`): the answer to [Message::ReserveLeaf].
+    #[cfg(feature = "pq")]
+    Leaf(oneshot::Sender<Result<(), String>>),
 }
 
 pub struct Actor<
@@ -664,6 +685,25 @@ impl<
                     }
                 }
                 Message::Anchored(outcome) => self.on_anchored(outcome),
+                #[cfg(feature = "pq")]
+                Message::ReserveLeaf { sequence, response } => {
+                    let refusal = self
+                        .anchor
+                        .as_ref()
+                        .and_then(|anchor| anchor.leaf_refusal(sequence));
+                    match refusal {
+                        Some(why) => {
+                            let _ = response.send(Err(why));
+                        }
+                        None => {
+                            let needed = crate::anchor::Marks {
+                                leaf: Some(sequence),
+                                ..Default::default()
+                            };
+                            self.give(Some(needed), Held::Leaf(response));
+                        }
+                    }
+                }
                 Message::AnchorConfirmed => {
                     if let Some(anchor) = &mut self.anchor {
                         anchor.confirm();
@@ -1585,6 +1625,10 @@ impl<
                     .send(Recipients::One(from), reply.encode(), false);
                 crate::hooks::crash_point("after-partial-send");
             }
+            #[cfg(feature = "pq")]
+            Held::Leaf(response) => {
+                let _ = response.send(Ok(()));
+            }
         }
     }
 
@@ -1668,6 +1712,16 @@ impl<
                 // Whichever write it was: a partial held while a heartbeat was in flight waits
                 // for that write too, and would otherwise wait for the anchor's return.
                 for held in anchor.failed(now, attempted) {
+                    // A leaf is opened only under a written record: there is no floor that
+                    // makes a second opening of it harmless.
+                    #[cfg(feature = "pq")]
+                    let held = match held {
+                        Held::Leaf(response) => {
+                            let _ = response.send(Err(format!("the anchor did not answer: {why}")));
+                            continue;
+                        }
+                        held => held,
+                    };
                     self.deliver(held);
                 }
             }

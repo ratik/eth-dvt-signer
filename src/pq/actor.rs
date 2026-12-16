@@ -239,14 +239,15 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
 /// manifests it deals, and its policy for other dealers (`Node::attested`).
 ///
 /// With it starts the node's signing actor (`signing`), which reads the same files; the client
-/// asks it for signatures.
+/// asks it for signatures. `keyholder` is the node's BLS keyholder actor, which writes its
+/// anchor records.
 pub fn start<E, S, R>(
     context: E,
     prefix: &str,
     signer: PrivateKey,
     cipher: Option<Cipher>,
     attestation: (Option<Arc<Attester>>, Option<Trust>),
-    executor: executor::Client,
+    (executor, keyholder): (executor::Client, Option<crate::dkg::actor::Client>),
     channel: (S, R),
 ) -> (Vec<Handle<()>>, signing::Client)
 where
@@ -268,6 +269,7 @@ where
         files(context.child("signing_files")),
         signer.public_key(),
         executor.clone(),
+        keyholder,
         sender.clone(),
     );
     let steps = signing.clone();

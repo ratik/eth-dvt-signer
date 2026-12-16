@@ -345,7 +345,9 @@ above (the session and the openings):
   that was made is made again by any node, with no new session: nothing stores signatures.
 - The limit: a keyholder reveals 4 times for one leaf, then refuses the leaf. The count is in
   memory, so a restart of the node gives 4 more.
-- Each step waits 5 s. A keyholder forgets a session it did not open after 30 s.
+- Each step waits 5 s; the last one waits twice the coordinator's own search for the
+  randomizer more, since every keyholder makes that search before it answers. A keyholder
+  forgets a session it did not open after 30 s.
 
 Not built:
 - The signed transcript. A keyholder outside the session cannot open the session's randomizer.
@@ -356,13 +358,58 @@ Not built:
   needs a new leaf, and today the state gives a message one leaf only.
 - Duties. The key signs nothing by itself: no duty types, no slashing rules for them, no
   Web3Signer endpoint (§4.5). Each signature needs the approvers.
-- The leaf counters in the anchor's marks, and the keyholder's record under the anchor.
+- Done since (below): the leaves under the anchor.
 - A keyholder searches and syncs its record inside its actor: one opening at a time per node.
 
 Tests: the keyholder's rules and a coordinator against four keyholders with real files
 (`tests/unit/pq/signing.rs`: a silent keyholder, a wrong opening, the limit, a second
 randomizer at a leaf); the simulated network (`tests/pq.rs`); real processes with the
 approvers (`tests/e2e/pq.rs`).
+
+#### Leaves under the anchor (2026-12-15)
+
+A used leaf must never open for a second message or a second randomizer, whatever is put back:
+a keyholder's record of openings, a node's whole disk, or the state of the whole network. The
+WORM anchor (docs/anchor.md) is outside all of them, so the rule is written there.
+
+- The state numbers the leaf assignments of every key together, from 0, in the order consensus
+  makes them (`pq::state::Assigned::sequence`). The number goes back with the leaf counters when
+  the state is rolled back: the leaves a rollback makes free again are exactly the assignments
+  above the number the state went back to.
+- An anchor record has one mark more, `leaf`: the highest assignment whose leaf its writer may
+  open. Before a keyholder commits in a session that would open a leaf, its record covers the
+  assignment. A record that raises the mark raises it 64 further (`LEAF_RESERVE`), so one write
+  serves the next 64 assignments of the cluster.
+- At start a node reads the anchor as for the BLS marks. In a new session it opens no leaf
+  whose assignment is at or below the leaf mark of its own latest record (it may have opened
+  that leaf before its record of openings was lost), or at or below the anchored one, the
+  second highest of all nodes (the network may have, before its state was). A leaf it did open
+  it still gives again from its record of openings, with the same randomizer.
+- There is no degraded mode for leaves. If the anchor does not answer a write, the keyholder
+  opens what its last record covers and nothing above. If the anchor did not answer at start,
+  it opens no leaf in a new session until it is restarted with the anchor reachable. The BLS
+  partials keep their own rule (the restart floor).
+- A node also keeps in memory the leaves it opened since it started, so a record of openings
+  put back under a running node does not open one again.
+- An acknowledged rollback (`mpc-admin anchor acknowledge`) carries the leaf mark as a floor,
+  with the other marks.
+
+What it costs:
+- A keyholder that restarts opens none of the assignments between its last opening and its
+  mark: at most 64, counted over all keys. With one node restarting, the other three sign.
+  Two nodes of four restarting together miss those duties.
+- After an acknowledged rollback of the whole network the state gives out the old leaves
+  again, and every one of them is refused: the validators sign nothing until the assignments
+  pass the mark. Nothing moves the counters forward but duties. To do: an approved command
+  that sets a key's counter past the mark.
+- A build with `pq` writes records of its own version (2): it does not share an anchor with a
+  build without it.
+- A node without `--anchor` has none of this, as it has no anchor for BLS.
+
+Tests: the keeper's rules (`tests/unit/anchor.rs`); on real processes with a `file://` anchor,
+a leanXMSS vote is signed, the whole network is put back to before it, the approvers
+acknowledge, the state gives the same leaf to another vote, and no keyholder opens it
+(`tests/e2e/anchor.rs`, an_7).
 
 #### Finding the keyholder that sent a bad share
 
@@ -510,7 +557,7 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
 1. Done: the commit-reveal messages and the session limit per leaf (§4.4).
 2. Done: `src/pq`: dealer keygen, partials, combine, tests against `py-lean-pq` (§4.1).
 3. Done: `cpk` size and keygen time (§6.3).
-4. Leaf allocation: done in the state machine; not in the anchor.
+4. Leaf allocation: done in the state machine, and under the anchor (§4.4).
 5. Done: signing (commit, reveal, open) for messages the approvers approve (§4.4).
 6. PQ duties: done for the block, the attestation, the PTC vote and the proposer's preferences
    (§4.5). Not done: the aggregate, the exit, the preregistration, a validator client.

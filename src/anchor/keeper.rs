@@ -33,6 +33,12 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a degraded keyholder tries the anchor again.
 pub const RETRY: Duration = Duration::from_secs(30);
 
+/// Research (`pq`): a record that raises the leaf mark raises it this far past what is asked,
+/// so one record covers the next assignments too. A keyholder that restarts opens none of the
+/// assignments its last record covers, opened or not: at most this many.
+#[cfg(feature = "pq")]
+pub const LEAF_RESERVE: u64 = 64;
+
 /// What a duty needs its keyholder's record to cover before the keyholder gives a partial: a
 /// block's slot; an attestation's source and target. Nothing for the other kinds (not slashable:
 /// the restart floor bounds PTC votes and envelopes).
@@ -125,6 +131,10 @@ pub struct Keeper<R> {
     held: Vec<(Marks, R)>,
     /// The anchored marks read at start: no new duty at or below them.
     anchored: Marks,
+    /// Research (`pq`): the leaf mark of this node's own record at start. `Err` if the anchor
+    /// did not answer at start: what this node opened before is not known.
+    #[cfg(feature = "pq")]
+    own_leaf: Result<Option<u64>, ()>,
     /// Whether this node's chain holds what the records name (the gate).
     confirmed: bool,
     /// The anchor could not be read or written: partials are given under the restart floor
@@ -148,6 +158,11 @@ impl<R> Keeper<R> {
         height: u64,
         digest: Digest,
     ) -> Self {
+        #[cfg(feature = "pq")]
+        let own_leaf = match &reading {
+            Some((_, head, _)) => Ok(head.as_ref().and_then(|head| head.record.marks.leaf)),
+            None => Err(()),
+        };
         let (generation, anchored, confirmed, head, head_known, degraded) = match reading {
             Some((view, head, confirmed)) => (
                 view.generation(),
@@ -170,6 +185,8 @@ impl<R> Keeper<R> {
             writing: None,
             held: Vec::new(),
             anchored,
+            #[cfg(feature = "pq")]
+            own_leaf,
             confirmed,
             degraded,
             unanchored: Marks::default(),
@@ -243,7 +260,42 @@ impl<R> Keeper<R> {
         })
     }
 
+    /// Research (`pq`): why this keyholder opens no leaf of the assignment `sequence` in a new
+    /// session, if it does not: the leaf may have been opened before this node started (by it,
+    /// before its record of openings was rolled back, or by the network, before its state was),
+    /// or the anchor cannot say.
+    #[cfg(feature = "pq")]
+    pub fn leaf_refusal(&self, sequence: u64) -> Option<String> {
+        if !self.confirmed {
+            return self.gate_refusal();
+        }
+        let Ok(own) = self.own_leaf else {
+            return Some(
+                "the anchor did not answer when this node started: restart it when the anchor \
+                 answers"
+                    .to_string(),
+            );
+        };
+        if let Some(mark) = own.max(self.anchored.leaf).filter(|mark| sequence <= *mark) {
+            return Some(format!(
+                "leaf assignment {sequence} is at or below the leaf mark {mark} of the anchor at \
+                 this node's start: its leaf may be open already"
+            ));
+        }
+        let covered = self.head_marks().leaf.is_some_and(|mark| sequence <= mark);
+        (self.degraded && !covered).then(|| "the anchor does not answer".to_string())
+    }
+
     fn job(&self, marks: Marks) -> Job {
+        // A higher leaf mark is written with room for the next assignments.
+        #[cfg(feature = "pq")]
+        let marks = Marks {
+            leaf: match marks.leaf {
+                Some(leaf) if Some(leaf) > self.head_marks().leaf => Some(leaf + LEAF_RESERVE),
+                leaf => leaf,
+            },
+            ..marks
+        };
         Job {
             marks,
             height: self.height,

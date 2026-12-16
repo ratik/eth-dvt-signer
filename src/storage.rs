@@ -183,9 +183,9 @@ enum Value {
     #[cfg(feature = "pq")]
     PqCeremony(Box<crate::pq::state::Ceremony>),
     /// The message a threshold leanXMSS key signs at a leaf (stored under its ceremony's number
-    /// and the leaf).
+    /// and the leaf), and the number of the assignment among all.
     #[cfg(feature = "pq")]
-    PqAssigned(crate::pq::xmss::Message),
+    PqAssigned(crate::pq::xmss::Message, u64),
 }
 
 fn write_optional_u64(value: Option<u64>, buf: &mut impl BufMut) {
@@ -428,9 +428,10 @@ impl Write for Value {
                 ceremony.write(buf);
             }
             #[cfg(feature = "pq")]
-            Self::PqAssigned(message) => {
+            Self::PqAssigned(message, sequence) => {
                 20u8.write(buf);
                 buf.put_slice(message);
+                sequence.write(buf);
             }
         }
     }
@@ -561,7 +562,10 @@ impl Read for Value {
                 crate::pq::state::Ceremony::read(buf)?,
             ))),
             #[cfg(feature = "pq")]
-            20 => Ok(Self::PqAssigned(crate::pq::xmss::Message::read(buf)?)),
+            20 => Ok(Self::PqAssigned(
+                crate::pq::xmss::Message::read(buf)?,
+                u64::read(buf)?,
+            )),
             tag => Err(CodecError::InvalidEnum(tag)),
         }
     }
@@ -600,7 +604,7 @@ impl EncodeSize for Value {
             #[cfg(feature = "pq")]
             Self::PqCeremony(ceremony) => ceremony.encode_size(),
             #[cfg(feature = "pq")]
-            Self::PqAssigned(_) => crate::pq::xmss::MESSAGE_LEN,
+            Self::PqAssigned(..) => crate::pq::xmss::MESSAGE_LEN + u64::SIZE,
         }
     }
 }
@@ -926,8 +930,15 @@ impl<E: Context> Store<E> {
                     pq.restore(ceremony.as_ref().clone());
                 }
                 #[cfg(feature = "pq")]
-                ((PQ_ASSIGNED_PREFIX, number, leaf), Some(Value::PqAssigned(message))) => {
-                    pq.restore_assigned(number, *message, leaf as u32);
+                (
+                    (PQ_ASSIGNED_PREFIX, number, leaf),
+                    Some(Value::PqAssigned(message, sequence)),
+                ) => {
+                    let assigned = crate::pq::state::Assigned {
+                        leaf: leaf as u32,
+                        sequence: *sequence,
+                    };
+                    pq.restore_assigned(number, *message, assigned);
                 }
                 // Read above.
                 ((EPOCH_PREFIX, _, 0), Some(Value::Epoch(_))) => {}
@@ -991,7 +1002,7 @@ impl<E: Context> Store<E> {
         &self,
         id: &crate::dkg::CeremonyId,
         message: &crate::pq::xmss::Message,
-    ) -> Option<u32> {
+    ) -> Option<crate::pq::state::Assigned> {
         self.pq.assigned(id, message)
     }
 
@@ -1368,15 +1379,17 @@ impl<E: Context> Store<E> {
                             #[cfg(feature = "pq")]
                             if let Some(number) = leanxmss {
                                 let message = crate::pq::state::message_of_root(&root);
-                                if let Ok((leaf, ceremony)) = self.pq.assign_duty(number, &message)
+                                if let Ok((assigned, ceremony)) =
+                                    self.pq.assign_duty(number, &message)
                                 {
+                                    let leaf = u64::from(assigned.leaf);
                                     metadata.put_value(
                                         key(PQ_CEREMONY_PREFIX, number, 0),
                                         Value::PqCeremony(Box::new(ceremony.clone())),
                                     );
                                     metadata.put_value(
-                                        key(PQ_ASSIGNED_PREFIX, number, u64::from(leaf)),
-                                        Value::PqAssigned(message),
+                                        key(PQ_ASSIGNED_PREFIX, number, leaf),
+                                        Value::PqAssigned(message, assigned.sequence),
                                     );
                                 }
                             }
@@ -1622,10 +1635,12 @@ impl<E: Context> Store<E> {
                             }
                             if let (Ok(Progress::Assigned(leaf)), Command::Sign { message, .. }) =
                                 (outcome, command.as_ref())
+                                && let Some(assigned) =
+                                    self.pq.assigned(command.ceremony(), message)
                             {
                                 metadata.put_value(
                                     key(PQ_ASSIGNED_PREFIX, ceremony.number, u64::from(leaf)),
-                                    Value::PqAssigned(*message),
+                                    Value::PqAssigned(*message, assigned.sequence),
                                 );
                             }
                         }

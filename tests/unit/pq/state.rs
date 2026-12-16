@@ -472,7 +472,11 @@ fn an_installed_key_gives_each_message_one_leaf_until_none_is_left() {
         state.apply(&sign(&config, 1), committee, 4),
         Ok(Progress::Assigned(1))
     );
-    assert_eq!(state.assigned(&config.id, &message(1)), Some(1));
+    let first = Assigned {
+        leaf: 1,
+        sequence: 0,
+    };
+    assert_eq!(state.assigned(&config.id, &message(1)), Some(first));
     assert_eq!(
         state.apply(&sign(&config, 2), committee, 5),
         Err(Refusal::Exhausted)

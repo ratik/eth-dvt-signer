@@ -290,7 +290,12 @@ pub enum Message {
     PqAssigned {
         id: CeremonyId,
         message: crate::pq::xmss::Message,
-        response: oneshot::Sender<Option<(crate::pq::state::Ceremony, Option<u32>)>>,
+        response: oneshot::Sender<
+            Option<(
+                crate::pq::state::Ceremony,
+                Option<crate::pq::state::Assigned>,
+            )>,
+        >,
     },
     /// A dealer log of this node (sent by the DKG actor, no answer).
     SubmitLog {
@@ -497,7 +502,13 @@ impl Client {
         &self,
         id: CeremonyId,
         message: crate::pq::xmss::Message,
-    ) -> Result<Option<(crate::pq::state::Ceremony, Option<u32>)>, Stopped> {
+    ) -> Result<
+        Option<(
+            crate::pq::state::Ceremony,
+            Option<crate::pq::state::Assigned>,
+        )>,
+        Stopped,
+    > {
         let (response, receiver) = oneshot::channel();
         self.sender
             .send(Message::PqAssigned {
