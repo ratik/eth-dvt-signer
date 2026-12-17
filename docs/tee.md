@@ -522,6 +522,22 @@ The commands:
   - at least three nodes wrote records;
   - no node's console shows the anchor unreachable or a record not written;
   - every node confirmed its chain against the records (`GET /status`: `confirmed`).
+
+  A leanXMSS key needs the anchor (`docs/anchor.md`), so `pq` and `mixed` always use the bucket
+  and make it if it is missing. `mixed`'s SEV-SNP guests are outside GCP and have no metadata
+  server. They write with a key of a service account of their own, `ANCHOR_SA` (default
+  `mpc-anchor@<project>`), passed with `--anchor-service-account` in their configuration. That
+  account may only create and read the bucket's objects (`anchor-up` binds it). The test account
+  cannot make service accounts, so the project's owner makes it and its key once:
+
+  ```sh
+  gcloud iam service-accounts create mpc-anchor --project=<project>
+  gcloud iam service-accounts keys create ~/eth-mpc-it/gcp/anchor-key.json \
+    --iam-account=mpc-anchor@<project>.iam.gserviceaccount.com
+  ```
+
+  The key is in the guests' configuration, so the servers' operator can read it: it grants
+  nothing more than the guests' own writes. Delete it when the tests end.
 - **VM lifetime.** VMs, their disks and addresses exist only while a command runs. A `trap`
   deletes them on any exit. `run`, `upgrade` and `down` also release every key to nobody. `up`
   leaves its VMs running until `down DIR`. `teardown` removes whatever any command left.

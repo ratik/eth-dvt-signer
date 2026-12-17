@@ -360,6 +360,11 @@ struct Args {
     #[arg(long, requires = "approvers")]
     anchor: Option<String>,
 
+    /// A Google service account's key (JSON) for a `gs://` anchor, for a node outside GCP, which
+    /// has no metadata server to take credentials from.
+    #[arg(long, requires = "anchor")]
+    anchor_service_account: Option<PathBuf>,
+
     /// How often an idle keyholder writes an anchor record while blocks are applied (seconds).
     #[arg(long, default_value_t = 600)]
     anchor_heartbeat_secs: u64,
@@ -828,7 +833,11 @@ fn main() {
                 administration: administration.clone(),
                 anchor: args.anchor.clone().map(|location| engine::AnchorConfig {
                     location,
-                    options: Vec::new(),
+                    options: args
+                        .anchor_service_account
+                        .iter()
+                        .map(|key| ("google_service_account".into(), key.display().to_string()))
+                        .collect(),
                     heartbeat: Duration::from_secs(args.anchor_heartbeat_secs.max(1)),
                     acknowledgment: acknowledgment.clone(),
                 }),

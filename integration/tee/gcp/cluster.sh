@@ -213,12 +213,13 @@ restart_vm() {
 refused_by() { wait_serial "$1" "refusing to start.*$2" "$3"; }
 
 # anchor_writers N: at least N nodes have records in this run's anchor (one directory per node's
-# key, records `<sequence>` under it, docs/anchor.md).
+# key, records `<sequence>` under it, docs/anchor.md; leanXMSS leaves under `leaves/` are not).
 anchor_writers() {
 	local writers
 	writers="$(gcloud storage ls --recursive "$ANCHOR/**" 2>/dev/null | "$PY" -c '
 import sys
-nodes = {line.rstrip().rsplit("/", 2)[-2] for line in sys.stdin if line.rstrip().rsplit("/", 1)[-1].isdigit()}
+nodes = {line.rstrip().rsplit("/", 2)[-2] for line in sys.stdin
+         if line.rstrip().rsplit("/", 1)[-1].isdigit() and "/leaves/" not in line}
 print(len(nodes))')"
 	echo "anchor: $writers node(s) wrote records" >&2
 	[ "${writers:-0}" -ge "$1" ]

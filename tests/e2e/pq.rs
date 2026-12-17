@@ -922,3 +922,133 @@ fn leanxmss_signing_capacity() {
         }
     }
 }
+
+/// A measurement, not a check: many leanXMSS validators at once, as the attestations of one slot
+/// come from different validators. `PQ_KEYS` keys (default 30) of 2^5 leaves are made by
+/// ceremonies started together, the dealers in turn; then bursts of `PQ_BURSTS` attestations
+/// (default 10,20,30), each by another key, each burst at a new target. Prints the time to make
+/// the keys and each burst's latencies.
+///
+/// ```sh
+/// PQ_KEYS=30 PQ_BURSTS=10,20,30 cargo test --release --features test-hooks,pq --test e2e \
+///   leanxmss_capacity_of_many_keys -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "a measurement: a release build, minutes"]
+fn leanxmss_capacity_of_many_keys() {
+    use std::time::Instant;
+    const DEADLINE_MS: f64 = 4000.0;
+    let count = |name: &str, default: &str| -> Vec<usize> {
+        let value = std::env::var(name).unwrap_or_else(|_| default.into());
+        value
+            .split(',')
+            .map(|n| n.trim().parse().unwrap())
+            .collect()
+    };
+    let keys = count("PQ_KEYS", "30")[0];
+    let bursts = count("PQ_BURSTS", "10,20,30");
+    assert!(
+        bursts.iter().all(|burst| *burst <= keys),
+        "a burst larger than PQ_KEYS"
+    );
+    let network = TestNetwork::start(NODES);
+    network.wait_for_ready(&network.all());
+    let identities: Vec<Value> = network
+        .all()
+        .into_iter()
+        .map(|node| network.get(node, "/identity").1["identity"].clone())
+        .collect();
+
+    let started = Instant::now();
+    let ceremonies: Vec<String> = (0..keys).map(|k| format!("approved.pq-load-{k}")).collect();
+    for (k, ceremony) in ceremonies.iter().enumerate() {
+        let request = json!({
+            "ceremony_id": ceremony,
+            "participants": identities,
+            "dealer": identities[k % NODES],
+            "log_leaves": 5,
+            "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
+            "vrf_depth": 10,
+        });
+        assert_eq!(network.approved(0, "pq-start", request).0, 202);
+        // The next approval's nonce comes from the committed state: this one applied first.
+        let status = format!("/pq/status/{ceremony}");
+        network.wait_until("the ceremony starts", || network.get(0, &status).0 == 200);
+    }
+    let installed = |ceremony: &str| {
+        let status = format!("/pq/status/{ceremony}");
+        network
+            .all()
+            .into_iter()
+            .all(|node| network.get(node, &status).1["installed"] == true)
+    };
+    for ceremony in &ceremonies {
+        network.wait_until("every node installs the key", || installed(ceremony));
+    }
+    let made = started.elapsed().as_secs_f64();
+    let validators: Vec<String> = ceremonies
+        .iter()
+        .map(|ceremony| {
+            let status = network.get(0, &format!("/pq/status/{ceremony}")).1;
+            let public = status["public_key"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x");
+            format!("0x{}{public}", "00".repeat(8))
+        })
+        .collect();
+    let started = Instant::now();
+    for validator in &validators {
+        crate::eth2::activate_everywhere(&network, 0, validator);
+    }
+    let activated = started.elapsed().as_secs_f64();
+    println!(
+        "\n4 processes on loopback, one machine, release build; 3 of 4; {keys} keys of 2^5 leaves"
+    );
+    println!(
+        "  made in {made:.0} s ({:.1} s a key), activated in {activated:.0} s",
+        made / keys as f64
+    );
+
+    for (at, burst) in bursts.iter().enumerate() {
+        let target = at as u64 + 2;
+        let bodies: Vec<Value> = (0..*burst)
+            .map(|_| crate::eth2::attestation(target - 1, target, 1))
+            .collect();
+        let started = Instant::now();
+        let samples: Vec<(f64, bool)> = std::thread::scope(|scope| {
+            let requests: Vec<_> = bodies
+                .iter()
+                .zip(&validators)
+                .enumerate()
+                .map(|(i, (body, validator))| {
+                    let network = &network;
+                    scope.spawn(move || {
+                        let sent = Instant::now();
+                        let (code, answer) = network.eth2_sign(i % NODES, validator, body);
+                        if code != 200 {
+                            println!("  not signed: {code} {answer}");
+                        }
+                        (sent.elapsed().as_secs_f64() * 1000.0, code == 200)
+                    })
+                })
+                .collect();
+            requests
+                .into_iter()
+                .map(|request| request.join().unwrap())
+                .collect()
+        });
+        let wall = started.elapsed().as_secs_f64() * 1000.0;
+        let signed = samples.iter().filter(|sample| sample.1).count();
+        let mut times: Vec<f64> = samples.iter().map(|sample| sample.0).collect();
+        times.sort_by(f64::total_cmp);
+        let pick = |p: usize| times[(times.len() * p / 100).min(times.len() - 1)];
+        let in_time = times.iter().filter(|ms| **ms <= DEADLINE_MS).count();
+        println!(
+            "  {burst:>4} at once  signed {signed:>4}  within 4 s {in_time:>4}  p50 {:>6.0}  p95 {:>6.0}  max {:>6.0}  all in {wall:>6.0} ms",
+            pick(50),
+            pick(95),
+            times[times.len() - 1],
+        );
+    }
+}

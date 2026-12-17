@@ -131,6 +131,7 @@ print("done" if s["installed"] or s["failed"] else "keyholders" if s["manifest_d
 			check "node $i: the dealer's attestation verified (console)" pq_attested "$i"
 	done
 	check "a duty signed after the ceremony" duty 1 0 1 2 3
+	check "anchor: every node read and wrote it without degrading (consoles)" anchor_answered
 }
 
 pq() {
@@ -144,8 +145,10 @@ pq() {
 	failed=0
 	hold "$CLUSTER_BUSY"
 	trap cluster_teardown EXIT
-	ANCHOR=
-	log "run $run: image $image, a leanXMSS key of 2^$PQ_LOG_LEAVES leaves, dealer node $PQ_DEALER"
+	# A leanXMSS key needs the anchor (docs/anchor.md): the test bucket, made if missing.
+	[ -s "$ANCHOR_FILE" ] || anchor_up
+	ANCHOR="$(cat "$ANCHOR_FILE")/${run##*/}"
+	log "run $run: image $image, a leanXMSS key of 2^$PQ_LOG_LEAVES leaves, dealer node $PQ_DEALER, anchor $ANCHOR"
 
 	operator_certificates
 	approver_set

@@ -3,7 +3,9 @@
 //! reads the dealer's files from it, and serves its own, over the leanXMSS p2p channel (`wire`).
 //!
 //! One step runs at a time: a keyholder that fetches a key, and a dealer that makes one, do
-//! nothing else here until it is done. This actor signs nothing.
+//! nothing else here until it is done. Peers' reads of this node's files do not wait for it: the
+//! receiver serves them, so two nodes that fetch from each other do not each wait for the other's
+//! step. This actor signs nothing.
 
 use super::{
     node::{Error, File, Node, PIECE, Source, Trust},
@@ -45,15 +47,6 @@ pub enum Message {
     Ceremony(Ceremony),
     /// A block was applied.
     Tick,
-    /// A peer reads a file (`wire::Message::Request`).
-    Request {
-        from: PublicKey,
-        id: u64,
-        ceremony: CeremonyId,
-        file: File,
-        offset: u64,
-        len: u32,
-    },
 }
 
 /// The reads that wait for a response: `(the peer asked, where its answer goes)` by request id.
@@ -174,25 +167,6 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                         self.step(&id, &clock, &mut rng).await;
                     }
                 }
-                Message::Request {
-                    from,
-                    id,
-                    ceremony,
-                    file,
-                    offset,
-                    len,
-                } => {
-                    let bytes = self
-                        .node
-                        .read(&ceremony, file, offset, len.min(PIECE))
-                        .await;
-                    let response = wire::Message::Response { id, bytes };
-                    self.sender.lock().expect("not poisoned").send(
-                        Recipients::One(from),
-                        response.encode(),
-                        false,
-                    );
-                }
             }
         }
     }
@@ -268,6 +242,7 @@ where
     R: Receiver<PublicKey = PublicKey>,
 {
     let (sender, mut receiver) = channel;
+    let mut responses = sender.clone();
     let files = |context: E| {
         Node::new(
             context,
@@ -309,6 +284,8 @@ where
             actor.run(clock, context)
         }
     });
+    // Serves peers' reads beside the actor, from the same files.
+    let files_served = files(context.child("served_files"));
     let receiver_handle = context.child("receiver").spawn(move |_| async move {
         while let Ok((from, bytes)) = receiver.recv().await {
             match wire::Message::decode(bytes) {
@@ -319,17 +296,11 @@ where
                     offset,
                     len,
                 }) => {
-                    let request = Message::Request {
-                        from,
-                        id,
-                        ceremony,
-                        file,
-                        offset,
-                        len,
-                    };
-                    if actor.send(request).is_err() {
-                        return;
-                    }
+                    let bytes = files_served
+                        .read(&ceremony, file, offset, len.min(PIECE))
+                        .await;
+                    let response = wire::Message::Response { id, bytes };
+                    responses.send(Recipients::One(from), response.encode(), false);
                 }
                 Ok(wire::Message::Response { id, bytes }) => pending.answer(&from, id, bytes),
                 Ok(wire::Message::Sign { id, step }) => {

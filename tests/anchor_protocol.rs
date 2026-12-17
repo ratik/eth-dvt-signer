@@ -247,6 +247,11 @@ async fn exercise(store: &AnchorStore) {
         Some(document.clone())
     );
     assert_eq!(store.acknowledgments().await.unwrap(), vec![document]);
+    // A leanXMSS leaf: bound once, create-only; the same bytes bind again, others do not.
+    assert!(store.bind_leaf(&[7; 40], 3, &[1; 61]).await.unwrap());
+    assert!(store.bind_leaf(&[7; 40], 3, &[1; 61]).await.unwrap());
+    assert!(!store.bind_leaf(&[7; 40], 3, &[2; 61]).await.unwrap());
+    assert_eq!(store.nodes().await.unwrap(), vec![writer.public_key()]);
 }
 
 fn record_key(prefix: &str) -> String {
@@ -333,5 +338,40 @@ fn gcs_writes_create_only() {
             assert_eq!(headers["x-goog-if-generation-match"], "0");
             assert_eq!(headers["authorization"], "Bearer test-token");
         }
+    });
+}
+
+/// A leanXMSS leaf bound in a real bucket, with the credentials a node outside the cloud has:
+///
+/// ```sh
+/// ANCHOR_LOCATION=gs://bucket/prefix ANCHOR_SERVICE_ACCOUNT=key.json \
+///   cargo test --test anchor_protocol a_real_bucket -- --ignored
+/// ```
+///
+/// Its objects stay, as the bucket retains them: under a key of its own per run.
+#[test]
+#[ignore = "a real bucket and its credentials"]
+fn a_real_bucket_binds_a_leaf_once() {
+    let location = std::env::var("ANCHOR_LOCATION").expect("ANCHOR_LOCATION");
+    let options: Vec<(String, String)> = std::env::var("ANCHOR_SERVICE_ACCOUNT")
+        .ok()
+        .map(|key| ("google_service_account".to_string(), key))
+        .into_iter()
+        .collect();
+    let store = AnchorStore::open(&location, &cluster(), &options).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mut key = [0; 40];
+    key[..16].copy_from_slice(&now.to_be_bytes());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        assert!(store.bind_leaf(&key, 1, &[1; 61]).await.unwrap());
+        assert!(store.bind_leaf(&key, 1, &[1; 61]).await.unwrap());
+        assert!(!store.bind_leaf(&key, 1, &[2; 61]).await.unwrap());
     });
 }

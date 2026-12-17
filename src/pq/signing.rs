@@ -874,6 +874,15 @@ pub enum Message {
         id: u64,
         randomizer: Option<xmss::Digest>,
     },
+    /// This node's checks of a duty before it commits to the session `id` of `from`
+    /// (`reserve_leaf`) ended: `None` passed, then `answer` (the commitment) goes to the
+    /// coordinator.
+    Reserved {
+        from: PublicKey,
+        id: u64,
+        answer: Answer,
+        refusal: Option<Refusal>,
+    },
     /// The anchor answered the binding of the session's leaf to the randomizer `Found` gave:
     /// `Ok(true)` bound to it, `Ok(false)` to something else.
     Bound {
@@ -978,6 +987,21 @@ where
                         self.reply(from, id, answer);
                     }
                 }
+                Message::Reserved {
+                    from,
+                    id,
+                    answer,
+                    refusal,
+                } => {
+                    let answer = match refusal {
+                        None => answer,
+                        Some(refusal) => {
+                            self.holder.forget((&from, id));
+                            Answer::Refused(refusal)
+                        }
+                    };
+                    self.reply(from, id, answer);
+                }
                 Message::Found {
                     from,
                     id,
@@ -1066,8 +1090,9 @@ where
         }
     }
 
-    /// This keyholder's answer to `step`. `None`: the answer to an `Open` comes when its
-    /// search ends ([`Message::Found`]).
+    /// This keyholder's answer to `step`. `None`: the answer comes later, to a `Commit` when
+    /// this node's checks end ([`Message::Reserved`]), to an `Open` when its search ends
+    /// ([`Message::Found`]).
     async fn answer(
         &mut self,
         from: &PublicKey,
@@ -1089,7 +1114,9 @@ where
                 // A commitment is the start of a session that opens the leaf. First this node
                 // checks the duty itself, as before a BLS partial (its clock, its restart
                 // floor, the policy, the anchored marks), and its anchor record covers the duty
-                // and the assignment. Otherwise the session is not held.
+                // and the assignment. Otherwise the session is not held. The check may wait for
+                // an anchor write: it runs beside the sessions, so the keeper covers the leaves
+                // of every session waiting with one record ([`Message::Reserved`]).
                 if let (Answer::Commitment(_), Some(keyholder)) = (&answer, &self.keyholder) {
                     use crate::dkg::actor::LeafRefusal;
                     let duty = ceremony.installed().filter(|_| duty).map(|(key, _)| {
@@ -1097,18 +1124,26 @@ where
                         (crate::pq::state::validator_key(&key), root)
                     });
                     let at = (ceremony.number, leaf);
-                    let refusal = match keyholder.reserve_leaf(at, duty).await {
-                        Ok(()) => None,
-                        Err(LeafRefusal::NotYet) => Some(Refusal::NotAssigned),
-                        Err(LeafRefusal::Refused(why)) => {
-                            warn!(ceremony = %ceremony.config.id, leaf, %why, "not opening the leaf");
-                            Some(Refusal::Checks)
-                        }
-                    };
-                    if let Some(refusal) = refusal {
-                        self.holder.forget(session);
-                        return Some(Answer::Refused(refusal));
-                    }
+                    let (keyholder, own, from) =
+                        (keyholder.clone(), self.own.clone(), from.clone());
+                    let name = ceremony.config.id.clone();
+                    context.child("reserve").spawn(move |_| async move {
+                        let refusal = match keyholder.reserve_leaf(at, duty).await {
+                            Ok(()) => None,
+                            Err(LeafRefusal::NotYet) => Some(Refusal::NotAssigned),
+                            Err(LeafRefusal::Refused(why)) => {
+                                warn!(ceremony = %name, leaf, %why, "not opening the leaf");
+                                Some(Refusal::Checks)
+                            }
+                        };
+                        let _ = own.send(Message::Reserved {
+                            from,
+                            id,
+                            answer,
+                            refusal,
+                        });
+                    });
+                    return None;
                 }
                 answer
             }

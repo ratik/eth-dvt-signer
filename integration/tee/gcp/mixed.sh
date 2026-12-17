@@ -14,18 +14,23 @@
 # SNP host support, QEMU 9.1 or later, python3, mtools, dosfstools; user `ubuntu` with sudo and
 # the public key of SNP_KEY; this repository at SNP_DIR/src and the build at SNP_DIR/build.
 # The servers must reach the VMs' p2p port and AMD's KDS, and the VMs the servers'.
+# The anchor (a leanXMSS key needs one): the test bucket (`anchor-up`, made if missing); the
+# guests write to it with ANCHOR_KEY, a key of ANCHOR_SA that the project's owner made
+# (docs/tee.md), given to them in their configuration.
 #
 #   SNP_HOSTS      the two servers' addresses, node 2's then node 3's (required)
 #   SNP_KEY        the SSH key (default /it/gcp/snp/key)
 #   SNP_DIR        the work directory on each server (default /home/ubuntu/eth-mpc-snp)
 #   PQ_DEALER      the dealer's node (default 2, on SEV-SNP; 0 or 1: on TDX)
 #   PQ_LOG_LEAVES, PQ_VRF_DEPTH, PQ_DEADLINE   as for `gcp.sh pq`
+#   ANCHOR_KEY     the key of ANCHOR_SA, JSON (default /it/gcp/anchor-key.json)
 #
 # Writes RUN/summary, RUN/pq-report.txt, RUN/mixed-duties.tsv and RUN/mixed-report.txt.
 
 SNP_KEY="${SNP_KEY:-/it/gcp/snp/key}"
 SNP_DIR="${SNP_DIR:-/home/ubuntu/eth-mpc-snp}"
 SNP_FIRST=2
+ANCHOR_KEY="${ANCHOR_KEY:-/it/gcp/anchor-key.json}"
 MIXED_RULE=mpc-tee-mixed-p2p
 
 is_snp() { [ "${1##*-}" -ge "$SNP_FIRST" ]; }
@@ -81,7 +86,16 @@ serial() {
 		gcp_serial "$@"
 	fi
 }
-vm_config() { if is_snp "$1"; then echo "$2" >"$run/$1.config"; else gcp_vm_config "$@"; fi; }
+# A guest's configuration has the anchor's key if its flags name it: a guest has no metadata
+# server for credentials. The VMs' configurations do not.
+vm_config() {
+	if is_snp "$1"; then
+		! grep -q -- '^--anchor-service-account=' "$2/args" || cp "$ANCHOR_KEY" "$2/anchor-key"
+		echo "$2" >"$run/$1.config"
+	else
+		gcp_vm_config "$@"
+	fi
+}
 restart_vm() {
 	if is_snp "$1"; then
 		snp_stop "${1##*-}"
@@ -162,6 +176,16 @@ lean_duty() {
 	[ "$(echo "$answer" | tail -n 1)" = 200 ] && lean_signature lean-duty.json
 }
 
+# anchor_leaves: the anchor binds at least one leaf of the leanXMSS key for each duty it signed
+# (docs/anchor.md): the keyholders of either platform wrote there.
+anchor_leaves() {
+	local signed bound
+	signed="$(awk -F'\t' '$5 == 200' "$run/mixed-duties.tsv" | wc -l)"
+	bound="$(gcloud storage ls "$ANCHOR/*/leaves/*/*" 2>/dev/null | wc -l)"
+	echo "anchor: $bound leaves bound, $signed duties signed" >&2
+	[ "$signed" -gt 0 ] && [ "$bound" -ge "$signed" ]
+}
+
 mixed_report() {
 	"$PY" - "$run/mixed-duties.tsv" "$SNP_FIRST" <<'PY'
 import sys
@@ -191,14 +215,17 @@ mixed() {
 	mkdir -p "$run/operator" "$run/statements" "$run/approvers" "$run/admin" "$run/node-files"
 	: >"$run/summary"
 	failed=0
+	[ -s "$ANCHOR_KEY" ] || die "no $ANCHOR_KEY: the SEV-SNP guests' key to the anchor (docs/tee.md)"
 	for ((i = SNP_FIRST; i < NODES; i++)); do
 		snp_ssh "$i" "test -e /dev/sev && test -f $SNP_DIR/src/integration/tee/snp/launch.sh && grep -qx 'snp.measurement $SNP_MEASUREMENT' $SNP_DIR/build/measurements" ||
 			die "server of node $i: no /dev/sev, no $SNP_DIR/src or another build in $SNP_DIR/build"
 	done
 	hold "$CLUSTER_BUSY"
 	trap mixed_teardown EXIT
-	ANCHOR=
-	log "run $run: image $image; nodes 0 and 1 on TDX VMs, 2 and 3 SEV-SNP guests on ${hosts[*]}; a leanXMSS key of 2^$PQ_LOG_LEAVES leaves, dealer node $PQ_DEALER"
+	# The bindings of ANCHOR_SA too, if it was made after the bucket.
+	anchor_up
+	ANCHOR="$(cat "$ANCHOR_FILE")/${run##*/}"
+	log "run $run: image $image; nodes 0 and 1 on TDX VMs, 2 and 3 SEV-SNP guests on ${hosts[*]}; a leanXMSS key of 2^$PQ_LOG_LEAVES leaves, dealer node $PQ_DEALER; anchor $ANCHOR"
 
 	operator_certificates
 	approver_set
@@ -250,6 +277,7 @@ mixed() {
 	fi
 	for ((i = 0; i < NODES; i++)); do
 		echo "--pq-dealer-policy=$CONFIG_DIR/pq-dealer-policy" >"$run/node-$i-args"
+		! is_snp "$i" || echo "--anchor-service-account=$CONFIG_DIR/anchor-key" >>"$run/node-$i-args"
 	done
 	boot_sealed "$run/chain-args" "$run/approvers/approvers.json"
 	cat "$run"/statements/*.chain.pem >"$run/admin/node-cas.pem"
@@ -310,6 +338,8 @@ mixed() {
 		check "after the restarts: leanXMSS duty $i through node 3 (SEV-SNP)" lean_duty 3 restarted
 	done
 	pq_status 0 >"$run/pq-status-end.json"
+	check "anchor: a leaf bound for every leanXMSS duty signed" anchor_leaves
+	check "anchor: every node read and wrote it without degrading (consoles)" anchor_answered
 	for ((i = 0; i < NODES; i++)); do serial "$(instance "$i")" >/dev/null; done
 	mixed_report | tee "$run/mixed-report.txt" >&2
 
