@@ -21,7 +21,7 @@ use super::{
 use commonware_runtime::{Blob, Storage};
 
 /// Bytes of a leaf's record: `1 | message | randomizer`.
-const RECORD_LEN: usize = 1 + MESSAGE_LEN + N;
+pub const RECORD_LEN: usize = 1 + MESSAGE_LEN + N;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -33,6 +33,15 @@ pub enum Error {
     Used(u32),
     #[error("the record of openings: {0}")]
     Storage(#[from] commonware_runtime::Error),
+}
+
+/// A leaf's record of `(message, randomizer)`, as the keyholder stores it, and as the anchor
+/// binds the leaf (`AnchorStore::bind_leaf`).
+pub fn pair(message: &Message, randomizer: &Digest) -> [u8; RECORD_LEN] {
+    let mut pair = [1; RECORD_LEN];
+    pair[1..=MESSAGE_LEN].copy_from_slice(message);
+    pair[1 + MESSAGE_LEN..].copy_from_slice(randomizer);
+    pair
 }
 
 pub struct Keyholder<B: Blob> {
@@ -169,10 +178,7 @@ impl<B: Blob> Keyholder<B> {
         message: &Message,
         randomizer: &Digest,
     ) -> Result<(), Error> {
-        let mut pair = [1; RECORD_LEN];
-        pair[1..=MESSAGE_LEN].copy_from_slice(message);
-        pair[1 + MESSAGE_LEN..].copy_from_slice(randomizer);
-
+        let pair = pair(message, randomizer);
         let at = u64::from(leaf) * RECORD_LEN as u64;
         let end = at + RECORD_LEN as u64;
         if end > self.len {

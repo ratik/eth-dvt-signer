@@ -140,6 +140,24 @@ record (a forged height, digest or marks) can neither satisfy nor block any of t
   marks, and the restart floor alone applies. It logs a warning. The keyholder writes a catch-up
   record once the anchor answers. The node checks the records again at its next start.
 
+### leanXMSS leaves (research, `pq`)
+
+A threshold leanXMSS keyholder's own record (one opening per leaf) holds while at most f nodes are
+faulty. f + 1 faulty nodes can open two messages at one leaf through two quorums whose honest
+keyholders differ (3 of 4: two nodes), and two openings at a leaf give a forgery. So the leaf is
+bound in the anchor too:
+
+- Before it opens a leaf, each keyholder writes `leaves/<key>/<leaf>` under the cluster's root,
+  create-only, holding `1 | message | randomizer` (the bytes of its own record). If the object is
+  there, it opens only if the object holds the same bytes. Otherwise it refuses (`used`), and if
+  the anchor does not answer, it refuses (`checks`): a leaf is never opened without its binding.
+- The object is not signed. Anyone who can write to the anchor can bind a leaf first; that costs
+  the leaf and opens nothing. The keyholder never takes the randomizer from the anchor.
+- **Required.** A node without `--anchor` takes part in no leanXMSS ceremony and opens no leaf.
+- **Cost.** One create-only write per keyholder and signature (two requests when another
+  keyholder of the session wrote first), and one object per leaf. The bucket's retention and
+  delete policy keep bindings as they keep records.
+
 ## Configuration
 
 ```sh
@@ -354,4 +372,5 @@ it, started somewhere. Find it and stop it before you restart this node.
 | Acknowledgments: threshold, edits, merges, floors, written once | `anchor::tests::acknowledgment_tests` |
 | S3 and GCS as `object_store` speaks to them: `If-None-Match`, checksum, SigV4, `x-goog-if-generation-match`, 412 | `tests/anchor_protocol.rs` (in-process fake) |
 | Real processes, `file://` anchor, restart floor on | `anchor::an_1` (records, restart of every node), `an_2` (whole-network rollback: nothing signed, exit 77), `an_3` (one node rolled back catches up), `an_4` (a forged record ignored), `an_5` (unreachable at start, then recovered), `an_6` (acknowledged rollback) in `tests/e2e/anchor.rs` |
+| leanXMSS leaves: bound once; refused when bound to another message; no key without an anchor | `anchor::tests::a_leaf_is_bound_to_one_pair_for_good`, `anchor::an_9` in `tests/e2e/anchor.rs`, `pq::a_node_without_an_anchor_makes_no_leanxmss_key` in `tests/e2e/pq.rs` |
 | A real bucket | `integration/anchor/check.sh` |

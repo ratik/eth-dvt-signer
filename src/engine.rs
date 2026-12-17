@@ -359,6 +359,8 @@ pub struct Node {
     pub stopped: Arc<OnceLock<Stop>>,
     /// Resolves when any actor of the node stops. Dropping it stops the node.
     pub handle: Handle<()>,
+    /// The anchor, if configured: where leanXMSS leaves are bound (`pq::signing`).
+    pub anchor: Option<Arc<AnchorStore>>,
 }
 
 /// Exit status of a node whose consensus epoch ended with a reconfiguration: restart it, and it
@@ -1156,6 +1158,7 @@ where
             config.horizon,
         )
         .with_registration_policy(registration_policy);
+        let anchor_store = anchor_keeper.as_ref().map(|(keeper, _)| keeper.store());
         let dkg_handle = match anchor_keeper {
             Some((keeper, heartbeat)) => {
                 dkg_handle.with_anchor(keeper, heartbeat, dkg_sender.clone())
@@ -1333,6 +1336,7 @@ where
             consensus: consensus_status,
             stopped,
             handle,
+            anchor: anchor_store,
         })
     }
 }

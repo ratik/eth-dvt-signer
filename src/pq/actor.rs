@@ -11,7 +11,7 @@ use super::{
     state::{Ceremony, Command},
     wire,
 };
-use crate::{attestation::Attester, dkg::CeremonyId, executor, vault::Cipher};
+use crate::{anchor::AnchorStore, attestation::Attester, dkg::CeremonyId, executor, vault::Cipher};
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::{
     Signer as _,
@@ -140,6 +140,8 @@ pub struct Actor<E: Storage + Spawner + Clock, S> {
     /// Ceremonies this node cannot finish.
     failed: BTreeSet<CeremonyId>,
     ticks: u64,
+    /// Whether this node may take part: it has an anchor to bind the key's leaves.
+    anchored: bool,
 }
 
 impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S> {
@@ -203,6 +205,11 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
         if self.failed.contains(id) {
             return;
         }
+        if !self.anchored {
+            warn!(ceremony = %id, "leanXMSS ceremony: this node cannot finish it: a leanXMSS key needs the anchor (--anchor)");
+            self.failed.insert(id.clone());
+            return;
+        }
         let dealer = Remote {
             clock,
             sender: &self.sender,
@@ -240,14 +247,19 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
 ///
 /// With it starts the node's signing actor (`signing`), which reads the same files; the client
 /// asks it for signatures. `keyholder` is the node's BLS keyholder actor, which writes its
-/// anchor records.
+/// anchor records; `anchor` is where the signing actor binds each leaf before it opens it. A node
+/// without an anchor takes part in no ceremony: its key could be forged by f + 1 nodes.
 pub fn start<E, S, R>(
     context: E,
     prefix: &str,
     signer: PrivateKey,
     cipher: Option<Cipher>,
     attestation: (Option<Arc<Attester>>, Option<Trust>),
-    (executor, keyholder): (executor::Client, Option<crate::dkg::actor::Client>),
+    (executor, keyholder, anchor): (
+        executor::Client,
+        Option<crate::dkg::actor::Client>,
+        Option<Arc<AnchorStore>>,
+    ),
     channel: (S, R),
 ) -> (Vec<Handle<()>>, signing::Client)
 where
@@ -270,6 +282,7 @@ where
         signer.public_key(),
         executor.clone(),
         keyholder,
+        anchor.clone(),
         sender.clone(),
     );
     let steps = signing.clone();
@@ -289,6 +302,7 @@ where
             submitted: BTreeMap::new(),
             failed: BTreeSet::new(),
             ticks: 0,
+            anchored: anchor.is_some() || crate::hooks::pq_without_anchor(),
         };
         move |context| {
             let clock = context.child("clock");

@@ -899,7 +899,11 @@ fn main() {
             pq_keys.0,
             pq_keys.1,
             (Some(attester.clone()), pq_trust),
-            (node.client.clone(), Some(node.dkg.clone())),
+            (
+                node.client.clone(),
+                Some(node.dkg.clone()),
+                node.anchor.clone(),
+            ),
             pq_channel,
         );
 

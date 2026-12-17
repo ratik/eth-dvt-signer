@@ -1,5 +1,6 @@
 //! The anchor's storage: an object store (S3, GCS, a local directory) where each node's records
 //! live under `<prefix>/<cluster>/<node>/<sequence>`, written only if absent (docs/anchor.md).
+//! The leaves of leanXMSS keys are bound there too, each to the one message it opens.
 //!
 //! Retention (WORM) is the bucket's: the node cannot set it per object through `object_store`.
 
@@ -19,6 +20,9 @@ use std::sync::Arc;
 
 /// Where the approvers' acknowledgments of rollbacks live, under the cluster's root.
 const ACKNOWLEDGMENTS: &str = "acknowledgments";
+
+/// Where the leaves of leanXMSS keys are bound, one object per leaf: `leaves/<key>/<leaf>`.
+const LEAVES: &str = "leaves";
 
 /// Largest acknowledgment document read: at most [crate::types::MAX_APPROVALS] approvals take a
 /// few KiB, so a larger object is a faulty writer's.
@@ -228,6 +232,48 @@ impl AnchorStore {
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    fn leaf_path(&self, key: &[u8], leaf: u32) -> Path {
+        self.root
+            .clone()
+            .join(LEAVES)
+            .join(hex::encode(key).as_str())
+            .join(format!("{leaf:010}").as_str())
+    }
+
+    /// Binds `leaf` of the leanXMSS key `key` to `pair`, what a keyholder opens there, unless the
+    /// leaf is bound already. `Ok(true)`: the leaf is bound to `pair`, by this call or an earlier
+    /// one (another keyholder of the session, a retry). `Ok(false)`: to something else.
+    ///
+    /// The object is not signed: whoever can write to the anchor can bind a leaf first, which
+    /// costs the leaf and opens nothing. Retention keeps a binding from being undone.
+    pub async fn bind_leaf(&self, key: &[u8], leaf: u32, pair: &[u8]) -> Result<bool, AnchorError> {
+        if crate::hooks::anchor_unreachable() {
+            return Err(AnchorError::Unreachable);
+        }
+        let path = self.leaf_path(key, leaf);
+        let options = PutOptions {
+            mode: PutMode::Create,
+            ..Default::default()
+        };
+        let put = self
+            .store
+            .put_opts(&path, PutPayload::from(pair.to_vec()), options)
+            .await;
+        let Err(put) = put else {
+            return Ok(true);
+        };
+        // Taken (or, on S3, a create racing another: 409): what is there decides.
+        let there = match self.store.get(&path).await {
+            Ok(there) => there,
+            Err(object_store::Error::NotFound { .. }) => return Err(put.into()),
+            Err(err) => return Err(err.into()),
+        };
+        if there.meta.size != pair.len() as u64 {
+            return Ok(false);
+        }
+        Ok(there.bytes().await?.as_ref() == pair)
     }
 
     /// Every acknowledgment document in the anchor, by name, unverified (a faulty writer's

@@ -137,6 +137,39 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
     assert_eq!(network.get(0, &format!("/pq/vrf/{CEREMONY}/1024")).0, 404);
 }
 
+/// A node without an anchor takes part in no leanXMSS ceremony: without one, f + 1 nodes could
+/// open two messages at one leaf and forge (`pq::signing`). No node installs the key.
+#[test]
+fn a_node_without_an_anchor_makes_no_leanxmss_key() {
+    const CEREMONY: &str = "approved.pq-no-anchor";
+    let network = TestNetwork::start_with(NODES, |_| {
+        vec![("ETH_MPC_SIGNER_PQ_WITHOUT_ANCHOR".into(), "0".into())]
+    });
+    network.wait_for_ready(&network.all());
+    let identities: Vec<Value> = network
+        .all()
+        .into_iter()
+        .map(|node| network.get(node, "/identity").1["identity"].clone())
+        .collect();
+    let request = json!({
+        "ceremony_id": CEREMONY,
+        "participants": identities,
+        "dealer": identities[1],
+        "log_leaves": 4,
+        "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
+        "vrf_depth": 10,
+    });
+    assert_eq!(network.approved(0, "pq-start", request).0, 202);
+    network.wait_until("every node refuses the ceremony", || {
+        let mut nodes = network.all().into_iter();
+        nodes.all(|node| network.count(node, "a leanXMSS key needs the anchor") > 0)
+    });
+    let status = format!("/pq/status/{CEREMONY}");
+    for node in network.all() {
+        assert_eq!(network.get(node, &status).1["installed"], false);
+    }
+}
+
 /// The approvers start the ceremony `ceremony` of a key of `2^log_leaves` leaves that node 1
 /// deals, and every node installs it: the key as a validator key (48 bytes of 0x-hex) and as
 /// leanXMSS has it.

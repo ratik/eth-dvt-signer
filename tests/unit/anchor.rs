@@ -138,6 +138,25 @@ fn the_store_writes_once_and_finds_the_latest_record() {
     });
 }
 
+/// A leanXMSS leaf is bound once: the first pair stays, the same pair binds again (another
+/// keyholder of the session, a retry), and another pair or anything else there does not. Each
+/// key and leaf has a place of its own, and the nodes' records are not mistaken for it.
+#[test]
+fn a_leaf_is_bound_to_one_pair_for_good() {
+    block_on(async {
+        let store = AnchorStore::in_memory(&cluster());
+        let (key, other_key) = ([7u8; 40], [8u8; 40]);
+        let (pair, other) = ([1u8; 61], [2u8; 61]);
+        assert!(store.bind_leaf(&key, 5, &pair).await.unwrap());
+        assert!(store.bind_leaf(&key, 5, &pair).await.unwrap());
+        assert!(!store.bind_leaf(&key, 5, &other).await.unwrap());
+        assert!(!store.bind_leaf(&key, 5, &pair[..60]).await.unwrap());
+        assert!(store.bind_leaf(&key, 6, &other).await.unwrap());
+        assert!(store.bind_leaf(&other_key, 5, &other).await.unwrap());
+        assert_eq!(store.nodes().await.unwrap(), Vec::new());
+    });
+}
+
 /// The search for a node's latest record ends whatever is in that node's place, a record at
 /// `u64::MAX` included: doubling saturates there, so a faulty writer that fills it must not make
 /// the search ask for that one place for ever. One such node would otherwise stop every honest

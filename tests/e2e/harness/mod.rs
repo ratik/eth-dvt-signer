@@ -369,6 +369,9 @@ impl TestNetwork {
             // restart floor would refuse every new duty after any restart. Off unless a test
             // sets it to `0` (`tests/e2e/floor.rs`; hooks.rs).
             .env("ETH_MPC_SIGNER_NO_RESTART_FLOOR", "1")
+            // Most leanXMSS tests run without an anchor; a node with one binds its leaves there
+            // either way (`tests/e2e/anchor.rs`). Off where a test sets it to `0`.
+            .env("ETH_MPC_SIGNER_PQ_WITHOUT_ANCHOR", "1")
             .envs(nodes[id].env.iter().cloned())
             .stdin(Stdio::piped())
             .stdout(Stdio::from(log.try_clone().unwrap()))

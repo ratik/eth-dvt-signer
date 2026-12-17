@@ -724,3 +724,60 @@ fn an_8_a_node_stopped_in_good_order_passes_over_no_leaf() {
     assert_eq!(mark(killed, "leaves"), reserved);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// (Research, `pq`.) Every keyholder binds the leaf to `(message, randomizer)` in the anchor
+/// before it opens it, and opens only what the leaf is bound to: two quorums whose honest
+/// keyholders differ cannot open two messages at one leaf, however many nodes are faulty.
+/// Here the key's next leaf is bound to another message first, as another quorum would have:
+/// no keyholder opens it. The leaf after it is signed, and bound to the signature's message and
+/// randomizer. The nodes run with the anchor required (`ETH_MPC_SIGNER_PQ_WITHOUT_ANCHOR=0`).
+#[cfg(feature = "pq")]
+#[test]
+fn an_9_a_keyholder_opens_only_what_the_anchor_binds_the_leaf_to() {
+    use eth_dvt_signer::pq::{keyholder, state::message_of_root};
+    const CEREMONY: &str = "approved.pq-bind";
+    let dir = anchor_dir("an9");
+    let required = (
+        "ETH_MPC_SIGNER_PQ_WITHOUT_ANCHOR".to_string(),
+        "0".to_string(),
+    );
+    let (network, _) = start(&dir, vec![required]);
+    let (key, public) = crate::pq::install(&network, CEREMONY, 7);
+    crate::eth2::activate_everywhere(&network, 0, &key);
+    let leaves = dir
+        .join(cluster(&network))
+        .join("leaves")
+        .join(hex::encode(public.to_bytes()));
+    let place = |leaf: u64| leaves.join(format!("{leaf:010}"));
+    let next_leaf = || {
+        let status = network.get(0, &format!("/pq/status/{CEREMONY}")).1;
+        status["next_leaf"].as_u64().unwrap()
+    };
+
+    // Another message took the next leaf first.
+    let taken = next_leaf();
+    std::fs::create_dir_all(&leaves).unwrap();
+    std::fs::write(place(taken), [9u8; keyholder::RECORD_LEN]).unwrap();
+    let (code, answer) = sign(&network, 1, &key, &block(slot(), 1));
+    assert_eq!(code, 503, "a leaf bound to another message: {answer}");
+    let refused: usize = network
+        .all()
+        .into_iter()
+        .map(|node| network.count(node, "the anchor binds it to another message"))
+        .sum();
+    assert!(refused >= 3, "{refused} keyholders refused");
+    assert_eq!(
+        std::fs::read(place(taken)).unwrap(),
+        [9u8; keyholder::RECORD_LEN]
+    );
+
+    // The next leaf is free: signed, and bound to what was signed.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let body = block(slot(), 2);
+    let root = crate::eth2::signing_root(&body);
+    let signature = crate::pq::signed(&network, 2, (&key, &public), &body, root);
+    assert_eq!(u64::from(signature.leaf), taken + 1);
+    let bound = keyholder::pair(&message_of_root(&root), &signature.randomizer);
+    assert_eq!(std::fs::read(place(taken + 1)).unwrap(), bound);
+    let _ = std::fs::remove_dir_all(&dir);
+}
