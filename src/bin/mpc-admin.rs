@@ -2166,6 +2166,7 @@ fn attest(
                 let mut evidence = evidence.clone();
                 runtime
                     .block_on(attach_vcek(&mut evidence, &policy, &vceks))
+                    .map_err(String::from)
                     .and_then(|()| {
                         verify(
                             &evidence,

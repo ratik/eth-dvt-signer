@@ -223,7 +223,7 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                 self.submitted.insert(id.clone(), (command, self.ticks));
             }
             // The dealer may still be making the key: the next block tries again.
-            Err(error @ (Error::Missing(_) | Error::Storage(_))) => {
+            Err(error @ (Error::Missing(_) | Error::TimedOut(_) | Error::Storage(_))) => {
                 debug!(ceremony = %id, %error, "leanXMSS ceremony: not yet");
             }
             Err(error) => {
