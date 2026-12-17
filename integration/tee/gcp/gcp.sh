@@ -24,6 +24,9 @@
 #                                 time, while both are admitted; then OLD retired and refused
 #   gcp.sh pq IMAGE [MPC-ADMIN]   research (cargo feature `pq`): a leanXMSS dealer ceremony on four
 #                                 sealed nodes of IMAGE, with duties signed all the while (pq.sh)
+#   gcp.sh mixed IMAGE MEASUREMENTS [MPC-ADMIN]
+#                                 research (`pq`): one cluster of two TDX VMs and two SEV-SNP
+#                                 guests on the servers of SNP_HOSTS (mixed.sh)
 #   gcp.sh teardown               delete whatever a run left (VMs, disks, addresses)
 #   gcp.sh anchor-up              a test anchor bucket (docs/anchor.md): retention ANCHOR_RETENTION
 #                                 (default 1h), not locked; the VMs' account may create and read
@@ -221,7 +224,8 @@ wait_serial() {
 	local name="$1" text="$2" deadline=$((SECONDS + $3)) from=0
 	[ -f "$run/$name.from" ] && from="$(cat "$run/$name.from")"
 	while [ $SECONDS -lt $deadline ]; do
-		serial "$name" | tail -n "+$((from + 1))" | tr -d '\r' | grep -aq -- "$text" && return 0
+		# Not `grep -q`: it stops reading at the match, and with pipefail tail's SIGPIPE fails the check.
+		serial "$name" | tail -n "+$((from + 1))" | tr -d '\r' | grep -a -- "$text" >/dev/null && return 0
 		sleep 10
 	done
 	return 1
@@ -287,6 +291,8 @@ teardown() {
 		log "deleting detached disk $name"
 		gcloud compute disks delete "$name" --zone="$zone" --quiet --format=none || true
 	done
+	# The p2p rule of a mixed run (mixed.sh).
+	gcloud compute firewall-rules delete mpc-tee-mixed-p2p --quiet --format=none 2>/dev/null || true
 	local left i
 	left="$(gcloud compute instances list --filter="labels.$RUN_KEY:*" --format='value(name)' 2>/dev/null || true)"
 	[ -z "$left" ] || log "WARNING: still present: $left"
@@ -430,6 +436,15 @@ pq)
 	source "$here/pq.sh"
 	pq "$2" "${3:-}"
 	;;
+mixed)
+	# shellcheck source=cluster.sh
+	source "$here/cluster.sh"
+	# shellcheck source=pq.sh
+	source "$here/pq.sh"
+	# shellcheck source=mixed.sh
+	source "$here/mixed.sh"
+	mixed "$2" "$3" "${4:-}"
+	;;
 upgrade)
 	# shellcheck source=cluster.sh
 	source "$here/cluster.sh"
@@ -460,7 +475,7 @@ up | logs | down)
 	esac
 	;;
 *)
-	echo "usage: gcp.sh setup|image NAME TARBALL [MEASUREMENTS]|measure IMAGE|admit IMAGE...|run IMAGE [DEBUG-IMAGE]|pq IMAGE [MPC-ADMIN]|upgrade OLD NEW|teardown|up IMAGE DIR|logs DIR OUT|down DIR" >&2
+	echo "usage: gcp.sh setup|image NAME TARBALL [MEASUREMENTS]|measure IMAGE|admit IMAGE...|run IMAGE [DEBUG-IMAGE]|pq IMAGE [MPC-ADMIN]|mixed IMAGE MEASUREMENTS [MPC-ADMIN]|upgrade OLD NEW|teardown|up IMAGE DIR|logs DIR OUT|down DIR" >&2
 	exit 2
 	;;
 esac

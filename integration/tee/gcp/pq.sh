@@ -11,7 +11,9 @@
 # built with `pq` too. Writes RUN/pq-phases, RUN/pq-duties.tsv and RUN/pq-report.txt.
 
 PQ_CEREMONY=approved.pq-gcp
-PQ_DEALER=2
+PQ_DEALER="${PQ_DEALER:-2}"
+# A trial only: a VRF tree of this depth, not the validator's (32).
+PQ_VRF_DEPTH="${PQ_VRF_DEPTH:-}"
 PQ_LOG_LEAVES="${PQ_LOG_LEAVES:-18}"
 # Until when the ceremony may run, in seconds: on 4 vCPUs the two VRF trees take hours.
 PQ_DEADLINE="${PQ_DEADLINE:-18000}"
@@ -40,12 +42,15 @@ pq_phase() {
 # pq_start: the approved start of the ceremony, through `mpc-admin` as an operator does it.
 pq_start() {
 	local nca="$run/admin/node-cas.pem" request i
-	request="$("$PY" - "$run" "$NODES" "$PQ_CEREMONY" "$PQ_DEALER" "$PQ_LOG_LEAVES" <<'PY'
+	request="$("$PY" - "$run" "$NODES" "$PQ_CEREMONY" "$PQ_DEALER" "$PQ_LOG_LEAVES" "${PQ_VRF_DEPTH:-}" <<'PY'
 import json, sys
 run, n, ceremony, dealer, leaves = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
 keys = [json.load(open(f"{run}/statements/{i}.json"))["keys"]["identity"] for i in range(n)]
-print(json.dumps({"ceremony_id": ceremony, "participants": keys, "dealer": keys[dealer],
-                  "log_leaves": leaves, "withdrawal_credentials": "0x01" + "00" * 11 + "11" * 20}))
+request = {"ceremony_id": ceremony, "participants": keys, "dealer": keys[dealer],
+           "log_leaves": leaves, "withdrawal_credentials": "0x01" + "00" * 11 + "11" * 20}
+if len(sys.argv) > 6 and sys.argv[6]:
+    request["vrf_depth"] = int(sys.argv[6])
+print(json.dumps(request))
 PY
 	)"
 	{
@@ -97,8 +102,39 @@ for at, (_, start, name) in enumerate(phases):
 PY
 }
 
+# pq_ceremony: the ceremony from its approved start until every node installed the key, with a BLS
+# duty an epoch signed and timed all the while, in turn through the dealer and through node 0.
+pq_ceremony() {
+	local i deadline state
+	pq_phase before
+	for i in 1 2 3 4 5; do
+		pq_duty "$PQ_DEALER"
+		pq_duty 0
+	done
+	check "the leanXMSS ceremony's start drafted, signed by two approvers and submitted" pq_start
+	pq_phase keys
+	deadline=$((SECONDS + PQ_DEADLINE))
+	while [ $SECONDS -lt $deadline ]; do
+		pq_duty "$PQ_DEALER"
+		pq_duty 0
+		state="$(pq_status 0 | "$PY" -c '
+import json, sys
+s = json.load(sys.stdin)
+print("done" if s["installed"] or s["failed"] else "keyholders" if s["manifest_digest"] else "dealer" if all(s["recipients"]) else "keys")' 2>/dev/null || echo "$PQ_PHASE")"
+		[ "$state" = "$PQ_PHASE" ] || pq_phase "$state"
+		[ "$state" != done ] || break
+	done
+	pq_status 0 >"$run/pq-status.json"
+	for ((i = 0; i < NODES; i++)); do
+		check "node $i: the leanXMSS key is installed, the same on every node" pq_installed "$i"
+		[ "$i" = "$PQ_DEALER" ] ||
+			check "node $i: the dealer's attestation verified (console)" pq_attested "$i"
+	done
+	check "a duty signed after the ceremony" duty 1 0 1 2 3
+}
+
 pq() {
-	local image="$1" i deadline state
+	local image="$1" i
 	[ -z "${2:-}" ] || ADMIN="$2"
 	admitted "$image" || die "$image is not admitted: run \`gcp.sh admit $image\` first"
 	[ -x "$ADMIN" ] || die "no $ADMIN"
@@ -128,31 +164,7 @@ pq() {
 	validator_ceremony
 	check "a duty signed through node 1 over mTLS" duty 1 0 1 2 3
 
-	pq_phase before
-	for i in 1 2 3 4 5; do
-		pq_duty "$PQ_DEALER"
-		pq_duty 0
-	done
-	check "the leanXMSS ceremony's start drafted, signed by two approvers and submitted" pq_start
-	pq_phase keys
-	deadline=$((SECONDS + PQ_DEADLINE))
-	while [ $SECONDS -lt $deadline ]; do
-		pq_duty "$PQ_DEALER"
-		pq_duty 0
-		state="$(pq_status 0 | "$PY" -c '
-import json, sys
-s = json.load(sys.stdin)
-print("done" if s["installed"] or s["failed"] else "keyholders" if s["manifest_digest"] else "dealer" if all(s["recipients"]) else "keys")' 2>/dev/null || echo "$PQ_PHASE")"
-		[ "$state" = "$PQ_PHASE" ] || pq_phase "$state"
-		[ "$state" != done ] || break
-	done
-	pq_status 0 >"$run/pq-status.json"
-	for ((i = 0; i < NODES; i++)); do
-		check "node $i: the leanXMSS key is installed, the same on every node" pq_installed "$i"
-		[ "$i" = "$PQ_DEALER" ] ||
-			check "node $i: Google's attestation of the dealer verified (console)" pq_attested "$i"
-	done
-	check "a duty signed after the ceremony" duty 1 0 1 2 3
+	pq_ceremony
 	for ((i = 0; i < NODES; i++)); do serial "$(instance "$i")" >/dev/null; done
 	pq_report | tee "$run/pq-report.txt" >&2
 

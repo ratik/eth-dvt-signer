@@ -27,4 +27,5 @@ exec docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
 	-e CLOUDSDK_CONFIG=/it/gcp/config \
 	-e CLOUDSDK_CORE_PROJECT="$PROJECT" \
 	-e CLOUDSDK_CORE_DISABLE_PROMPTS=1 \
+	-e SNP_HOSTS -e SNP_KEY -e SNP_DIR -e PQ_DEALER -e PQ_LOG_LEAVES -e PQ_VRF_DEPTH -e PQ_DEADLINE \
 	-w /it/src "$GCLOUD_IMAGE" bash /it/src/integration/tee/gcp/gcp.sh "$@"
