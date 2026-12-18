@@ -21,6 +21,12 @@
 //! A keyholder that has opened a leaf answers `Commit` with those openings again: a signature
 //! that was made can be made again, from any coordinator.
 //!
+//! Before it opens, the keyholder binds the leaf to `(message, randomizer)` in the anchor, an
+//! object written only if absent (`AnchorStore::bind_leaf`), and opens only what the leaf is
+//! bound to. Its own record holds while at most f keyholders are faulty: f + 1 could open two
+//! messages at one leaf through two quorums whose honest keyholders differ, and forge. The
+//! anchor holds one binding per leaf whoever is faulty. A node without an anchor opens nothing.
+//!
 //! Not built: the signed transcript that lets a keyholder outside the session open the
 //! session's randomizer. So if keyholders of a session open and too few of them answer, the
 //! others cannot finish it: the leaf is lost and the message needs a new one. Nothing says
@@ -34,7 +40,7 @@ use super::{
     tprf::{self, Parties},
     vrf, wire, xmss,
 };
-use crate::{dkg::CeremonyId, executor};
+use crate::{anchor::AnchorStore, dkg::CeremonyId, executor};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
@@ -132,8 +138,8 @@ pub enum Refusal {
     Storage = 7,
     #[error("it holds too many sessions")]
     Busy = 8,
-    #[error("its anchor does not let it open the leaf (its log says why)")]
-    Anchor = 9,
+    #[error("its own checks of the duty, or its anchor, refuse (its log says why)")]
+    Checks = 9,
 }
 
 const REFUSALS: [Refusal; 10] = [
@@ -146,7 +152,7 @@ const REFUSALS: [Refusal; 10] = [
     Refusal::Used,
     Refusal::Storage,
     Refusal::Busy,
-    Refusal::Anchor,
+    Refusal::Checks,
 ];
 
 fn read_count(buf: &mut impl Buf) -> Result<usize, CodecError> {
@@ -473,39 +479,75 @@ impl<E: Storage + Spawner + Clock> Holder<E> {
         Answer::Reveal(*session.value)
     }
 
-    /// Answers `Open`: with a value for every commitment it revealed for, the randomizer they
-    /// give and this keyholder's openings under it, recorded for the leaf.
-    pub async fn open(&mut self, (from, id): (&PublicKey, u64), reveals: &[Value]) -> Answer {
-        let at = (from.clone(), id);
-        let Some(session) = self.sessions.get(&at) else {
-            return Answer::Refused(Refusal::Session);
+    /// The first part of `Open`: with a value for every commitment it revealed for, the search
+    /// for the randomizer they give. The search needs no secret and nothing of this keyholder:
+    /// the caller runs it where it does not hold up other sessions.
+    pub fn prepare(
+        &self,
+        (from, id): (&PublicKey, u64),
+        reveals: &[Value],
+    ) -> Result<Search, Answer> {
+        let Some(session) = self.sessions.get(&(from.clone(), id)) else {
+            return Err(Answer::Refused(Refusal::Session));
         };
         let Some(commitments) = &session.commitments else {
-            return Answer::Refused(Refusal::Session);
+            return Err(Answer::Refused(Refusal::Session));
         };
-        let (key, leaf, message) = (&session.key, session.leaf, &session.message);
+        let (key, leaf, message) = (session.key, session.leaf, session.message);
         let matches = reveals.len() == commitments.len()
             && commitments
                 .iter()
                 .zip(reveals)
                 .all(|((index, committed), value)| {
-                    commitment(key, leaf, message, *index, value) == *committed
+                    commitment(&key, leaf, &message, *index, value) == *committed
                 });
         if !matches {
-            return Answer::Refused(Refusal::Reveals);
+            return Err(Answer::Refused(Refusal::Reveals));
         }
         let indices = commitments.iter().map(|(index, _)| *index);
         let revealed: Vec<_> = indices.zip(reveals.iter().copied()).collect();
-        let base = base(key, leaf, message, &revealed);
-        let Some(keyholder) = self.keyholders.get_mut(&session.ceremony) else {
+        let base = base(&key, leaf, &message, &revealed);
+        Ok(Search {
+            key,
+            leaf,
+            base,
+            message,
+        })
+    }
+
+    /// The key, leaf and record the session `id` of `from` binds in the anchor under
+    /// `randomizer`.
+    pub fn binding(
+        &self,
+        (from, id): (&PublicKey, u64),
+        randomizer: &xmss::Digest,
+    ) -> Option<(xmss::PublicKey, u32, [u8; keyholder::RECORD_LEN])> {
+        let session = self.sessions.get(&(from.clone(), id))?;
+        let pair = keyholder::pair(&session.message, randomizer);
+        Some((session.key, session.leaf, pair))
+    }
+
+    /// The second part of `Open`: this keyholder's openings under the randomizer its search
+    /// found, recorded for the leaf.
+    pub async fn finish(
+        &mut self,
+        (from, id): (&PublicKey, u64),
+        randomizer: Option<xmss::Digest>,
+    ) -> Answer {
+        let Some(session) = self.sessions.remove(&(from.clone(), id)) else {
+            return Answer::Refused(Refusal::Session);
+        };
+        let (Some(keyholder), Some(randomizer)) =
+            (self.keyholders.get_mut(&session.ceremony), randomizer)
+        else {
             return Answer::Refused(Refusal::NoShare);
         };
-        // shortcut: the search (about 130,000 hashes) and the record's sync run here, so this
-        // node opens one leaf at a time; give each key a task when many validators sign in a slot.
-        let opened = keyholder.open_all(leaf, &base, message).await;
-        let session = self.sessions.remove(&at).expect("looked up above");
-        match opened {
-            Ok((randomizer, openings)) => {
+        let leaf = session.leaf;
+        match keyholder
+            .open_with(leaf, &randomizer, &session.message)
+            .await
+        {
+            Ok(openings) => {
                 self.opened.insert((session.ceremony.clone(), leaf));
                 self.revealed.remove(&(session.ceremony, leaf));
                 Answer::Opened {
@@ -516,6 +558,30 @@ impl<E: Storage + Spawner + Clock> Holder<E> {
             Err(keyholder::Error::Used(_)) => Answer::Refused(Refusal::Used),
             Err(_) => Answer::Refused(Refusal::Storage),
         }
+    }
+
+    /// Answers `Open`, the search made here.
+    pub async fn open(&mut self, at: (&PublicKey, u64), reveals: &[Value]) -> Answer {
+        match self.prepare(at, reveals) {
+            Ok(search) => self.finish(at, search.run()).await,
+            Err(answer) => answer,
+        }
+    }
+}
+
+/// The search for a session's randomizer: the first from the session's base that gives a
+/// codeword, about 84,000 hashes.
+pub struct Search {
+    key: xmss::PublicKey,
+    leaf: u32,
+    base: xmss::Digest,
+    message: xmss::Message,
+}
+
+impl Search {
+    pub fn run(&self) -> Option<xmss::Digest> {
+        let found = self.key.grind(self.leaf, &self.base, &self.message);
+        found.map(|(randomizer, _)| randomizer)
     }
 }
 
@@ -801,6 +867,30 @@ pub enum Message {
         message: xmss::Message,
         response: oneshot::Sender<Result<Signed, SignError>>,
     },
+    /// A search this keyholder made for the session `id` of `from` ended
+    /// (`Holder::prepare`).
+    Found {
+        from: PublicKey,
+        id: u64,
+        randomizer: Option<xmss::Digest>,
+    },
+    /// This node's checks of a duty before it commits to the session `id` of `from`
+    /// (`reserve_leaf`) ended: `None` passed, then `answer` (the commitment) goes to the
+    /// coordinator.
+    Reserved {
+        from: PublicKey,
+        id: u64,
+        answer: Answer,
+        refusal: Option<Refusal>,
+    },
+    /// The anchor answered the binding of the session's leaf to the randomizer `Found` gave:
+    /// `Ok(true)` bound to it, `Ok(false)` to something else.
+    Bound {
+        from: PublicKey,
+        id: u64,
+        randomizer: xmss::Digest,
+        bound: Result<bool, String>,
+    },
     /// The validator's VRF proof for `slot`, from this node's seed and tree (`Node::vrf_proof`).
     Vrf {
         ceremony: CeremonyId,
@@ -873,6 +963,9 @@ struct Actor<E: Storage + Spawner + Clock, S> {
     /// This node's BLS keyholder actor, which writes its anchor records: asked before a leaf is
     /// opened. `None` in tests that have none.
     keyholder: Option<crate::dkg::actor::Client>,
+    /// The anchor, where each leaf is bound before it is opened. Without one this node opens
+    /// no leaf (the test hook `pq_without_anchor` aside).
+    anchor: Option<Arc<AnchorStore>>,
     /// The public file of each key this node has coordinated for.
     public: BTreeMap<CeremonyId, Public>,
 }
@@ -886,17 +979,81 @@ where
         while let Some(message) = self.mailbox.recv().await {
             match message {
                 Message::Step { from, id, step } => {
-                    let answer = self.answer(&from, id, step, &mut context).await;
-                    if let Answer::Refused(refusal) = &answer {
-                        debug!(peer = ?from, %refusal, "leanXMSS signing step refused");
+                    if crate::hooks::no_partials() {
+                        debug!(peer = ?from, "test hook: not answering a signing step");
+                        continue;
                     }
-                    if from == self.identity {
-                        self.answers.dispatch(from, id, answer);
-                    } else {
-                        let answer = wire::Message::Signed { id, answer };
-                        let mut sender = self.sender.lock().expect("not poisoned");
-                        sender.send(Recipients::One(from), answer.encode(), false);
+                    if let Some(answer) = self.answer(&from, id, step, &mut context).await {
+                        self.reply(from, id, answer);
                     }
+                }
+                Message::Reserved {
+                    from,
+                    id,
+                    answer,
+                    refusal,
+                } => {
+                    let answer = match refusal {
+                        None => answer,
+                        Some(refusal) => {
+                            self.holder.forget((&from, id));
+                            Answer::Refused(refusal)
+                        }
+                    };
+                    self.reply(from, id, answer);
+                }
+                Message::Found {
+                    from,
+                    id,
+                    randomizer,
+                } => {
+                    let at = (&from, id);
+                    let binding = randomizer.and_then(|found| self.holder.binding(at, &found));
+                    let (Some(anchor), Some(randomizer), Some((key, leaf, pair))) =
+                        (&self.anchor, randomizer, binding)
+                    else {
+                        let answer = self.holder.finish(at, randomizer).await;
+                        self.reply(from, id, answer);
+                        continue;
+                    };
+                    let (anchor, own) = (anchor.clone(), self.own.clone());
+                    context.child("bind").spawn(move |_| async move {
+                        let bound = anchor.bind_leaf(&key.to_bytes(), leaf, &pair).await;
+                        let bound = bound.map_err(|error| error.to_string());
+                        let _ = own.send(Message::Bound {
+                            from,
+                            id,
+                            randomizer,
+                            bound,
+                        });
+                    });
+                }
+                Message::Bound {
+                    from,
+                    id,
+                    randomizer,
+                    bound,
+                } => {
+                    let at = (&from, id);
+                    let refusal = match bound {
+                        Ok(true) => None,
+                        Ok(false) => {
+                            warn!(peer = ?from, "not opening the leaf: the anchor binds it to another message or randomizer");
+                            Some(Refusal::Used)
+                        }
+                        Err(error) => {
+                            warn!(peer = ?from, %error, "not opening the leaf: the anchor did not bind it");
+                            Some(Refusal::Checks)
+                        }
+                    };
+                    let answer = match refusal {
+                        None => self.holder.finish(at, Some(randomizer)).await,
+                        Some(refusal) => {
+                            self.holder.forget(at);
+                            Answer::Refused(refusal)
+                        }
+                    };
+                    self.reply(from, id, answer);
                 }
                 Message::Sign {
                     ceremony,
@@ -919,40 +1076,102 @@ where
         }
     }
 
-    async fn answer(&mut self, from: &PublicKey, id: u64, step: Step, context: &mut E) -> Answer {
-        match step {
+    /// Gives a coordinator this keyholder's answer.
+    fn reply(&self, from: PublicKey, id: u64, answer: Answer) {
+        if let Answer::Refused(refusal) = &answer {
+            debug!(peer = ?from, %refusal, "leanXMSS signing step refused");
+        }
+        if from == self.identity {
+            self.answers.dispatch(from, id, answer);
+        } else {
+            let answer = wire::Message::Signed { id, answer };
+            let mut sender = self.sender.lock().expect("not poisoned");
+            sender.send(Recipients::One(from), answer.encode(), false);
+        }
+    }
+
+    /// This keyholder's answer to `step`. `None`: the answer comes later, to a `Commit` when
+    /// this node's checks end ([`Message::Reserved`]), to an `Open` when its search ends
+    /// ([`Message::Found`]).
+    async fn answer(
+        &mut self,
+        from: &PublicKey,
+        id: u64,
+        step: Step,
+        context: &mut E,
+    ) -> Option<Answer> {
+        Some(match step {
             Step::Commit { ceremony, message } => {
                 let committed = self.executor.pq_assigned(ceremony, message).await;
-                let Ok(Some((ceremony, Some(Assigned { leaf, sequence })))) = committed else {
-                    return Answer::Refused(Refusal::NotAssigned);
+                let Ok(Some((ceremony, Some(assigned)))) = committed else {
+                    return Some(Answer::Refused(Refusal::NotAssigned));
                 };
+                let Assigned { leaf, duty } = assigned;
                 let now = context.current();
                 let (session, at) = ((from, id), (leaf, &message));
                 let answer = self.holder.commit(session, &ceremony, at, now, context);
                 let answer = answer.await;
-                // A commitment is the start of a session that opens the leaf: this node's
-                // anchor record covers the assignment first, or the session is not held.
-                if let (Answer::Commitment(_), Some(keyholder)) = (&answer, &self.keyholder)
-                    && let Err(why) = keyholder.reserve_leaf(sequence).await
-                {
-                    warn!(ceremony = %ceremony.config.id, leaf, %why, "anchor: not opening the leaf");
-                    self.holder.forget(session);
-                    return Answer::Refused(Refusal::Anchor);
+                // A commitment is the start of a session that opens the leaf. First this node
+                // checks the duty itself, as before a BLS partial (its clock, its restart
+                // floor, the policy, the anchored marks), and its anchor record covers the duty
+                // and the assignment. Otherwise the session is not held. The check may wait for
+                // an anchor write: it runs beside the sessions, so the keeper covers the leaves
+                // of every session waiting with one record ([`Message::Reserved`]).
+                if let (Answer::Commitment(_), Some(keyholder)) = (&answer, &self.keyholder) {
+                    use crate::dkg::actor::LeafRefusal;
+                    let duty = ceremony.installed().filter(|_| duty).map(|(key, _)| {
+                        let root = message[..32].try_into().expect("32 bytes");
+                        (crate::pq::state::validator_key(&key), root)
+                    });
+                    let at = (ceremony.number, leaf);
+                    let (keyholder, own, from) =
+                        (keyholder.clone(), self.own.clone(), from.clone());
+                    let name = ceremony.config.id.clone();
+                    context.child("reserve").spawn(move |_| async move {
+                        let refusal = match keyholder.reserve_leaf(at, duty).await {
+                            Ok(()) => None,
+                            Err(LeafRefusal::NotYet) => Some(Refusal::NotAssigned),
+                            Err(LeafRefusal::Refused(why)) => {
+                                warn!(ceremony = %name, leaf, %why, "not opening the leaf");
+                                Some(Refusal::Checks)
+                            }
+                        };
+                        let _ = own.send(Message::Reserved {
+                            from,
+                            id,
+                            answer,
+                            refusal,
+                        });
+                    });
+                    return None;
                 }
                 answer
             }
             Step::Reveal { commitments } => self.holder.reveal((from, id), commitments),
-            Step::Open { reveals } => {
-                let started = context.current();
-                let answer = self.holder.open((from, id), &reveals).await;
-                let took = context
-                    .current()
-                    .duration_since(started)
-                    .unwrap_or_default();
-                debug!(peer = ?from, ?took, ?answer, "leanXMSS leaf opened");
-                answer
+            // The search runs beside the sessions: this actor goes on with the next step, and
+            // records the leaf when the search ends.
+            Step::Open { .. } if self.anchor.is_none() && !crate::hooks::pq_without_anchor() => {
+                warn!(peer = ?from, "not opening the leaf: this node has no anchor (--anchor)");
+                self.holder.forget((from, id));
+                Answer::Refused(Refusal::Checks)
             }
-        }
+            Step::Open { reveals } => match self.holder.prepare((from, id), &reveals) {
+                Ok(search) => {
+                    let (own, from) = (self.own.clone(), from.clone());
+                    let task = context.child("search").shared(true);
+                    task.spawn(move |_| async move {
+                        let randomizer = search.run();
+                        let _ = own.send(Message::Found {
+                            from,
+                            id,
+                            randomizer,
+                        });
+                    });
+                    return None;
+                }
+                Err(answer) => answer,
+            },
+        })
     }
 
     /// What this node's committed state and files give for the signature of `message`.
@@ -1018,7 +1237,8 @@ where
 }
 
 /// Starts this node's signing actor: `node` reads the files the ceremonies left, `keyholder`
-/// writes this node's anchor records, and `sender` is the leanXMSS p2p channel. The caller routes `wire::Message::Sign` to the returned mailbox
+/// writes this node's anchor records, `anchor` binds the leaves, and `sender` is the leanXMSS
+/// p2p channel. The caller routes `wire::Message::Sign` to the returned mailbox
 /// and `wire::Message::Signed` to the returned [`Answers`].
 pub fn start<E, S>(
     context: E,
@@ -1026,6 +1246,7 @@ pub fn start<E, S>(
     identity: PublicKey,
     executor: executor::Client,
     keyholder: Option<crate::dkg::actor::Client>,
+    anchor: Option<Arc<AnchorStore>>,
     sender: S,
 ) -> (Handle<()>, mpsc::UnboundedSender<Message>, Answers)
 where
@@ -1043,6 +1264,7 @@ where
         sender: Arc::new(Mutex::new(sender)),
         answers: answers.clone(),
         keyholder,
+        anchor,
         public: BTreeMap::new(),
     };
     let handle = context.spawn(move |context| actor.run(context));

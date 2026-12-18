@@ -242,6 +242,11 @@ pub async fn start_network_with(
     #[cfg(feature = "pq")]
     let mut pq = Vec::new();
     let mut handles = Vec::new();
+    // The nodes bind leanXMSS leaves in one anchor, in memory (`pq::signing`).
+    #[cfg(feature = "pq")]
+    let anchor = std::sync::Arc::new(eth_dvt_signer::anchor::AnchorStore::in_memory(
+        &commonware_cryptography::sha256::Digest::from([0; 32]),
+    ));
     for (index, signer) in signers.into_iter().enumerate() {
         let control = oracle.control(signer.public_key());
         #[cfg(feature = "pq")]
@@ -320,7 +325,11 @@ pub async fn start_network_with(
             pq_signer,
             None,
             (None, None),
-            (node.client.clone(), Some(node.dkg.clone())),
+            (
+                node.client.clone(),
+                Some(node.dkg.clone()),
+                Some(anchor.clone()),
+            ),
             control
                 .register(eth_dvt_signer::pq::actor::CHANNEL, quota)
                 .await

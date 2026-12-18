@@ -369,6 +369,9 @@ impl TestNetwork {
             // restart floor would refuse every new duty after any restart. Off unless a test
             // sets it to `0` (`tests/e2e/floor.rs`; hooks.rs).
             .env("ETH_MPC_SIGNER_NO_RESTART_FLOOR", "1")
+            // Most leanXMSS tests run without an anchor; a node with one binds its leaves there
+            // either way (`tests/e2e/anchor.rs`). Off where a test sets it to `0`.
+            .env("ETH_MPC_SIGNER_PQ_WITHOUT_ANCHOR", "1")
             .envs(nodes[id].env.iter().cloned())
             .stdin(Stdio::piped())
             .stdout(Stdio::from(log.try_clone().unwrap()))
@@ -497,6 +500,21 @@ impl TestNetwork {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    /// Stop node `id` in good order (SIGTERM) and wait until it has exited.
+    #[cfg(feature = "pq")]
+    pub fn terminate_node(&self, id: usize) {
+        let pid = self.pid(id).expect("a running node").to_string();
+        let sent = Command::new("kill").args(["-TERM", &pid]).status();
+        assert!(
+            sent.is_ok_and(|status| status.success()),
+            "kill -TERM {pid}"
+        );
+        let mut nodes = self.nodes.lock().unwrap();
+        let mut child = nodes[id].child.take().expect("a running node");
+        let _ = child.wait();
+        nodes[id].stdin = None;
     }
 
     /// Restart node `id` on its existing storage; returns once it serves HTTP.

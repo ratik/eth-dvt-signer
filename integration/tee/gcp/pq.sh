@@ -11,7 +11,9 @@
 # built with `pq` too. Writes RUN/pq-phases, RUN/pq-duties.tsv and RUN/pq-report.txt.
 
 PQ_CEREMONY=approved.pq-gcp
-PQ_DEALER=2
+PQ_DEALER="${PQ_DEALER:-2}"
+# A trial only: a VRF tree of this depth, not the validator's (32).
+PQ_VRF_DEPTH="${PQ_VRF_DEPTH:-}"
 PQ_LOG_LEAVES="${PQ_LOG_LEAVES:-18}"
 # Until when the ceremony may run, in seconds: on 4 vCPUs the two VRF trees take hours.
 PQ_DEADLINE="${PQ_DEADLINE:-18000}"
@@ -40,12 +42,15 @@ pq_phase() {
 # pq_start: the approved start of the ceremony, through `mpc-admin` as an operator does it.
 pq_start() {
 	local nca="$run/admin/node-cas.pem" request i
-	request="$("$PY" - "$run" "$NODES" "$PQ_CEREMONY" "$PQ_DEALER" "$PQ_LOG_LEAVES" <<'PY'
+	request="$("$PY" - "$run" "$NODES" "$PQ_CEREMONY" "$PQ_DEALER" "$PQ_LOG_LEAVES" "${PQ_VRF_DEPTH:-}" <<'PY'
 import json, sys
 run, n, ceremony, dealer, leaves = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
 keys = [json.load(open(f"{run}/statements/{i}.json"))["keys"]["identity"] for i in range(n)]
-print(json.dumps({"ceremony_id": ceremony, "participants": keys, "dealer": keys[dealer],
-                  "log_leaves": leaves, "withdrawal_credentials": "0x01" + "00" * 11 + "11" * 20}))
+request = {"ceremony_id": ceremony, "participants": keys, "dealer": keys[dealer],
+           "log_leaves": leaves, "withdrawal_credentials": "0x01" + "00" * 11 + "11" * 20}
+if len(sys.argv) > 6 and sys.argv[6]:
+    request["vrf_depth"] = int(sys.argv[6])
+print(json.dumps(request))
 PY
 	)"
 	{
@@ -97,37 +102,10 @@ for at, (_, start, name) in enumerate(phases):
 PY
 }
 
-pq() {
-	local image="$1" i deadline state
-	[ -z "${2:-}" ] || ADMIN="$2"
-	admitted "$image" || die "$image is not admitted: run \`gcp.sh admit $image\` first"
-	[ -x "$ADMIN" ] || die "no $ADMIN"
-	run="/it/gcp/runs/pq-$(date -u +%Y%m%dT%H%M%SZ)"
-	mkdir -p "$run/operator" "$run/statements" "$run/approvers" "$run/admin" "$run/node-files"
-	: >"$run/summary"
-	failed=0
-	hold "$CLUSTER_BUSY"
-	trap cluster_teardown EXIT
-	ANCHOR=
-	log "run $run: image $image, a leanXMSS key of 2^$PQ_LOG_LEAVES leaves, dealer node $PQ_DEALER"
-
-	operator_certificates
-	approver_set
-	printf '%s\n' "${CHAIN_ARGS[@]}" >"$run/chain-args"
-	# Every node checks a dealer against the admitted images' policy. Not each node's
-	# configuration (RTMR3): the policy is a file of that configuration.
-	cp "$ADMITTED_POLICY" "$run/node-files/pq-dealer-policy"
-	for ((i = 0; i < NODES; i++)); do
-		echo "--pq-dealer-policy=$CONFIG_DIR/pq-dealer-policy" >"$run/node-$i-args"
-	done
-
-	boot_vaults "$image"
-	boot_sealed "$run/chain-args" "$run/approvers/approvers.json"
-	run_policy "$ADMITTED_POLICY"
-	check "mpc-admin attest: every node verifies" attest_all "$run/policy.json"
-	validator_ceremony
-	check "a duty signed through node 1 over mTLS" duty 1 0 1 2 3
-
+# pq_ceremony: the ceremony from its approved start until every node installed the key, with a BLS
+# duty an epoch signed and timed all the while, in turn through the dealer and through node 0.
+pq_ceremony() {
+	local i deadline state
 	pq_phase before
 	for i in 1 2 3 4 5; do
 		pq_duty "$PQ_DEALER"
@@ -150,9 +128,46 @@ print("done" if s["installed"] or s["failed"] else "keyholders" if s["manifest_d
 	for ((i = 0; i < NODES; i++)); do
 		check "node $i: the leanXMSS key is installed, the same on every node" pq_installed "$i"
 		[ "$i" = "$PQ_DEALER" ] ||
-			check "node $i: Google's attestation of the dealer verified (console)" pq_attested "$i"
+			check "node $i: the dealer's attestation verified (console)" pq_attested "$i"
 	done
 	check "a duty signed after the ceremony" duty 1 0 1 2 3
+	check "anchor: every node read and wrote it without degrading (consoles)" anchor_answered
+}
+
+pq() {
+	local image="$1" i
+	[ -z "${2:-}" ] || ADMIN="$2"
+	admitted "$image" || die "$image is not admitted: run \`gcp.sh admit $image\` first"
+	[ -x "$ADMIN" ] || die "no $ADMIN"
+	run="/it/gcp/runs/pq-$(date -u +%Y%m%dT%H%M%SZ)"
+	mkdir -p "$run/operator" "$run/statements" "$run/approvers" "$run/admin" "$run/node-files"
+	: >"$run/summary"
+	failed=0
+	hold "$CLUSTER_BUSY"
+	trap cluster_teardown EXIT
+	# A leanXMSS key needs the anchor (docs/anchor.md): the test bucket, made if missing.
+	[ -s "$ANCHOR_FILE" ] || anchor_up
+	ANCHOR="$(cat "$ANCHOR_FILE")/${run##*/}"
+	log "run $run: image $image, a leanXMSS key of 2^$PQ_LOG_LEAVES leaves, dealer node $PQ_DEALER, anchor $ANCHOR"
+
+	operator_certificates
+	approver_set
+	printf '%s\n' "${CHAIN_ARGS[@]}" >"$run/chain-args"
+	# Every node checks a dealer against the admitted images' policy. Not each node's
+	# configuration (RTMR3): the policy is a file of that configuration.
+	cp "$ADMITTED_POLICY" "$run/node-files/pq-dealer-policy"
+	for ((i = 0; i < NODES; i++)); do
+		echo "--pq-dealer-policy=$CONFIG_DIR/pq-dealer-policy" >"$run/node-$i-args"
+	done
+
+	boot_vaults "$image"
+	boot_sealed "$run/chain-args" "$run/approvers/approvers.json"
+	run_policy "$ADMITTED_POLICY"
+	check "mpc-admin attest: every node verifies" attest_all "$run/policy.json"
+	validator_ceremony
+	check "a duty signed through node 1 over mTLS" duty 1 0 1 2 3
+
+	pq_ceremony
 	for ((i = 0; i < NODES; i++)); do serial "$(instance "$i")" >/dev/null; done
 	pq_report | tee "$run/pq-report.txt" >&2
 

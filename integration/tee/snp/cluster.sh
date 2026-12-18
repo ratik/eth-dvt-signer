@@ -25,6 +25,9 @@
 # disks. Needs on the host: QEMU 9.1 or later on a kernel with
 # SNP host support, python3, curl, openssl, mtools, dosfstools, e2fsprogs; AMD's KDS reachable
 # (mpc-admin fetches the VCEK).
+#
+# SNP_PQ_LOAD (research, `pq`): the leanXMSS load of pq-load.sh after `mpc-admin attest`, instead
+# of the DKG, the reboot and the refused launches.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -103,6 +106,8 @@ CHAIN_ARGS=(
 )
 measurement="$(sed -n 's/^snp.measurement //p' "$build/measurements")"
 [ -n "$measurement" ] || die "no snp.measurement in $build/measurements"
+# shellcheck source=pq-load.sh
+[ -z "${SNP_PQ_LOAD:-}" ] || source "$here/pq-load.sh"
 
 check() {
 	local name="$1"
@@ -466,9 +471,11 @@ for ((i = 0; i < cluster; i++)); do
 	cp "$run/peers.json" "$run/vm$i/config-sealed/peers"
 	cp "$op/ca.pem" "$run/vm$i/config-sealed/client-ca"
 	cp "$run/approvers/approvers.json" "$run/vm$i/config-sealed/approvers"
+	pq_args=()
+	[ -z "${SNP_PQ_LOAD:-}" ] || read -r -a pq_args <<<"$(pq_sealed "$run/vm$i/config-sealed")"
 	config "$i" sealed "--id=$i" "--participants=$cluster" "--peers=$CONFIG/peers" \
 		--p2p-listen=0.0.0.0:3000 --https-listen=0.0.0.0:8443 "--client-ca=$CONFIG/client-ca" \
-		--no-http "--approvers=$CONFIG/approvers" --vault=sev-snp "${CHAIN_ARGS[@]}"
+		--no-http "--approvers=$CONFIG/approvers" --vault=sev-snp "${CHAIN_ARGS[@]}" "${pq_args[@]}"
 	start "$i"
 done
 log "boot 2: the sealed cluster of $cluster SNP guests"
@@ -508,6 +515,15 @@ import json, sys
 c = json.load(open('$run/admin/committee.json'))
 text = json.dumps(c)
 sys.exit(0 if text.count('vcek') >= $cluster else 1)"
+
+# SNP_PQ_LOAD: the leanXMSS load (pq-load.sh) instead of the checks below.
+if [ -n "${SNP_PQ_LOAD:-}" ]; then
+	pq_load
+	log "powering every guest down"
+	for ((i = 0; i < cluster; i++)); do stop "$i" || true; done
+	log "$(grep -c '^pass' "$run/summary") passed, $(grep -c '^FAIL' "$run/summary" || true) failed: $run/summary"
+	exit "$failed"
+fi
 
 # A validator key by DKG over mTLS, stored on every node; activated; a duty signed.
 check "DKG started through guest 0 over mTLS" \

@@ -48,7 +48,7 @@ fn adrs(typ: u8, keypair: u32, word2: u32, word3: u32) -> [u8; 22] {
     out
 }
 
-fn keccak(parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn keccak(parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Keccak256::default();
     for part in parts {
         hasher.update(part);

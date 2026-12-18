@@ -288,11 +288,16 @@ pub async fn fetch_vcek(product: Product, chip_id: &[u8], tcb: &Tcb) -> Result<V
     let mut attempt = 0;
     let response = loop {
         attempt += 1;
-        let response = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|err| format!("{url}: {err}"))?;
+        let response = match client.get(&url).send().await {
+            Ok(response) => response,
+            // A request that got no answer is repeated like a throttled one.
+            Err(err) if attempt < KDS_ATTEMPTS => {
+                tracing::warn!(%url, %err, attempt, "AMD KDS did not answer: retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await;
+                continue;
+            }
+            Err(err) => return Err(format!("{url}: {err} (attempt {attempt})")),
+        };
         let status = response.status();
         if status.is_success() {
             break response;

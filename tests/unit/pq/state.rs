@@ -474,7 +474,7 @@ fn an_installed_key_gives_each_message_one_leaf_until_none_is_left() {
     );
     let first = Assigned {
         leaf: 1,
-        sequence: 0,
+        duty: false,
     };
     assert_eq!(state.assigned(&config.id, &message(1)), Some(first));
     assert_eq!(
@@ -490,4 +490,97 @@ fn an_installed_key_gives_each_message_one_leaf_until_none_is_left() {
         message: message(1),
     };
     assert_eq!(state.apply(&unknown, committee, 6), Err(Refusal::Unknown));
+}
+
+#[test]
+fn a_skip_passes_over_leaves_and_never_gives_one_back() {
+    let skip = |config: &Config, leaf| Command::Skip {
+        ceremony: config.id.clone(),
+        leaf,
+    };
+    let (mut state, signers, mut config, _) = applied(0);
+    // Sixteen leaves: the check of the key takes the first.
+    config.log_leaves = 4;
+    let committee = &config.participants;
+    let commands = commands(&signers, &config);
+    assert!(skip(&config, 5).is_protected() && !skip(&config, 5).is_start());
+    assert_eq!(
+        Command::decode(skip(&config, 5).encode()).unwrap(),
+        skip(&config, 5)
+    );
+    for command in &commands[..9] {
+        state.apply(command, committee, 1).unwrap();
+    }
+    assert_eq!(
+        state.apply(&skip(&config, 5), committee, 2),
+        Err(Refusal::NotInstalled)
+    );
+    state.apply(&commands[9], committee, 2).unwrap();
+
+    assert_eq!(
+        state.apply(&skip(&config, 5), committee, 3),
+        Ok(Progress::Skipped(5))
+    );
+    // Not back, and not past the key's last leaf.
+    assert_eq!(
+        state.apply(&skip(&config, 2), committee, 4),
+        Ok(Progress::Skipped(5))
+    );
+    let sign = Command::Sign {
+        ceremony: config.id.clone(),
+        message: [7; xmss::MESSAGE_LEN],
+    };
+    assert_eq!(state.apply(&sign, committee, 5), Ok(Progress::Assigned(5)));
+    assert_eq!(
+        state.apply(&skip(&config, 1_000), committee, 6),
+        Ok(Progress::Skipped(16))
+    );
+    let (_, leaves) = state.get(&config.id).unwrap().installed().unwrap();
+    assert_eq!(leaves.remaining(), 0);
+}
+
+#[test]
+fn a_registration_signs_the_chain_the_validator_and_the_key() {
+    use sha3::{Digest as _, Keccak256};
+    let (mut state, _, config, _) = applied(10);
+    let committee = &config.participants;
+    let (key, _) = state.get(&config.id).unwrap().installed().unwrap();
+    let register = |chain_id, validator| Command::Register {
+        ceremony: config.id.clone(),
+        chain_id,
+        validator: [validator; 48],
+    };
+    let first = register(560_048, 0xb1);
+    assert!(first.is_protected() && !first.is_start());
+    assert_eq!(Command::decode(first.encode()).unwrap(), first);
+
+    // The message of EIP-8483, made here with the hash itself.
+    let domain = Keccak256::digest(b"leanXMSS registration proof of possession v1");
+    let mut chain = [0u8; 32];
+    chain[29..].copy_from_slice(&[0x08, 0x8b, 0xb0]);
+    let root = Keccak256::new()
+        .chain_update(domain)
+        .chain_update(chain)
+        .chain_update([0xb1; 48])
+        .chain_update(key.to_bytes())
+        .finalize();
+    let message = registration_message(&key, 560_048, &[0xb1; 48]);
+    assert_eq!(message[..32], root[..]);
+    assert_eq!(message[32..], [0; 8]);
+    assert_eq!(first.message(&key), Some(message));
+    // Another chain, another validator and another key are other messages.
+    assert_ne!(registration_message(&key, 1, &[0xb1; 48]), message);
+    assert_ne!(registration_message(&key, 560_048, &[0xb2; 48]), message);
+    let other = xmss::PublicKey::from_bytes(&[7; xmss::PUBLIC_KEY_LEN]);
+    assert_ne!(registration_message(&other, 560_048, &[0xb1; 48]), message);
+
+    // The state gives the message it makes the key's next leaf, once.
+    assert_eq!(state.apply(&first, committee, 3), Ok(Progress::Assigned(1)));
+    assert_eq!(state.apply(&first, committee, 4), Ok(Progress::Assigned(1)));
+    let assigned = state.assigned(&config.id, &message).unwrap();
+    assert_eq!((assigned.leaf, assigned.duty), (1, false));
+    assert_eq!(
+        state.apply(&register(1, 0xb1), committee, 5),
+        Err(Refusal::Exhausted)
+    );
 }

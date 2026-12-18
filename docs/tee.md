@@ -402,7 +402,9 @@ the E2E tests with a fake chip (TEE-7); the image's direct boot under QEMU witho
   kernel with SNP host support (Linux 6.11 or later, `kvm_amd` `sev_snp=1`), with `/dev/kvm` and
   `/dev/sev`. The guest policy is `0x30000` by default: no debugging, no migration agent. The
   mTLS API and the p2p port are forwarded from the host (`SNP_API_LISTEN`, `SNP_P2P_LISTEN`); the
-  peers file names the host's p2p address. The script prints the configuration the node will
+  peers file names the host's p2p address. QEMU's user network sends the guest's DNS queries to the host's first
+  `nameserver` in `/etc/resolv.conf` alone: it must answer (Scaleway's Ubuntu lists `127.0.0.1`
+  first, where nothing listens, and a guest there reaches no anchor; `gcp.sh mixed` checks it). The script prints the configuration the node will
   report and the expected measurement. `SNP_MONITOR` gives QEMU's monitor on a Unix socket (a
   clean `system_powerdown`).
 - **Image upgrade.** A new image is a new measurement, so a new sealing key: the old vault does
@@ -522,6 +524,22 @@ The commands:
   - at least three nodes wrote records;
   - no node's console shows the anchor unreachable or a record not written;
   - every node confirmed its chain against the records (`GET /status`: `confirmed`).
+
+  A leanXMSS key needs the anchor (`docs/anchor.md`), so `pq` and `mixed` always use the bucket
+  and make it if it is missing. `mixed`'s SEV-SNP guests are outside GCP and have no metadata
+  server. They write with a key of a service account of their own, `ANCHOR_SA` (default
+  `mpc-anchor@<project>`), passed with `--anchor-service-account` in their configuration. That
+  account may only create and read the bucket's objects (`anchor-up` binds it). The test account
+  cannot make service accounts, so the project's owner makes it and its key once:
+
+  ```sh
+  gcloud iam service-accounts create mpc-anchor --project=<project>
+  gcloud iam service-accounts keys create ~/eth-mpc-it/gcp/anchor-key.json \
+    --iam-account=mpc-anchor@<project>.iam.gserviceaccount.com
+  ```
+
+  The key is in the guests' configuration, so the servers' operator can read it: it grants
+  nothing more than the guests' own writes. Delete it when the tests end.
 - **VM lifetime.** VMs, their disks and addresses exist only while a command runs. A `trap`
   deletes them on any exit. `run`, `upgrade` and `down` also release every key to nobody. `up`
   leaves its VMs running until `down DIR`. `teardown` removes whatever any command left.

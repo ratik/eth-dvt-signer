@@ -3,7 +3,9 @@
 //! reads the dealer's files from it, and serves its own, over the leanXMSS p2p channel (`wire`).
 //!
 //! One step runs at a time: a keyholder that fetches a key, and a dealer that makes one, do
-//! nothing else here until it is done. This actor signs nothing.
+//! nothing else here until it is done. Peers' reads of this node's files do not wait for it: the
+//! receiver serves them, so two nodes that fetch from each other do not each wait for the other's
+//! step. This actor signs nothing.
 
 use super::{
     node::{Error, File, Node, PIECE, Source, Trust},
@@ -11,7 +13,7 @@ use super::{
     state::{Ceremony, Command},
     wire,
 };
-use crate::{attestation::Attester, dkg::CeremonyId, executor, vault::Cipher};
+use crate::{anchor::AnchorStore, attestation::Attester, dkg::CeremonyId, executor, vault::Cipher};
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::{
     Signer as _,
@@ -45,15 +47,6 @@ pub enum Message {
     Ceremony(Ceremony),
     /// A block was applied.
     Tick,
-    /// A peer reads a file (`wire::Message::Request`).
-    Request {
-        from: PublicKey,
-        id: u64,
-        ceremony: CeremonyId,
-        file: File,
-        offset: u64,
-        len: u32,
-    },
 }
 
 /// The reads that wait for a response: `(the peer asked, where its answer goes)` by request id.
@@ -140,6 +133,8 @@ pub struct Actor<E: Storage + Spawner + Clock, S> {
     /// Ceremonies this node cannot finish.
     failed: BTreeSet<CeremonyId>,
     ticks: u64,
+    /// Whether this node may take part: it has an anchor to bind the key's leaves.
+    anchored: bool,
 }
 
 impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S> {
@@ -172,25 +167,6 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                         self.step(&id, &clock, &mut rng).await;
                     }
                 }
-                Message::Request {
-                    from,
-                    id,
-                    ceremony,
-                    file,
-                    offset,
-                    len,
-                } => {
-                    let bytes = self
-                        .node
-                        .read(&ceremony, file, offset, len.min(PIECE))
-                        .await;
-                    let response = wire::Message::Response { id, bytes };
-                    self.sender.lock().expect("not poisoned").send(
-                        Recipients::One(from),
-                        response.encode(),
-                        false,
-                    );
-                }
             }
         }
     }
@@ -201,6 +177,11 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
             return;
         };
         if self.failed.contains(id) {
+            return;
+        }
+        if !self.anchored {
+            warn!(ceremony = %id, "leanXMSS ceremony: this node cannot finish it: a leanXMSS key needs the anchor (--anchor)");
+            self.failed.insert(id.clone());
             return;
         }
         let dealer = Remote {
@@ -223,7 +204,7 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                 self.submitted.insert(id.clone(), (command, self.ticks));
             }
             // The dealer may still be making the key: the next block tries again.
-            Err(error @ (Error::Missing(_) | Error::Storage(_))) => {
+            Err(error @ (Error::Missing(_) | Error::TimedOut(_) | Error::Storage(_))) => {
                 debug!(ceremony = %id, %error, "leanXMSS ceremony: not yet");
             }
             Err(error) => {
@@ -240,14 +221,19 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
 ///
 /// With it starts the node's signing actor (`signing`), which reads the same files; the client
 /// asks it for signatures. `keyholder` is the node's BLS keyholder actor, which writes its
-/// anchor records.
+/// anchor records; `anchor` is where the signing actor binds each leaf before it opens it. A node
+/// without an anchor takes part in no ceremony: its key could be forged by f + 1 nodes.
 pub fn start<E, S, R>(
     context: E,
     prefix: &str,
     signer: PrivateKey,
     cipher: Option<Cipher>,
     attestation: (Option<Arc<Attester>>, Option<Trust>),
-    (executor, keyholder): (executor::Client, Option<crate::dkg::actor::Client>),
+    (executor, keyholder, anchor): (
+        executor::Client,
+        Option<crate::dkg::actor::Client>,
+        Option<Arc<AnchorStore>>,
+    ),
     channel: (S, R),
 ) -> (Vec<Handle<()>>, signing::Client)
 where
@@ -256,6 +242,7 @@ where
     R: Receiver<PublicKey = PublicKey>,
 {
     let (sender, mut receiver) = channel;
+    let mut responses = sender.clone();
     let files = |context: E| {
         Node::new(
             context,
@@ -270,6 +257,7 @@ where
         signer.public_key(),
         executor.clone(),
         keyholder,
+        anchor.clone(),
         sender.clone(),
     );
     let steps = signing.clone();
@@ -289,12 +277,15 @@ where
             submitted: BTreeMap::new(),
             failed: BTreeSet::new(),
             ticks: 0,
+            anchored: anchor.is_some() || crate::hooks::pq_without_anchor(),
         };
         move |context| {
             let clock = context.child("clock");
             actor.run(clock, context)
         }
     });
+    // Serves peers' reads beside the actor, from the same files.
+    let files_served = files(context.child("served_files"));
     let receiver_handle = context.child("receiver").spawn(move |_| async move {
         while let Ok((from, bytes)) = receiver.recv().await {
             match wire::Message::decode(bytes) {
@@ -305,17 +296,11 @@ where
                     offset,
                     len,
                 }) => {
-                    let request = Message::Request {
-                        from,
-                        id,
-                        ceremony,
-                        file,
-                        offset,
-                        len,
-                    };
-                    if actor.send(request).is_err() {
-                        return;
-                    }
+                    let bytes = files_served
+                        .read(&ceremony, file, offset, len.min(PIECE))
+                        .await;
+                    let response = wire::Message::Response { id, bytes };
+                    responses.send(Recipients::One(from), response.encode(), false);
                 }
                 Ok(wire::Message::Response { id, bytes }) => pending.answer(&from, id, bytes),
                 Ok(wire::Message::Sign { id, step }) => {

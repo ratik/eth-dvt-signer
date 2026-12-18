@@ -360,6 +360,11 @@ struct Args {
     #[arg(long, requires = "approvers")]
     anchor: Option<String>,
 
+    /// A Google service account's key (JSON) for a `gs://` anchor, for a node outside GCP, which
+    /// has no metadata server to take credentials from.
+    #[arg(long, requires = "anchor")]
+    anchor_service_account: Option<PathBuf>,
+
     /// How often an idle keyholder writes an anchor record while blocks are applied (seconds).
     #[arg(long, default_value_t = 600)]
     anchor_heartbeat_secs: u64,
@@ -828,7 +833,11 @@ fn main() {
                 administration: administration.clone(),
                 anchor: args.anchor.clone().map(|location| engine::AnchorConfig {
                     location,
-                    options: Vec::new(),
+                    options: args
+                        .anchor_service_account
+                        .iter()
+                        .map(|key| ("google_service_account".into(), key.display().to_string()))
+                        .collect(),
                     heartbeat: Duration::from_secs(args.anchor_heartbeat_secs.max(1)),
                     acknowledgment: acknowledgment.clone(),
                 }),
@@ -899,9 +908,39 @@ fn main() {
             pq_keys.0,
             pq_keys.1,
             (Some(attester.clone()), pq_trust),
-            (node.client.clone(), Some(node.dkg.clone())),
+            (
+                node.client.clone(),
+                Some(node.dkg.clone()),
+                node.anchor.clone(),
+            ),
             pq_channel,
         );
+
+        // On SIGTERM or SIGINT the keyholder's last anchor record takes back the leanXMSS
+        // leaves it reserved and did not open, so the next start passes over none (research,
+        // `pq`). A node that is killed keeps what it reserved.
+        #[cfg(feature = "pq")]
+        for kind in [
+            ::tokio::signal::unix::SignalKind::terminate(),
+            ::tokio::signal::unix::SignalKind::interrupt(),
+        ] {
+            let keyholder = node.dkg.clone();
+            ::tokio::spawn(async move {
+                let Ok(mut signal) = ::tokio::signal::unix::signal(kind) else {
+                    return;
+                };
+                signal.recv().await;
+                info!("stopping in good order");
+                let stopped = keyholder.stop();
+                if ::tokio::time::timeout(Duration::from_secs(5), stopped)
+                    .await
+                    .is_err()
+                {
+                    warn!("the anchor did not take the last record in time");
+                }
+                std::process::exit(0);
+            });
+        }
 
         let router = rpc::router(
             node.client,

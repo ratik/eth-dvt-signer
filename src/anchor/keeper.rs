@@ -33,11 +33,15 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a degraded keyholder tries the anchor again.
 pub const RETRY: Duration = Duration::from_secs(30);
 
-/// Research (`pq`): a record that raises the leaf mark raises it this far past what is asked,
-/// so one record covers the next assignments too. A keyholder that restarts opens none of the
-/// assignments its last record covers, opened or not: at most this many.
+/// Research (`pq`): a record that raises a key's leaf mark raises it this far past the leaf
+/// asked for, so one record covers the key's next leaves too. A keyholder that restarts opens
+/// none of a key's leaves up to its mark, opened or not: at most this many per key.
 #[cfg(feature = "pq")]
-pub const LEAF_RESERVE: u64 = 64;
+pub const LEAF_RESERVE: u32 = 64;
+
+/// Research (`pq`): a leaf of a leanXMSS key that a held reply waits for its record to cover:
+/// the number of the key's ceremony, and the leaf. `None` for every other reply.
+pub type Leaf = Option<(u64, u32)>;
 
 /// What a duty needs its keyholder's record to cover before the keyholder gives a partial: a
 /// block's slot; an attestation's source and target. Nothing for the other kinds (not slashable:
@@ -112,6 +116,13 @@ pub struct Job {
     /// A record an earlier write sent without learning whether it landed: found at its place,
     /// it is this node's own, not a clone's.
     pub attempt: Option<SignedRecord>,
+    /// Research (`pq`): the leaf marks it raises to.
+    #[cfg(feature = "pq")]
+    pub leaves: super::record::Leaves,
+    /// Research (`pq`): the record has exactly `leaves`, lower marks than the head's included
+    /// ([Keeper::close]).
+    #[cfg(feature = "pq")]
+    pub lower: bool,
 }
 
 /// A keyholder's anchor state.
@@ -127,14 +138,25 @@ pub struct Keeper<R> {
     attempt: Option<SignedRecord>,
     /// The marks of the record being written, if one is.
     writing: Option<Marks>,
-    /// Replies held for a record covering their marks.
-    held: Vec<(Marks, R)>,
+    /// Replies held for a record covering their marks (and their leaf).
+    held: Vec<(Marks, Leaf, R)>,
+    /// Research (`pq`): each key's leaf mark in this node's own latest record when it started.
+    /// `Err` if the anchor did not answer at start: what was opened before is not known.
+    ///
+    /// The other nodes' marks are not a floor here. A leaf that signed was opened by honest
+    /// keyholders, at least a threshold less the faulty ones, and each of them is held by its
+    /// own record. The rest, with the faulty ones, are fewer than a threshold: they cannot
+    /// open it for another message.
+    #[cfg(feature = "pq")]
+    start_leaves: Result<super::record::Leaves, ()>,
+    /// Research (`pq`): each key's highest leaf this process asked to open.
+    #[cfg(feature = "pq")]
+    asked: super::record::Leaves,
+    /// Research (`pq`): this node is stopping: it opens no more leaves ([Self::close]).
+    #[cfg(feature = "pq")]
+    closed: bool,
     /// The anchored marks read at start: no new duty at or below them.
     anchored: Marks,
-    /// Research (`pq`): the leaf mark of this node's own record at start. `Err` if the anchor
-    /// did not answer at start: what this node opened before is not known.
-    #[cfg(feature = "pq")]
-    own_leaf: Result<Option<u64>, ()>,
     /// Whether this node's chain holds what the records name (the gate).
     confirmed: bool,
     /// The anchor could not be read or written: partials are given under the restart floor
@@ -159,8 +181,11 @@ impl<R> Keeper<R> {
         digest: Digest,
     ) -> Self {
         #[cfg(feature = "pq")]
-        let own_leaf = match &reading {
-            Some((_, head, _)) => Ok(head.as_ref().and_then(|head| head.record.marks.leaf)),
+        let start_leaves = match &reading {
+            Some((_, head, _)) => Ok(head
+                .as_ref()
+                .map(|head| head.record.leaves.clone())
+                .unwrap_or_default()),
             None => Err(()),
         };
         let (generation, anchored, confirmed, head, head_known, degraded) = match reading {
@@ -184,9 +209,13 @@ impl<R> Keeper<R> {
             attempt: None,
             writing: None,
             held: Vec::new(),
-            anchored,
             #[cfg(feature = "pq")]
-            own_leaf,
+            start_leaves,
+            #[cfg(feature = "pq")]
+            asked: Default::default(),
+            #[cfg(feature = "pq")]
+            closed: false,
+            anchored,
             confirmed,
             degraded,
             unanchored: Marks::default(),
@@ -260,43 +289,113 @@ impl<R> Keeper<R> {
         })
     }
 
-    /// Research (`pq`): why this keyholder opens no leaf of the assignment `sequence` in a new
-    /// session, if it does not: the leaf may have been opened before this node started (by it,
-    /// before its record of openings was rolled back, or by the network, before its state was),
-    /// or the anchor cannot say.
+    /// Whether this node's latest record covers `leaf`.
+    fn leaf_covered(&self, leaf: Leaf) -> bool {
+        #[cfg(feature = "pq")]
+        if let Some((key, leaf)) = leaf {
+            let head = self.head.as_ref();
+            return head.is_some_and(|head| head.record.leaves.get(&key) >= Some(&leaf));
+        }
+        leaf.is_none()
+    }
+
+    /// Research (`pq`): why this keyholder opens no leaf `leaf` of the key of the ceremony
+    /// numbered `key` in a new session, if it does not: the leaf may have been opened before
+    /// this node started (before its record of openings or its state was rolled back), or the
+    /// anchor cannot say.
     #[cfg(feature = "pq")]
-    pub fn leaf_refusal(&self, sequence: u64) -> Option<String> {
+    pub fn leaf_refusal(&self, key: u64, leaf: u32) -> Option<String> {
         if !self.confirmed {
             return self.gate_refusal();
         }
-        let Ok(own) = self.own_leaf else {
+        if self.closed {
+            return Some("this node is stopping".to_string());
+        }
+        let Ok(start) = &self.start_leaves else {
             return Some(
                 "the anchor did not answer when this node started: restart it when the anchor \
                  answers"
                     .to_string(),
             );
         };
-        if let Some(mark) = own.max(self.anchored.leaf).filter(|mark| sequence <= *mark) {
+        if let Some(mark) = start.get(&key).filter(|mark| leaf <= **mark) {
             return Some(format!(
-                "leaf assignment {sequence} is at or below the leaf mark {mark} of the anchor at \
-                 this node's start: its leaf may be open already"
+                "leaf {leaf} is at or below the key's leaf mark {mark} of this node's anchor \
+                 record at its start: it may be open already"
             ));
         }
-        let covered = self.head_marks().leaf.is_some_and(|mark| sequence <= mark);
+        let covered = self.leaf_covered(Some((key, leaf)));
         (self.degraded && !covered).then(|| "the anchor does not answer".to_string())
     }
 
+    /// Research (`pq`): each key's leaf mark when this node started, if the anchor answered.
+    #[cfg(feature = "pq")]
+    pub fn leaves_at_start(&self) -> Option<&super::record::Leaves> {
+        self.start_leaves.as_ref().ok()
+    }
+
+    /// Research (`pq`): [Self::step] for a reply that also needs `leaf` covered. The caller
+    /// asked [Self::leaf_refusal] first: there is no degraded mode for a leaf.
+    #[cfg(feature = "pq")]
+    pub fn step_leaf(&mut self, needed: Marks, leaf: (u64, u32), reply: R) -> (Step, Option<R>) {
+        let asked = self.asked.entry(leaf.0).or_default();
+        *asked = (*asked).max(leaf.1);
+        self.hold(needed, Some(leaf), reply)
+    }
+
+    /// Research (`pq`): this node stops in good order. It opens no more leaves, and its last
+    /// record takes back what it reserved: each key's mark is the highest leaf this process
+    /// asked to open, so the next process passes over none that was never opened. `None` if
+    /// there is nothing to take back, or a write is in flight: then [Self::written] gives the
+    /// record to write.
+    #[cfg(feature = "pq")]
+    pub fn close(&mut self) -> Option<Job> {
+        self.closed = true;
+        if self.writing.is_some() {
+            return None;
+        }
+        self.closing()
+    }
+
+    /// The record of [Self::close], if this node's latest record reserves more than was asked.
+    #[cfg(feature = "pq")]
+    fn closing(&mut self) -> Option<Job> {
+        let head = self.head.as_ref().filter(|_| self.head_known)?;
+        let mut leaves = head.record.leaves.clone();
+        leaves.extend(self.asked.iter().map(|(key, leaf)| (*key, *leaf)));
+        if leaves == head.record.leaves {
+            return None;
+        }
+        let marks = self.head_marks();
+        self.writing = Some(marks);
+        let job = self.job(marks);
+        Some(Job {
+            leaves,
+            lower: true,
+            ..job
+        })
+    }
+
+    /// Whether a record is being written.
+    pub const fn writing(&self) -> bool {
+        self.writing.is_some()
+    }
+
     fn job(&self, marks: Marks) -> Job {
-        // A higher leaf mark is written with room for the next assignments.
-        #[cfg(feature = "pq")]
-        let marks = Marks {
-            leaf: match marks.leaf {
-                Some(leaf) if Some(leaf) > self.head_marks().leaf => Some(leaf + LEAF_RESERVE),
-                leaf => leaf,
-            },
-            ..marks
-        };
         Job {
+            #[cfg(feature = "pq")]
+            leaves: {
+                // This node's marks, each key's raised past the leaves that wait, with room.
+                let head = self.head.iter().flat_map(|head| &head.record.leaves);
+                let mut leaves: super::record::Leaves = head.map(|(k, v)| (*k, *v)).collect();
+                for (key, leaf) in self.held.iter().filter_map(|(_, leaf, _)| *leaf) {
+                    let mark = leaves.entry(key).or_default();
+                    *mark = (*mark).max(leaf.saturating_add(LEAF_RESERVE));
+                }
+                leaves
+            },
+            #[cfg(feature = "pq")]
+            lower: false,
             marks,
             height: self.height,
             digest: self.digest,
@@ -318,14 +417,18 @@ impl<R> Keeper<R> {
         let Some(needed) = needed else {
             return (Step::Give, Some(reply));
         };
-        if self.head_marks().covers(&needed) {
+        self.hold(needed, None, reply)
+    }
+
+    fn hold(&mut self, needed: Marks, leaf: Leaf, reply: R) -> (Step, Option<R>) {
+        if self.head_marks().covers(&needed) && self.leaf_covered(leaf) {
             return (Step::Give, Some(reply));
         }
-        if self.degraded {
+        if self.degraded && leaf.is_none() {
             self.unanchored = self.unanchored.max(needed);
             return (Step::Give, Some(reply));
         }
-        self.held.push((needed, reply));
+        self.held.push((needed, leaf, reply));
         if self.writing.is_some() {
             return (Step::Hold(None), None);
         }
@@ -337,7 +440,9 @@ impl<R> Keeper<R> {
     fn held_marks(&self) -> Marks {
         self.held
             .iter()
-            .fold(self.head_marks(), |marks, (needed, _)| marks.max(*needed))
+            .fold(self.head_marks(), |marks, (needed, _, _)| {
+                marks.max(*needed)
+            })
     }
 
     /// `record` was written: the replies it covers, and the next record to write for those it
@@ -352,14 +457,19 @@ impl<R> Keeper<R> {
         let marks = self.head_marks();
         let (given, still): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
             .into_iter()
-            .partition(|(needed, _)| marks.covers(needed));
+            .partition(|(needed, leaf, _)| marks.covers(needed) && self.leaf_covered(*leaf));
         self.held = still;
         let next = (!self.held.is_empty()).then(|| {
             let marks = self.held_marks();
             self.writing = Some(marks);
             self.job(marks)
         });
-        (given.into_iter().map(|(_, reply)| reply).collect(), next)
+        #[cfg(feature = "pq")]
+        let next = match next {
+            None if self.closed => self.closing(),
+            next => next,
+        };
+        (given.into_iter().map(|(_, _, reply)| reply).collect(), next)
     }
 
     /// A write sent `attempted` (if it got that far) without learning whether it landed: its
@@ -379,10 +489,10 @@ impl<R> Keeper<R> {
         self.degraded = true;
         self.last_attempt = Some(now);
         let held = std::mem::take(&mut self.held);
-        for (needed, _) in &held {
+        for (needed, _, _) in &held {
             self.unanchored = self.unanchored.max(*needed);
         }
-        held.into_iter().map(|(_, reply)| reply).collect()
+        held.into_iter().map(|(_, _, reply)| reply).collect()
     }
 
     /// A record to write now without holding anything: a heartbeat every `interval` while the
@@ -470,6 +580,17 @@ pub async fn write_noting(
                 written_at: now
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |since| since.as_millis() as u64),
+                // A leaf mark never goes down: the head may be newer than the job's.
+                #[cfg(feature = "pq")]
+                leaves: {
+                    let mut leaves = job.leaves.clone();
+                    let head = head.iter().filter(|_| !job.lower);
+                    for (key, leaf) in head.flat_map(|head| &head.record.leaves) {
+                        let mark = leaves.entry(*key).or_default();
+                        *mark = (*mark).max(*leaf);
+                    }
+                    leaves
+                },
             },
         )
     };

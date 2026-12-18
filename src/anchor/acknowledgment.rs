@@ -61,7 +61,7 @@ impl Acknowledgment {
     /// What it does, for the approvers.
     pub fn describe(&self) -> String {
         let mark = |value: Option<u64>| value.map_or_else(|| "none".to_string(), |v| v.to_string());
-        let text = format!(
+        format!(
             "acknowledge a rollback: the cluster continues in anchor generation {}, giving up the \
              state at height {} (block 0x{}); no block at or below slot {}, no attestation with a \
              target at or below epoch {} or a source below epoch {}",
@@ -71,13 +71,7 @@ impl Acknowledgment {
             mark(self.marks.block_slot),
             mark(self.marks.target),
             mark(self.marks.source),
-        );
-        #[cfg(feature = "pq")]
-        let text = match self.marks.leaf {
-            Some(leaf) => format!("{text}; no leanXMSS leaf of assignment {leaf} or before"),
-            None => text,
-        };
-        text
+        )
     }
 }
 

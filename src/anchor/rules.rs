@@ -68,8 +68,6 @@ impl View {
             block_slot: nth_highest(marks().map(|marks| marks.block_slot), FAULTY),
             source: nth_highest(marks().map(|marks| marks.source), FAULTY),
             target: nth_highest(marks().map(|marks| marks.target), FAULTY),
-            #[cfg(feature = "pq")]
-            leaf: nth_highest(marks().map(|marks| marks.leaf), FAULTY),
         }
         .max(self.floor)
     }

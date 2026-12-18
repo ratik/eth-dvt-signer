@@ -41,10 +41,16 @@ use crate::{
 };
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
+use commonware_macros::select;
 use commonware_runtime::{Blob as _, Clock, Spawner, Storage};
 use commonware_utils::ordered::Quorum as _;
 use rand_core::CryptoRng;
-use std::{collections::BTreeMap, future::Future, sync::Arc, time::UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::Arc,
+    time::{Duration, UNIX_EPOCH},
+};
 use zeroize::Zeroizing;
 
 /// Bytes of one read at most: what fits a p2p message with room to spare.
@@ -54,6 +60,12 @@ const _: () = assert!(threshold::CHUNK_LEAVES * RECORD_LEN <= PIECE as usize);
 /// file at the end held every other sync on the disk, consensus's among them, for seconds.
 const SYNC_CHUNKS: u64 = 64;
 const SYNC_BYTES: u64 = SYNC_CHUNKS * (threshold::CHUNK_LEAVES * RECORD_LEN) as u64;
+/// How long a keyholder waits for the dealer's `cpk` (about 1.3 GB at 2^18 leaves) before it
+/// tries again at a later block.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long a keyholder's step that takes seconds may wait: a write of a file, the opening of
+/// the check leaf.
+const STEP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A file of a ceremony that a node serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +110,8 @@ pub enum Error {
     Lost,
     #[error("the dealer's {0} is not available")]
     Missing(&'static str),
+    #[error("{0} did not finish in time")]
+    TimedOut(&'static str),
     #[error("the dealer's {0} does not match the manifest")]
     Dealer(&'static str),
     #[error("the dealer's attestation: {0}")]
@@ -174,6 +188,23 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         self.attester = attester;
         self.trust = trust;
         self
+    }
+
+    /// `future`, or [`Error::TimedOut`] once `limit` passes: the actor tries again at a later
+    /// block.
+    async fn within<T>(
+        &self,
+        step: &'static str,
+        limit: Duration,
+        future: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        select! {
+            result = future => result,
+            _ = self.context.sleep(limit) => {
+                tracing::warn!(step, ?limit, "leanXMSS ceremony: a step did not finish in time");
+                Err(Error::TimedOut(step))
+            },
+        }
     }
 
     async fn put(&self, name: &[u8], bytes: Vec<u8>) -> Result<(), Error> {
@@ -322,13 +353,18 @@ impl<E: Storage + Spawner + Clock> Node<E> {
                 self.read(id, File::Sealed(index), 0, PIECE).await
             } else {
                 self.check_dealer(&config.dealer, manifest, source).await?;
-                self.fetch(manifest, source).await?;
+                let fetch = self.fetch(manifest, source);
+                self.within("the fetch of cpk", FETCH_TIMEOUT, fetch)
+                    .await?;
+                tracing::info!(ceremony = %id, "leanXMSS ceremony: the dealer's cpk is stored");
                 source.read(id, File::Sealed(index), 0, PIECE).await
             };
             let sealed = sealed.ok_or(Error::Missing("sealed share"))?;
             let sealed = Sealed::decode(Copying(&sealed)).map_err(|_| Error::Dealer("share"))?;
             let (share, seed) = dealing::open(&sealed, manifest, index, key)?;
+            tracing::info!(ceremony = %id, "leanXMSS ceremony: the share opens");
             // The VRF tree of the seed must be the manifest's. The dealer has its tree already.
+            // No limit on its build: at the validator's depth it takes hours.
             let tree = match self.get(&name(id, "vrf"), None).await {
                 Some(bytes) => vrf::Tree::from_bytes(&bytes).ok_or(Error::Share)?,
                 None => self.vrf_tree(&seed, config.vrf_depth).await?,
@@ -336,27 +372,43 @@ impl<E: Storage + Spawner + Clock> Node<E> {
             if tree.root() != manifest.vrf_root {
                 return Err(Error::Dealer("VRF seed"));
             }
-            self.put(&name(id, "vrf"), tree.to_bytes()).await?;
+            tracing::info!(ceremony = %id, "leanXMSS ceremony: the VRF tree is the manifest's");
+            let file = name(id, "vrf");
+            let put = self.put(&file, tree.to_bytes());
+            self.within("the write of the VRF tree", STEP_TIMEOUT, put)
+                .await?;
             let plaintext = Zeroizing::new([&seed[..], &share.encode()].concat());
             let stored = match &self.cipher {
                 Some(cipher) => cipher.seal(&self.share_aad(id), &plaintext),
                 None => plaintext.to_vec(),
             };
-            self.put(&name(id, "share"), stored).await?;
+            let file = name(id, "share");
+            let put = self.put(&file, stored);
+            self.within("the write of the share", STEP_TIMEOUT, put)
+                .await?;
+            tracing::info!(ceremony = %id, "leanXMSS ceremony: the share is stored");
         }
         // This node's part of the check of the key: its opening of the ceremony's message at
         // the first leaf, for every quorum it is in.
         if !self.openings.contains_key(id) {
-            let keyholder = self.keyholder_of(id, manifest.key).await?;
-            let mut keyholder = keyholder.ok_or(Error::Share)?;
-            let digest = manifest.digest();
-            let (base, message) = (state::check_base(&digest), state::check_message(&digest));
-            let n = config.participants.len() as u8;
-            let mut openings = Vec::new();
-            for quorum in state::quorums_of(n, config.threshold, index) {
-                let opened = keyholder.open(quorum, state::CHECK_LEAF, &base, &message);
-                openings.push(opened.await.map_err(|_| Error::Share)?.1);
-            }
+            let open = async {
+                let keyholder = self.keyholder_of(id, manifest.key).await?;
+                let mut keyholder = keyholder.ok_or(Error::Share)?;
+                let digest = manifest.digest();
+                let (base, message) = (state::check_base(&digest), state::check_message(&digest));
+                let n = config.participants.len() as u8;
+                let mut openings = Vec::new();
+                for quorum in state::quorums_of(n, config.threshold, index) {
+                    let opened = keyholder.open(quorum, state::CHECK_LEAF, &base, &message);
+                    openings.push(opened.await.map_err(|_| Error::Share)?.1);
+                }
+                Ok(openings)
+            };
+            // Given up halfway, the leaf's record holds this same pair: the next try opens it again.
+            let openings = self
+                .within("the opening of the check leaf", STEP_TIMEOUT, open)
+                .await?;
+            tracing::info!(ceremony = %id, "leanXMSS ceremony: the check leaf is opened");
             self.openings.insert(id.clone(), openings);
         }
         let ready = Ready::sign(&self.signer, manifest, self.openings[id].clone());
@@ -443,9 +495,17 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         let (index, mut evidence) = statement
             .and_then(|statement| Some((statement.index, statement.evidence?)))
             .ok_or_else(|| Error::Attestation("the dealer is not a sealed node".into()))?;
-        check::attach_vcek(&mut evidence, &trust.policy, &trust.vceks)
-            .await
-            .map_err(Error::Attestation)?;
+        match check::attach_vcek(&mut evidence, &trust.policy, &trust.vceks).await {
+            Ok(()) => {}
+            // AMD's service may answer at a later block: the ceremony waits for it.
+            Err(check::VcekError::Kds(error)) => {
+                tracing::warn!(ceremony = %manifest.ceremony, %error, "the dealer's VCEK: AMD KDS gave none, trying again");
+                return Err(Error::Missing("VCEK from AMD KDS"));
+            }
+            Err(error @ check::VcekError::Evidence(_)) => {
+                return Err(Error::Attestation(error.to_string()));
+            }
+        }
         let jwks = match &trust.jwks {
             Some(jwks) => Some(jwks.clone()),
             None if trust.policy.needs_jwks() => {

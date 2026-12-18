@@ -28,6 +28,17 @@ impl Leaves {
         })
     }
 
+    /// Passes over the leaves below `leaf`: the next one taken is `leaf` or after it. Leaves
+    /// are never given back.
+    pub fn skip_to(&mut self, leaf: u32) {
+        self.next = self.next.max(leaf.min(self.count));
+    }
+
+    /// The next leaf to give.
+    pub fn next(&self) -> u32 {
+        self.next
+    }
+
     /// Leaves not yet taken.
     pub fn remaining(&self) -> u32 {
         self.count - self.next

@@ -34,6 +34,10 @@
 //!   (`eth::horizon::RestartFloor`). The E2E harness sets it for every node unless a test sets it
 //!   to `0`: its chain's slots are long past, so a floor would refuse every new duty after any
 //!   restart; the floor's own tests run with it.
+//! - `ETH_MPC_SIGNER_PQ_WITHOUT_ANCHOR=<anything but 0>`: a node without an anchor makes
+//!   leanXMSS keys and opens their leaves (research, `pq`); without the hook it does neither. The
+//!   E2E harness sets it for every node unless a test sets it to `0`; a node with an anchor binds
+//!   its leaves there either way.
 //! - `ETH_MPC_SIGNER_CORRUPT_SIGNATURE_FILE=<path>`: while `<path>` exists, the node's Web3Signer
 //!   API returns every signature it obtained with one byte flipped, as a faulty coordinator would
 //!   (the gateway must not pass it on).
@@ -199,6 +203,11 @@ mod enabled {
             .is_ok_and(|path| std::path::Path::new(&path).exists())
     }
 
+    /// Whether a node without an anchor may make and open leanXMSS keys.
+    pub fn pq_without_anchor() -> bool {
+        std::env::var("ETH_MPC_SIGNER_PQ_WITHOUT_ANCHOR").is_ok_and(|value| value != "0")
+    }
+
     /// Whether this keyholder has no restart floor.
     pub fn no_restart_floor() -> bool {
         std::env::var("ETH_MPC_SIGNER_NO_RESTART_FLOOR").is_ok_and(|value| value != "0")
@@ -279,6 +288,10 @@ mod enabled {
     }
 
     pub const fn no_restart_floor() -> bool {
+        false
+    }
+
+    pub const fn pq_without_anchor() -> bool {
         false
     }
 

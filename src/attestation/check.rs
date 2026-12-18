@@ -170,6 +170,23 @@ impl VcekCache {
     }
 }
 
+/// Why [attach_vcek] attached no VCEK.
+#[derive(Debug, thiserror::Error)]
+pub enum VcekError {
+    /// The evidence itself: it stays so, whoever asks again.
+    #[error("{0}")]
+    Evidence(String),
+    /// AMD's service: it did not answer, or gave no valid VCEK. Asking again later may do.
+    #[error("{0}")]
+    Kds(String),
+}
+
+impl From<VcekError> for String {
+    fn from(error: VcekError) -> Self {
+        error.to_string()
+    }
+}
+
 /// For `sev-snp` evidence without a VCEK: fetch it from AMD (or `cache`) for the report's chip
 /// and TCB version, and attach it. It is checked like an attached one ([verify]). Nothing to do
 /// for other evidence.
@@ -177,28 +194,29 @@ pub async fn attach_vcek(
     evidence: &mut Evidence,
     policy: &Policy,
     cache: &VcekCache,
-) -> Result<(), String> {
+) -> Result<(), VcekError> {
     let Policy::SevSnp(policy) = policy else {
         return Ok(());
     };
     if evidence.platform != snp::SEV_SNP || evidence.vcek.is_some() {
         return Ok(());
     }
-    let (report, _) = snp::decode(evidence)?;
-    let product = snp::product_of(&report, policy)?;
+    let (report, _) = snp::decode(evidence).map_err(VcekError::Evidence)?;
+    let product = snp::product_of(&report, policy).map_err(VcekError::Evidence)?;
     let key = (report.chip_id().to_vec(), report.reported_tcb_raw());
     let vcek = match cache.get(&key) {
         Some(vcek) => vcek,
         None => {
             let tcb = Tcb::from_raw(report.reported_tcb_raw(), product.turin_tcb());
-            let vcek = snp::certs::fetch_vcek(product, report.chip_id(), &tcb).await?;
+            let vcek = snp::certs::fetch_vcek(product, report.chip_id(), &tcb).await;
+            let vcek = vcek.map_err(VcekError::Kds)?;
             // Only a VCEK that chains to AMD's root is kept.
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|err| err.to_string())?
+                .map_err(|err| VcekError::Evidence(err.to_string()))?
                 .as_secs();
             snp::certs::verify_vcek(&vcek, &[product], now)
-                .map_err(|err| format!("the VCEK AMD returned: {err}"))?;
+                .map_err(|err| VcekError::Kds(format!("the VCEK AMD returned: {err}")))?;
             cache.put(key, vcek.clone());
             vcek
         }

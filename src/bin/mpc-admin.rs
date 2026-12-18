@@ -1877,6 +1877,15 @@ fn anchor_check(nodes: &[Node], at: &AnchorAt, approvers: Option<&Path>) -> Resu
                         "  (another generation: not compared)"
                     },
                 );
+                // Research (`pq`): the node opens no leaf of a key at or below its mark in a
+                // new session after a restart (`pq-skip` passes a key's counter over them).
+                #[cfg(feature = "pq")]
+                if !record.leaves.is_empty() {
+                    let marks = record.leaves.iter();
+                    let marks: Vec<_> = marks.map(|(key, leaf)| format!("{key}: {leaf}")).collect();
+                    let marks = marks.join(", ");
+                    println!("            leanXMSS leaf marks (ceremony number: leaf)  {marks}");
+                }
             }
             Ok(None) => println!("{}  no record", short(node)),
             Err(err) => println!("{}  INVALID: {err}", short(node)),
@@ -2157,6 +2166,7 @@ fn attest(
                 let mut evidence = evidence.clone();
                 runtime
                     .block_on(attach_vcek(&mut evidence, &policy, &vceks))
+                    .map_err(String::from)
                     .and_then(|()| {
                         verify(
                             &evidence,

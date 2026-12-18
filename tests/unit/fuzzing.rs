@@ -209,10 +209,10 @@ fn write_seeds() {
                 block_slot: Some(900),
                 source: Some(27),
                 target: Some(28),
-                #[cfg(feature = "pq")]
-                leaf: None,
             },
             written_at: 1_794_000_000_000,
+            #[cfg(feature = "pq")]
+            leaves: Default::default(),
         },
     );
     seed("anchor_record", "record", &record.encode());
@@ -225,8 +225,6 @@ fn write_seeds() {
             block_slot: Some(900),
             source: Some(27),
             target: None,
-            #[cfg(feature = "pq")]
-            leaf: None,
         },
     });
     for approver in [1_000, 1_002] {

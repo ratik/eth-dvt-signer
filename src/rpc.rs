@@ -456,6 +456,12 @@ pub fn router(
         .route("/pq/start", post(pq_start))
         .route("/pq/status/{ceremony_id}", get(pq_status))
         .route("/pq/sign", post(pq_sign))
+        .route("/pq/skip", post(pq_skip))
+        .route("/pq/register", post(pq_register))
+        .route(
+            "/pq/registration/{ceremony_id}/{chain_id}/{validator_pubkey}",
+            get(pq_registration),
+        )
         .route(
             "/pq/signature/{ceremony_id}/{signing_root}",
             get(pq_signature),
@@ -2206,13 +2212,13 @@ async fn set_registration_policy(
 // ---------------------------------------------------------------------------------------------
 // leanXMSS dealer ceremonies (research, `pq`; docs/research/pq-validator-signatures.md)
 
-/// `POST /pq/start`: start a leanXMSS dealer ceremony (protected: the body's `authorization`; the
-/// rest is `ceremony_id`, `participants`, `dealer` and `log_leaves`, as `mpc-admin draft pq-start`
-/// took them). The ceremony then runs by itself; `GET /pq/status/{ceremony_id}` shows it.
+/// A protected leanXMSS operation `kind` (`mpc-admin draft`): the body's `authorization`, and
+/// the rest as the draft took it, which is also the answer.
 #[cfg(feature = "pq")]
-async fn pq_start(
-    State(api): State<Api>,
+async fn pq_protected(
+    api: Api,
     body: Bytes,
+    kind: &str,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let mut body: serde_json::Value = json_body(&body, "request")?;
     let authorization = match body
@@ -2225,55 +2231,138 @@ async fn pq_start(
                 .map_err(|err| (StatusCode::BAD_REQUEST, format!("authorization: {err}")))?,
         ),
     };
-    let command = crate::admin::command("pq-start", &body)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-    let Command::Pq(start) = &command else {
-        unreachable!("the command of pq-start");
+    let command =
+        crate::admin::command(kind, &body).map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    let Command::Pq(inner) = &command else {
+        unreachable!("a leanXMSS operation");
     };
-    let ceremony = start.ceremony().to_string();
     let endorsement = authorize(&api, &command, authorization).await?;
     api.client
-        .submit_pq(start.as_ref().clone(), Some(endorsement))
+        .submit_pq(inner.as_ref().clone(), Some(endorsement))
         .map_err(unavailable)?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "ceremony_id": ceremony })),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(body)))
 }
 
-/// `POST /pq/sign`: give `signing_root` a leaf of the installed key of `ceremony_id` (protected:
-/// the body's `authorization`; `mpc-admin draft pq-sign` takes the rest). The nodes sign when
+/// `POST /pq/start`: start a leanXMSS dealer ceremony (protected; `ceremony_id`, `participants`,
+/// `dealer` and `log_leaves`, as `mpc-admin draft pq-start` took them). The ceremony then runs
+/// by itself; `GET /pq/status/{ceremony_id}` shows it.
+#[cfg(feature = "pq")]
+async fn pq_start(
+    State(api): State<Api>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    pq_protected(api, body, "pq-start").await
+}
+
+/// `POST /pq/sign`: give `signing_root` a leaf of the installed key of `ceremony_id`
+/// (protected; `mpc-admin draft pq-sign`). The nodes sign when
 /// `GET /pq/signature/{ceremony_id}/{signing_root}` asks one of them.
 #[cfg(feature = "pq")]
 async fn pq_sign(
     State(api): State<Api>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let mut body: serde_json::Value = json_body(&body, "request")?;
-    let authorization = match body
-        .as_object_mut()
-        .and_then(|object| object.remove("authorization"))
-    {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(
-            serde_json::from_value::<AuthorizationJson>(value)
-                .map_err(|err| (StatusCode::BAD_REQUEST, format!("authorization: {err}")))?,
-        ),
+    pq_protected(api, body, "pq-sign").await
+}
+
+/// `POST /pq/skip`: pass over the leaves below `leaf` of the installed key of `ceremony_id`
+/// (protected; `mpc-admin draft pq-skip`): for a key whose next leaves the anchor refuses after
+/// a rollback. `GET /status` shows each key's leaf mark at the node's start, by the number of
+/// its ceremony; the leaf to give is one above it.
+#[cfg(feature = "pq")]
+async fn pq_skip(
+    State(api): State<Api>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    pq_protected(api, body, "pq-skip").await
+}
+
+/// `POST /pq/register`: give the proof of possession of EIP-8483 a leaf of the installed key of
+/// `ceremony_id` (protected; `mpc-admin draft pq-register` with `ceremony_id`, `chain_id` and
+/// `validator_pubkey`, the BLS key the leanXMSS key is registered for). The nodes sign when
+/// `GET /pq/registration/{ceremony_id}/{chain_id}/{validator_pubkey}` asks one of them.
+#[cfg(feature = "pq")]
+async fn pq_register(
+    State(api): State<Api>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    pq_protected(api, body, "pq-register").await
+}
+
+/// What a registration has beside what its proof of possession signs.
+#[cfg(feature = "pq")]
+#[derive(Deserialize)]
+struct RegistrationQuery {
+    /// The BLS key of the validator to consolidate into: 48 zero bytes if none is given.
+    target_pubkey: Option<String>,
+    /// In ETH: zero if none is given.
+    #[serde(default)]
+    sweep_threshold: u16,
+}
+
+/// `GET /pq/registration/{ceremony_id}/{chain_id}/{validator_pubkey}`: the registration of
+/// EIP-8483 of the ceremony's key for a BLS validator key on a chain, once the approvers
+/// approved it (`POST /pq/register`): the proof of possession, made now by this node and the
+/// keyholders, the 80 bytes of `pq_data` (the leanXMSS key, then the VRF root), and the
+/// contract's calldata, `validator_pubkey ++ pq_data ++ target_pubkey ++ sweep_threshold ++
+/// signature`. The proof does not sign `target_pubkey` and `sweep_threshold`: they are the
+/// query's, or zero. Asked again, on any node, the proof is the same.
+#[cfg(feature = "pq")]
+async fn pq_registration(
+    State(api): State<Api>,
+    Path((ceremony_id, chain_id, validator)): Path<(String, u64, String)>,
+    Query(query): Query<RegistrationQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::pq::{signing::SignError, state::registration_message};
+    let bad = |what: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("{what}: 48 bytes of 0x-hex"),
+        )
     };
-    let command = crate::admin::command("pq-sign", &body)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
-    let Command::Pq(sign) = &command else {
-        unreachable!("the command of pq-sign");
+    let key = |text: &str| crate::import::unhex_array::<48>(text);
+    let id = parse_id(ceremony_id)?;
+    let validator = key(&validator).ok_or_else(|| bad("validator_pubkey"))?;
+    let target = match &query.target_pubkey {
+        Some(target) => key(target).ok_or_else(|| bad("target_pubkey"))?,
+        None => [0; 48],
     };
-    let ceremony = sign.ceremony().to_string();
-    let endorsement = authorize(&api, &command, authorization).await?;
-    api.client
-        .submit_pq(sign.as_ref().clone(), Some(endorsement))
+    let ceremony = api
+        .client
+        .pq_ceremony(id.clone())
+        .await
         .map_err(unavailable)?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "ceremony_id": ceremony, "signing_root": body["signing_root"] })),
-    ))
+    let installed = ceremony
+        .as_ref()
+        .and_then(|ceremony| Some((ceremony.installed()?.0, ceremony.manifest()?.vrf_root)));
+    let Some((installed, vrf_root)) = installed else {
+        let why = format!("no installed leanXMSS key of the ceremony {id}");
+        return Err((StatusCode::NOT_FOUND, why));
+    };
+    let Some(signer) = &api.options.pq else {
+        let why = "no leanXMSS signing on this node".into();
+        return Err((StatusCode::SERVICE_UNAVAILABLE, why));
+    };
+    let message = registration_message(&installed, chain_id, &validator);
+    let signed = match signer.sign(id, message).await {
+        Ok(signed) => signed,
+        Err(error @ SignError::NotAssigned) => {
+            return Err((StatusCode::NOT_FOUND, error.to_string()));
+        }
+        Err(error) => return Err((StatusCode::SERVICE_UNAVAILABLE, error.to_string())),
+    };
+    let signature = signed.signature.to_bytes();
+    let pq_data = [&installed.to_bytes()[..], &vrf_root].concat();
+    let threshold = query.sweep_threshold.to_le_bytes();
+    let calldata = [&validator[..], &pq_data, &target, &threshold, &signature].concat();
+    let hex = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
+    Ok(Json(serde_json::json!({
+        "leaf": signed.leaf,
+        "message": hex(&message),
+        "pq_data": hex(&pq_data),
+        "signature": hex(&signature),
+        "calldata": hex(&calldata),
+    })))
 }
 
 /// `GET /pq/signature/{ceremony_id}/{signing_root}`: the leanXMSS signature of an approved

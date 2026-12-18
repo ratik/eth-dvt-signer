@@ -115,3 +115,21 @@ fn a_cached_vcek_is_attached_without_asking_amd() {
     block_on(attach_vcek(&mut bare, &gcp, &VcekCache::default())).unwrap();
     assert!(bare.vcek.is_none());
 }
+
+#[test]
+fn evidence_that_names_no_vcek_to_fetch_is_not_amds_fault() {
+    let chip = Chip::new(7, [0x5E; 48]);
+    let report = chip
+        .report(&snp::report_data(&keys(), b"", &[0; 32]))
+        .unwrap();
+    let mut evidence = snp::evidence(&keys(), b"", &report, None);
+    // No product the chip can be: the error is the evidence's, and asking AMD again cannot help.
+    let mut policy = snp_policy();
+    policy.products = vec![Product::Genoa, Product::Turin];
+    let error = block_on(attach_vcek(
+        &mut evidence,
+        &Policy::SevSnp(policy),
+        &VcekCache::default(),
+    ));
+    assert!(matches!(error, Err(super::VcekError::Evidence(_))));
+}
