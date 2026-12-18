@@ -1,6 +1,6 @@
 # Load test (proposal)
 
-**Status: proposal.** Branch `feat/load-test`. Only the key-setup test (section 4.1) is implemented and run.
+**Status: proposal.** Branch `feat/load-test`. Only the key-setup test (section 4.1) is implemented and run. The leanXMSS load (research, `pq`) is implemented and run: [section 11](#11-leanxmss-research-pq-measured).
 
 The RFP's capacity requirement: report the signatures per slot that the signer completes within
 the attestation deadline, with proposals, aggregation and sync committee duties running at the
@@ -266,3 +266,67 @@ aggregation and sync committee duties. Its latency distribution must match the g
 | Key setup: keystores, split, import, activation | `mpc-loadgen setup`, with `mpc-keytool` and `mpc-admin` |
 | GCP orchestration: the loadgen VM, the nodes, the ramp, teardown | `integration/tee/gcp/run-load.sh`, `gcp.sh` (a non-confidential VM and the firewall rule) |
 | Own-server run | `integration/ethereum/scripts/env.sh load` |
+
+## 11. leanXMSS (research, `pq`): measured
+
+The capacity of four sealed nodes for leanXMSS attestations, 3 of 4 to sign, against the
+amendment's target of about 100 attestations a slot.
+
+**Method.**
+
+- 150 validators, each with its own threshold key from an approved dealer ceremony, the dealers
+  in turn. The keys are small (2^5 leaves, a VRF tree of depth 10): the cost of a signature depends
+  on neither. Then the validators are activated.
+- Bursts at the start of an epoch: 25, 50, 100 and 150 attestations at once, three epochs in a row
+  for each size. Each attestation is by another validator, sent to the Web3Signer endpoint of the
+  nodes in turn, with the operator's mTLS key. The connections are opened in the 5 s before the
+  burst, so a request's time is the signer's: the consensus commit under slashing protection, the
+  session of three keyholders, and the binding of the leaf in the anchor.
+- The nodes have the anchor in GCS: a leanXMSS key needs it.
+- Within 4 s: the attestation deadline of a 12-second slot.
+- Checks: every attestation of 25, 50 and 100 signed; every node wrote the anchor and none says it
+  did not answer.
+
+**Runs.**
+
+- Intel TDX: `integration/tee/gcp/gcp.sh pq-load IMAGE [MPC-ADMIN]`, four `c3-standard-4` VMs
+  (4 vCPUs, 2 cores) in `europe-west4`, the anchor in the same region.
+- AMD SEV-SNP: `SNP_PQ_LOAD=150 SNP_ANCHOR=gs://BUCKET SNP_ANCHOR_KEY=KEY.json
+  integration/tee/snp/cluster.sh BUILD HOSTBIN RUN`, four guests on one EPYC 9124P server (Cherry
+  Servers, Chicago), the anchor in `us-central1`.
+- Both write `RUN/load.tsv` (one line a request) and `RUN/load-report.txt`
+  (`integration/tee/lib/pq_load.py report`).
+
+**Results (2026-12-17).** Milliseconds until the answer; every attestation of every burst was
+signed on both.
+
+| Burst | TDX: within 4 s | TDX: p50 | TDX: max | SEV-SNP: within 4 s | SEV-SNP: p50 | SEV-SNP: max |
+| --- | --- | --- | --- | --- | --- | --- |
+| 25 (1) | 25 | 691 | 1,435 | 25 | 1,468 | 1,646 |
+| 25 (2) | 25 | 1,032 | 1,917 | 25 | 914 | 1,082 |
+| 25 (3) | 25 | 571 | 719 | 25 | 887 | 1,236 |
+| 50 (1) | 50 | 1,267 | 1,886 | 50 | 1,577 | 2,839 |
+| 50 (2) | 50 | 1,120 | 1,668 | 50 | 1,462 | 1,764 |
+| 50 (3) | 50 | 1,127 | 1,466 | 50 | 1,985 | 2,409 |
+| 100 (1) | 100 | 2,626 | 3,199 | 100 | 2,497 | 2,948 |
+| 100 (2) | 100 | 2,046 | 2,784 | 100 | 2,590 | 3,317 |
+| 100 (3) | 100 | 2,053 | 2,845 | 100 | 2,042 | 2,705 |
+| 150 (1) | 51 | 4,152 | 5,108 | 109 | 3,786 | 4,642 |
+| 150 (2) | 39 | 4,729 | 5,106 | 96 | 3,850 | 4,674 |
+| 150 (3) | 37 | 4,195 | 4,440 | 82 | 3,869 | 4,580 |
+
+Keys: 150 in 160 s (TDX), 179 s (SEV-SNP); activation 1 to 3 s.
+
+**What it shows.**
+
+- 100 at once are all signed within 4 s on both platforms. 150 are all signed, in under 5.2 s.
+- Time grows with the burst: the sessions' commits and reveals go through each keyholder's actor
+  one after another.
+- Not measured: proposals and other duties in the same slot, 5 of 7, nodes in different regions,
+  keys of 2^18 leaves (their `cpk` on the disk).
+
+**Found by it.** The first TDX runs failed the first burst of every size: a new key's first leaf
+waited for its anchor record on the signing actor, about three a second (0 of 100 signed). The
+checks before a session now run beside the sessions, and one record covers the leaves of every
+session waiting (`ae83f56`). On Scaleway's servers a guest wrote no anchor record: QEMU's user
+network asks only the host's first nameserver, there `127.0.0.1` ([tee.md](tee.md)).

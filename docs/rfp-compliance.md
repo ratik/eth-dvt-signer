@@ -61,8 +61,7 @@ Capacity, 150 validators, bursts of attestations at the start of an epoch, three
 - Key generation, 2^18 leaves, 3 of 4: 93 s on 5 threads on a 6-core server. A whole ceremony on
   four TDX VMs of 2 cores, with the VRF tree of 2^32 leaves: 2 h 9 min. BLS signing does not
   slow down meanwhile (p50 139 ms).
-- Runs: `integration/tee/gcp/gcp.sh pq-load` (TDX) and `SNP_PQ_LOAD=150
-  integration/tee/snp/cluster.sh` (SEV-SNP).
+- Method, runs and every burst: [load-test.md](load-test.md#11-leanxmss-research-pq-measured).
 
 ## Nice to have
 
