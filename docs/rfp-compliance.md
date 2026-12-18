@@ -2,7 +2,7 @@
 
 How eth-dvt-signer meets the appendix of the Lido RFP
 [open Ethereum validator signers for on-prem and isolated hardware](https://research.lido.fi/t/rfp-open-ethereum-validator-signers-for-on-prem-and-isolated-hardware/12209).
-State as of 2026-12-07.
+State as of 2026-12-17. Amendment 1 (2026-12-14, [post 21](https://research.lido.fi/t/12209/21)) makes leanXMSS required: [below](#amendment-1-leanxmss).
 
 Status: **Met** (done and tested), **Gap** (met, with a limit named in the row), **Partial**, **Planned**.
 
@@ -31,6 +31,38 @@ Status: **Met** (done and tested), **Gap** (met, with a limit named in the row),
 | Reproducible builds | Met | The TEE image is built twice and the digests compared ([integration/tee/README.md](../integration/tee/README.md)). |
 | Crypto dependencies pinned to exact versions | Met | commonware, blst, aws-lc, rustls, hpke, sha2 and the other crypto crates pinned with `=` in [Cargo.toml](../Cargo.toml); Rust 1.99.1 in [rust-toolchain.toml](../rust-toolchain.toml); Cargo.lock for the rest. |
 | Short threat model and list of what the design trusts | Met | [threat-model.md](threat-model.md). |
+
+## Amendment 1: leanXMSS
+
+leanXMSS is in the cargo feature `pq`, not in the default build. The design and every measurement
+are in [research/pq-validator-signatures.md](research/pq-validator-signatures.md).
+
+| Requirement | Status | Evidence |
+| --- | --- | --- |
+| leanXMSS signing of validator duties; BLS until the fork | Partial | BLS: the rows above. leanXMSS: one threshold key per validator, 3 of 4 (or 5 of 7), made by a dealer ceremony that the approvers start; duties signed under slashing protection. Tested on four sealed TDX nodes on GCP, and in one cluster of two TDX VMs and two SEV-SNP guests on EPYC Siena and Genoa servers (all checks passed, 2026-12-17). Not yet: duties on a public PQ network. |
+| Keys per EIP-8483; the design Ethereum picks (PQ Gasper or PQ Orbit) | Partial | The registration with its proof of possession, approved by the approvers (`mpc-admin draft pq-register`), with the sizes of the `pq` branch (40-byte keys), not the EIP's older text. Not checked against a contract: the EIP has no vectors. Gasper: the duties of the consensus-specs `pq` branch. Orbit: the same four duties, a signature at any leaf; not run. |
+| No leaf used twice across restarts, clock changes and rollbacks, even with root on the host | Met (research) | The leaf comes from a counter in the replicated state, not from the clock. Each keyholder keeps a record of its openings, and the leaf marks are in the anchor, so a rollback of every node does not give a leaf back. Before it opens a leaf, each keyholder binds it in the anchor, create-only, to the message: two faulty nodes of four (f + 1) cannot open a leaf twice, which without the binding they could ([threat-model.md](threat-model.md#adversaries), [anchor.md](anchor.md#leanxmss-leaves-research-pq)). The anchor is required, and its retention must outlast the key. In the mixed run a leaf was bound for every duty signed. |
+| Key made inside the boundary or imported encrypted; proof of possession spends a leaf; VRF secrets stay inside; a test-network key not used on mainnet | Partial | The dealer runs in a sealed node, and every keyholder checks its attestation of the manifest. Shares go sealed to each keyholder (HPKE, the PSK from ML-KEM-768). The proof of possession takes the key's next leaf. The VRF seed goes only to the keyholders, sealed. The proof names the chain id; that a key made for a test network cannot sign on mainnet is not checked. The dealer sees the whole key while it makes it. No import of an existing leanXMSS key. |
+| PQ builds of three CL clients' validator clients; patches public | Planned | Not started. |
+| Threshold optional; if done, shown | Met (research) | 3 of 4 on TDX, SEV-SNP and both in one cluster. The forgery threshold of leanXMSS is f + 1 nodes without the anchor's binding (BLS: 2f + 1); the binding closes it. |
+| Capacity: hundreds of milliseconds a signature, about 100 attestations a slot on servers; signing time, first signature after a restart, key generation | Met (research) | See the table below. |
+| Storage of the combiner's public data (`cpk`) | Gap | 4,800 bytes a leaf: 1.26 GB per validator per node for 2^18 leaves (about 3 years). Every node keeps the whole `cpk` on its own disk, so 3,200 validators take about 4 TB a node. Accepted: no new service in the signing path, and a node repairs a bad chunk from any peer. |
+| 30 days of leanXMSS duties on a public PQ network, no leaf twice, no slashable signature | Planned | Needs a public PQ network. |
+
+Capacity, 150 validators, bursts of attestations at the start of an epoch, three per size:
+
+| | Four sealed TDX nodes on GCP (`c3-standard-4`), anchor in GCS in the same region | Four SEV-SNP guests on one EPYC 9124P server, anchor in GCS in a nearby region (server in Chicago, bucket in `us-central1`) |
+| --- | --- | --- |
+| 100 at once | all within 4 s, p50 2.0 to 2.6 s | all within 4 s, p50 2.0 to 2.6 s, slowest 3.3 s |
+| 150 at once | all signed, in 4 to 5 s | all signed; 82 to 109 within 4 s, slowest 4.7 s |
+
+- One at a time (four processes on one server, no TEE): p50 about 0.4 s, most of it the consensus
+  commit's disk sync. The first signature through a node that just restarted: 0.4 to 0.5 s.
+- Key generation, 2^18 leaves, 3 of 4: 93 s on 5 threads on a 6-core server. A whole ceremony on
+  four TDX VMs of 2 cores, with the VRF tree of 2^32 leaves: 2 h 9 min. BLS signing does not
+  slow down meanwhile (p50 139 ms).
+- Runs: `integration/tee/gcp/gcp.sh pq-load` (TDX) and `SNP_PQ_LOAD=150
+  integration/tee/snp/cluster.sh` (SEV-SNP).
 
 ## Nice to have
 

@@ -15,6 +15,10 @@ tests for each claim, are in [security-review.md](security-review.md) and [audit
   or where funds go needs them.
 - Recommended: `--roughtime` (the time from a quorum of Roughtime servers) and the WORM anchor (an
   append-only bucket in S3 or GCS).
+- Research (cargo feature `pq`): a threshold leanXMSS key per validator beside its BLS key, made
+  by an attested dealer, 3 of 4 to sign
+  ([research/pq-validator-signatures.md](research/pq-validator-signatures.md)). It needs the
+  anchor.
 
 ## What it protects
 
@@ -24,6 +28,8 @@ tests for each claim, are in [security-review.md](security-review.md) and [audit
 3. **No exit, deposit or change of fee recipients without the approvers.** The same holds for key
    activation, a history import, a reshare to new keyholders and a change of the voters.
 4. **Availability**, second to the above: when the signer must choose, it refuses to sign.
+5. **No leanXMSS leaf opened twice** (`pq`). Two signatures at one leaf let anyone forge a third:
+   with leanXMSS a reuse is a forgery, not only a slashing.
 
 ## Adversaries
 
@@ -33,6 +39,7 @@ tests for each claim, are in [security-review.md](security-review.md) and [audit
 | Root on one plain node's host | That node's share, its storage and its votes. It can roll the disk back, rewrite records, and act as a Byzantine node. | The key (one share of three needed). A slashable signature: the three other keyholders sign only what their own committed state authorizes. |
 | Root on one sealed node's host | Its storage (rollback, rewrite) and its availability; it can rewrite the configuration before boot. | The share: it is sealed to the measured image (TDX: Cloud KMS releases the data key only to that image on that VM; SNP: the chip derives the key from the measurement). Clients that pin the configuration (`rtmr3`, `configuration`) refuse a rewritten node. |
 | Roots on several hosts | Plain nodes: two shares give nothing; three shares give the key. Sealed nodes: no share. A rollback of every node's storage: without the anchor, a surround vote can be signed. With the anchor, a rollback of every node signs no slashable message (checked by TLC, [formal.md](formal.md)), and is detected (every node stops), up to one record late. More than one Byzantine node is outside the model. |
+| f + 1 faulty nodes, leanXMSS (`pq`: two of four) | Outside the model, as above; this is what holds. Without the leaf binding, two quorums whose honest keyholders differ open two messages at one leaf, which forges the validator's leanXMSS signature. With BLS, f + 1 give a slashable double vote at most, and a forgery takes 2f + 1. With the binding they can bind a leaf first, which costs the leaf (a missed duty). | A second opening of a bound leaf. Every quorum of three has an honest keyholder, and it opens a leaf only if the anchor binds the leaf, create-only, to the same message and randomizer ([anchor.md](anchor.md#leanxmss-leaves-research-pq)). Consensus does not help here, since f + 1 faults break its safety too; the anchor does. |
 | A holder of a client certificate (mTLS API) | As the validator client's host, for every key of the network. A certificate can be revoked. | As the validator client's host. |
 | The network between nodes, gateway and clients | Delays and drops: availability only. | p2p is authenticated and encrypted, with a fixed set of peer keys. The client API is mTLS, to the attested TLS key on a sealed node. |
 | A host that moves the clock | With `--roughtime`: nothing. Without it: one node with a wrong clock costs only its votes. | A far-future duty that poisons a validator's history, unless two or more voters' clocks are wrong (without `--roughtime`). |
@@ -82,6 +89,9 @@ tests for each claim, are in [security-review.md](security-review.md) and [audit
   quorum's answer, nothing time-bound is signed. Sealed images do not pass `--roughtime` yet.
 - The anchor's bucket: its WORM configuration (Object Lock in compliance mode), and its admins are
   not the node operators. While it does not answer, keyholders sign under the restart floor alone.
+  For leanXMSS (`pq`) it is required: while it does not answer, no leaf is opened. Its retention
+  must outlast the key (2^18 leaves: about 3 years at one attestation per epoch), since a binding
+  its admins delete lets f + 1 nodes open the leaf again.
 - The Ethereum network configuration: the fork schedule of mainnet and Hoodi is in the build; a
   devnet's comes from flags that every node must share.
 
@@ -98,4 +108,5 @@ atomic and durable once `sync` returns.
 - A consistent rewrite of one node's slashing records (tolerated as its one fault, L-30).
 - Client roles and rate limits: any client can spend consensus and storage (L-6).
 - Physical attacks on a sealed node's memory.
-- Not yet tested: our image's measured boot on an SNP server of our own.
+- leanXMSS (`pq`): f + 1 faulty nodes together with the anchor's admins (a binding deleted)
+  forge a signature. The attested dealer sees the whole key while it makes it.
