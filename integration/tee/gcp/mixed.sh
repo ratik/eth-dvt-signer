@@ -11,7 +11,8 @@
 #
 # Needs: IMAGE admitted, its signer built with `pq`; MEASUREMENTS, that build's `measurements`
 # file; MPC-ADMIN (default /it/gcp/bin/mpc-admin) built with `pq`. On each server of SNP_HOSTS:
-# SNP host support, QEMU 9.1 or later, python3, mtools, dosfstools; user `ubuntu` with sudo and
+# SNP host support, QEMU 9.1 or later, python3, mtools, dosfstools; a first nameserver in
+# /etc/resolv.conf that answers (QEMU's user network asks it alone); user `ubuntu` with sudo and
 # the public key of SNP_KEY; this repository at SNP_DIR/src and the build at SNP_DIR/build.
 # The servers must reach the VMs' p2p port and AMD's KDS, and the VMs the servers'.
 # The anchor (a leanXMSS key needs one): the test bucket (`anchor-up`, made if missing); the
@@ -33,6 +34,14 @@ SNP_FIRST=2
 ANCHOR_KEY="${ANCHOR_KEY:-/it/gcp/anchor-key.json}"
 MIXED_RULE=mpc-tee-mixed-p2p
 
+# A query for storage.googleapis.com to the first nameserver of /etc/resolv.conf, answered.
+SNP_FIRST_NAMESERVER_ANSWERS="python3 -c 'import socket
+ns = next(l.split()[1] for l in open(\"/etc/resolv.conf\") if l.startswith(\"nameserver\"))
+q = bytes.fromhex(\"123401000001000000000000\") + bytes.fromhex(\"0773746f726167650a676f6f676c656170697303636f6d00\") + bytes.fromhex(\"00010001\")
+s = socket.socket(socket.AF_INET6 if \":\" in ns else socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3)
+s.sendto(q, (ns, 53))
+s.recv(512)'"
 is_snp() { [ "${1##*-}" -ge "$SNP_FIRST" ]; }
 snp_ssh() {
 	local index="$1" hosts
@@ -219,6 +228,11 @@ mixed() {
 	for ((i = SNP_FIRST; i < NODES; i++)); do
 		snp_ssh "$i" "test -e /dev/sev && test -f $SNP_DIR/src/integration/tee/snp/launch.sh && grep -qx 'snp.measurement $SNP_MEASUREMENT' $SNP_DIR/build/measurements" ||
 			die "server of node $i: no /dev/sev, no $SNP_DIR/src or another build in $SNP_DIR/build"
+		# QEMU's user network sends the guest's DNS queries to the host's first nameserver only
+		# (Scaleway's images list 127.0.0.1 first, where nothing answers): the guest would not
+		# reach the anchor.
+		snp_ssh "$i" "$SNP_FIRST_NAMESERVER_ANSWERS" ||
+			die "server of node $i: the first nameserver of /etc/resolv.conf does not answer (QEMU's user network asks it alone)"
 	done
 	hold "$CLUSTER_BUSY"
 	trap mixed_teardown EXIT

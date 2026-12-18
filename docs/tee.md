@@ -402,7 +402,9 @@ the E2E tests with a fake chip (TEE-7); the image's direct boot under QEMU witho
   kernel with SNP host support (Linux 6.11 or later, `kvm_amd` `sev_snp=1`), with `/dev/kvm` and
   `/dev/sev`. The guest policy is `0x30000` by default: no debugging, no migration agent. The
   mTLS API and the p2p port are forwarded from the host (`SNP_API_LISTEN`, `SNP_P2P_LISTEN`); the
-  peers file names the host's p2p address. The script prints the configuration the node will
+  peers file names the host's p2p address. QEMU's user network sends the guest's DNS queries to the host's first
+  `nameserver` in `/etc/resolv.conf` alone: it must answer (Scaleway's Ubuntu lists `127.0.0.1`
+  first, where nothing listens, and a guest there reaches no anchor; `gcp.sh mixed` checks it). The script prints the configuration the node will
   report and the expected measurement. `SNP_MONITOR` gives QEMU's monitor on a Unix socket (a
   clean `system_powerdown`).
 - **Image upgrade.** A new image is a new measurement, so a new sealing key: the old vault does

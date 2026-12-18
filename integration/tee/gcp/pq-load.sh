@@ -95,84 +95,12 @@ print(sum(v.get("public_key") in keys and v.get("status") == "active" for v in j
 }
 
 # load_bursts: for each level, PQ_LOAD_REPEATS epochs: at the start of the epoch, that many
-# attestations of it at once, by the first validators, request I through node I mod 4. One TLS
-# connection per request, opened in the 5 s before the burst. Lines of RUN/load.tsv.
+# attestations of it at once, by the first validators, request I through node I mod 4
+# (lib/pq_load.py). Lines of RUN/load.tsv.
 load_bursts() {
-	local i addresses=()
-	for ((i = 0; i < NODES; i++)); do addresses+=("$(ip "$i")"); done
-	"$PY" - "$run" "$CHAIN" "$PQ_LOAD_LEVELS" "$PQ_LOAD_REPEATS" "${addresses[@]}" <<'PY'
-import http.client, json, ssl, sys, threading, time
-run, chain, levels, repeats, addresses = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5:]
-keys = open(f"{run}/load-keys").read().split()
-contexts = []
-for i in range(len(addresses)):
-    context = ssl.create_default_context(cafile=f"{run}/statements/{i}.chain.pem")
-    context.load_cert_chain(f"{run}/operator/client.pem", f"{run}/operator/client-key.pem")
-    # The node's certificate has no Authority Key Identifier: strict X.509 (Python 3.13) refuses it, curl does not.
-    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
-    contexts.append(context)
-
-def body(target):
-    root = "0x%02x%s" % (target % 256, "0" * 62)
-    return json.dumps({"type": "ATTESTATION",
-        "fork_info": {"fork": {"previous_version": "0x05000000", "current_version": "0x06000000", "epoch": "411392"},
-                      "genesis_validators_root": chain},
-        "attestation": {"slot": str(target * 32), "index": "0", "beacon_block_root": root,
-                        "source": {"epoch": str(target - 1), "root": "0x" + "0" * 64},
-                        "target": {"epoch": str(target), "root": root}}})
-
-out = open(f"{run}/load.tsv", "a")
-last = int(time.time()) // 32
-for level in map(int, levels.split(",")):
-    for burst in range(repeats):
-        # The next epoch's start, at least 5 s away; the connections in those 5 s, at once.
-        start = (max(last, int(time.time() + 5) // 32) + 1) * 32
-        time.sleep(max(0, start - 5 - time.time()))
-        connections = [None] * level
-        def connect(i):
-            node = i % len(addresses)
-            connection = http.client.HTTPSConnection(addresses[node], 8443, context=contexts[node], timeout=30)
-            try:
-                connection.connect()
-            except Exception as error:
-                print(f"connection {i} to node {node}: {error}", file=sys.stderr)
-            connections[i] = (node, connection)
-        openers = [threading.Thread(target=connect, args=(i,)) for i in range(level)]
-        for opener in openers:
-            opener.start()
-        for opener in openers:
-            opener.join()
-        while time.time() < start:
-            time.sleep(0.01)
-        target = last = int(time.time()) // 32
-        request = body(target)
-        results = [None] * level
-        def sign(i):
-            node, connection = connections[i]
-            sent = time.monotonic()
-            try:
-                connection.request("POST", f"/api/v1/eth2/sign/{keys[i]}", request,
-                                   {"Content-Type": "application/json", "Accept": "application/json"})
-                status = connection.getresponse()
-                status.read()
-                code = status.status
-            except Exception as error:
-                print(f"request {i} through node {node}: {error}", file=sys.stderr)
-                code = 0
-            results[i] = (node, (time.monotonic() - sent) * 1000, code)
-        threads = [threading.Thread(target=sign, args=(i,)) for i in range(level)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        for i, (node, ms, code) in enumerate(results):
-            out.write(f"{level}\t{burst}\t{i}\t{node}\t{ms:.0f}\t{code}\n")
-        out.flush()
-        signed = sum(code == 200 for _, _, code in results)
-        print(f"{time.strftime('%H:%M:%S')} {level} at once (epoch {target}): {signed} signed, slowest {max(ms for _, ms, _ in results):.0f} ms", file=sys.stderr)
-        for _, connection in connections:
-            connection.close()
-PY
+	local i nodes=()
+	for ((i = 0; i < NODES; i++)); do nodes+=("$(ip "$i"):8443=$run/statements/$i.chain.pem"); done
+	"$PY" "$here/../lib/pq_load.py" bursts "$run" "$CHAIN" "$PQ_LOAD_LEVELS" "$PQ_LOAD_REPEATS" "${nodes[@]}"
 }
 
 # load_signed LEVEL: every attestation of the level's bursts was signed.
@@ -190,19 +118,7 @@ load_bound() {
 }
 
 load_report() {
-	"$PY" - "$run/load.tsv" <<'PY'
-import sys
-rows = [line.split("\t") for line in open(sys.argv[1]).read().splitlines()]
-print("burst  epoch    n  signed  within 4 s      p50      p95      max  (milliseconds)")
-for level in sorted({int(row[0]) for row in rows}):
-    for burst in sorted({int(row[1]) for row in rows if int(row[0]) == level}):
-        mine = [row for row in rows if int(row[0]) == level and int(row[1]) == burst]
-        times = sorted(float(row[4]) for row in mine)
-        at = lambda q: times[min(len(times) - 1, len(times) * q // 100)]
-        signed = sum(row[5] == "200" for row in mine)
-        in_time = sum(float(row[4]) <= 4000 and row[5] == "200" for row in mine)
-        print(f"{level:>5}  {burst + 1:>5}  {len(mine):>3}  {signed:>6}  {in_time:>10}  {at(50):>7.0f}  {at(95):>7.0f}  {times[-1]:>7.0f}")
-PY
+	"$PY" "$here/../lib/pq_load.py" report "$run/load.tsv"
 }
 
 pq_load() {
