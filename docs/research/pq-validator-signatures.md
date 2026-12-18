@@ -927,8 +927,9 @@ On a GCP confidential VM, after the tests on the remote server:
   - In a burst about 2 s pass before a session has its randomizer: the commits and reveals of
     100 sessions go through each keyholder's actor one after another, each commit with a read
     of the committed state and of the record. Not looked into.
-  - Not measured: with the anchor (one record write per 64 assignments), on separate machines,
-    in a TEE, with 5 of 7.
+  - Not measured here: with the anchor, on separate machines, in a TEE, with 5 of 7. The first
+    three were measured on 2026-12-17 on four sealed nodes, TDX on GCP and SEV-SNP on one server:
+    100 at once all within 4 s on both ([load-test.md](../load-test.md#11-leanxmss-research-pq-measured)).
 - Transfer time of `cpk` to the nodes.
 - Signing on a WAN against the attestation deadline: three round trips, the search for `R`, and
   the repeat of the search by each keyholder.
