@@ -88,11 +88,19 @@ async fn fake(behaviour: Behaviour, network: NetworkJson) -> Fake {
                                 .into_response();
                         }
                     }
-                    let signature = ops::sign::<Variant>(&private(), ETHEREUM_DST, &root);
-                    axum::Json(
-                        json!({"signature": format!("0x{}", hex::encode(signature.encode()))}),
-                    )
-                    .into_response()
+                    let signature = ops::sign::<Variant>(&private(), ETHEREUM_DST, &root).encode();
+                    // A leanXMSS key's signature (research, `pq`).
+                    #[cfg(feature = "pq")]
+                    let signature = if crate::pq::state::is_validator_key(&request.validator) {
+                        crate::pq::threshold::test_signature(&root)
+                            .1
+                            .to_bytes()
+                            .to_vec()
+                    } else {
+                        signature.to_vec()
+                    };
+                    axum::Json(json!({"signature": format!("0x{}", hex::encode(&signature))}))
+                        .into_response()
                 }
             }),
         );
@@ -123,11 +131,15 @@ async fn start(fakes: &[&Fake], hedge_after: Duration) -> Arc<Gateway> {
 }
 
 async fn sign(gateway: &Gateway) -> (Answer, Vec<log::Attempt>) {
-    let key = validator();
+    sign_for(gateway, &validator()).await
+}
+
+/// A request of `key`, the validator's identifier.
+async fn sign_for(gateway: &Gateway, key: &str) -> (Answer, Vec<log::Attempt>) {
     gateway
         .sign(
             &format!("/api/v1/eth2/sign/{key}"),
-            gateway.expected(&key, &attestation()),
+            gateway.expected(key, &attestation()),
             vec![("accept", "application/json".into())],
             attestation(),
         )
@@ -143,7 +155,12 @@ fn run<F: std::future::Future<Output = ()>>(test: F) {
 }
 
 fn signed(answer: &Answer) -> bool {
-    let (request, _) = duty_request(&validator(), &attestation(), Some(&Network::MAINNET)).unwrap();
+    signed_by(answer, &validator())
+}
+
+/// Whether the answer is a signature of the request by `key` that verifies.
+fn signed_by(answer: &Answer, key: &str) -> bool {
+    let (request, _) = duty_request(key, &attestation(), Some(&Network::MAINNET)).unwrap();
     let signature: Value = serde_json::from_slice(&answer.body).unwrap();
     let signature = hex::decode(&signature["signature"].as_str().unwrap()[2..]).unwrap();
     answer.status == 200
@@ -458,5 +475,49 @@ fn a_node_that_could_not_finish_is_asked_again() {
         assert_eq!(answer.status, 503);
         assert_eq!(attempts.len(), 2);
         assert_eq!(busy.requests.load(Ordering::SeqCst), 2);
+    });
+}
+
+/// The identifier of the leanXMSS key of `pq::threshold::test_signature` (research, `pq`).
+#[cfg(feature = "pq")]
+fn lean_validator() -> String {
+    let (key, _) = crate::pq::threshold::test_signature(&[0; 32]);
+    format!("0x{}", hex::encode(crate::pq::state::validator_key(&key)))
+}
+
+/// A leanXMSS key's signature goes through the gateway, checked as that key's.
+#[cfg(feature = "pq")]
+#[test]
+fn a_lean_xmss_key_signs() {
+    run(async {
+        let first = fake(Behaviour::Sign(0), Network::MAINNET.to_json()).await;
+        let gateway = start(&[&first], Duration::from_secs(1)).await;
+        let key = lean_validator();
+        let (answer, attempts) = sign_for(&gateway, &key).await;
+        assert!(
+            signed_by(&answer, &key),
+            "{}",
+            String::from_utf8_lossy(&answer.body)
+        );
+        assert_eq!(attempts.len(), 1);
+    });
+}
+
+/// A leanXMSS signature of another root is not passed on: the next node signs.
+#[cfg(feature = "pq")]
+#[test]
+fn a_wrong_lean_xmss_signature_is_not_passed_on() {
+    run(async {
+        let network = Network::MAINNET.to_json();
+        let (wrong, right) = (
+            fake(Behaviour::WrongSignature, network.clone()).await,
+            fake(Behaviour::Sign(0), network).await,
+        );
+        let gateway = start(&[&wrong, &right], Duration::from_secs(1)).await;
+        let key = lean_validator();
+        let (answer, attempts) = sign_for(&gateway, &key).await;
+        assert!(signed_by(&answer, &key));
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[0].invalid_signature);
     });
 }

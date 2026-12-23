@@ -466,6 +466,29 @@ pub fn combine_at(
     xmss::verify(key, message, &signature).then_some(signature)
 }
 
+/// For tests outside this module (the gateway's fake nodes): one key of four leaves, 3 of 4, and
+/// its signature at leaf 0 of a signing root's message, as the keyholders would make it.
+#[cfg(test)]
+pub(crate) fn test_signature(root: &[u8; 32]) -> (PublicKey, Signature) {
+    use rand::{SeedableRng as _, rngs::StdRng};
+    static KEY: std::sync::OnceLock<(Dealt, Vec<u8>)> = std::sync::OnceLock::new();
+    let (dealt, cpk) = KEY.get_or_init(|| {
+        let mut cpk = Vec::new();
+        let dealt = deal(&mut StdRng::seed_from_u64(7), 4, 3, 2, &mut cpk).unwrap();
+        (dealt, cpk)
+    });
+    let message = super::state::message_of_root(root);
+    let key = &dealt.public.key;
+    let randomizer = key.grind(0, &[9; N], &message).unwrap().0;
+    let openings: Vec<_> = dealt.shares[..3]
+        .iter()
+        .map(|share| open(share, key, 0b0111, 0, &randomizer, &message).unwrap())
+        .collect();
+    let record = cpk[..RECORD_LEN].try_into().unwrap();
+    let signature = combine(&dealt.public, record, 0, &randomizer, &message, &openings).unwrap();
+    (*key, signature)
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/pq/threshold.rs"]
 mod tests;

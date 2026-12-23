@@ -33,8 +33,10 @@ consensus and refuse whatever their slashing protection and policies refuse.
    - A repeated request is safe. Consensus decides a duty once, and a repeat gets the same
      signature (`AlreadyAccepted`).
 3. **Every signature is checked before it is returned.**
-   - It must be the validator key's BLS signature of the root that the gateway computed
-     (leanXMSS keys are not supported: [What it protects](#what-it-protects-and-what-not)).
+   - It must be the validator key's BLS signature of the root that the gateway computed. For a
+     leanXMSS key (the research feature `pq`, a gateway built with it), the key's 2,264-byte
+     signature of that root's message. A gateway built without `pq` cannot check one, so such a
+     key does not sign through it: each node goes last for 60 s, and the client gets `503`.
    - A signature that does not verify is not passed on. The gateway logs it, counts it in
      `mpc_gateway_invalid_signatures_total`, puts the node last for 60 s, and asks the next node.
    - If the gateway cannot compute a request's root and a node still signs it, the gateway does
@@ -249,10 +251,6 @@ devnet report reads.
   to it.
 - **It does not split client roles.** Any certificate of `--listen-client-ca` gets the signing API
   until it is revoked (`--listen-revoked-client-certs`).
-- **It does not sign with leanXMSS keys** (the research feature `pq`). It checks every signature as
-  a BLS signature (`eth::web3signer::verify_signature`), so a leanXMSS signature never verifies:
-  each node that gives one goes last for 60 s, and the client gets `503`. A validator client with a
-  leanXMSS key asks the nodes directly.
 
 ## Tests
 
