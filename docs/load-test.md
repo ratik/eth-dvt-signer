@@ -1,6 +1,6 @@
-# Load test (proposal)
+# Load test
 
-**Status: proposal.** Branch `feat/load-test`. Only the key-setup test (section 4.1) is implemented and run. The leanXMSS load (research, `pq`) is implemented and run: [section 11](#11-leanxmss-research-pq-measured).
+**Status:** of the BLS load (sections 2 to 10), only the key-setup test (section 4.1) is implemented and run; the rest is a proposal. The leanXMSS load (research, `pq`) is implemented and run: [section 11](#11-leanxmss-research-pq-measured).
 
 The RFP's capacity requirement: report the signatures per slot that the signer completes within
 the attestation deadline, with proposals, aggregation and sync committee duties running at the
@@ -301,7 +301,8 @@ amendment's target of about 100 attestations a slot.
   `SNP_PQ_GLOAS=EPOCH` (snp), which adds Gloas to the fork schedule at that epoch and sets a
   registration policy that allows the preferences' fee recipient.
 - Since 2026-12-19 the other duties go first, the block before the attestations, as in a slot.
-- Keys of 2^18 leaves: `SNP_PQ_LOG_LEAVES=18`. 5 of 7: `cluster.sh BUILD HOSTBIN RUN 7`. The
+- Keys of 2^18 leaves: `SNP_PQ_LOG_LEAVES=18`, with `SNP_DATA_SIZE=200G` (each guest keeps about
+  1.3 GB of `cpk` per key; the default disk is 2 GB) and `SNP_PQ_KEY_WAIT=10800`. 5 of 7: `cluster.sh BUILD HOSTBIN RUN 7`. The
   machine type on GCP: `MACHINE=c3-standard-8`.
 
 **Results (2026-12-17).** Milliseconds until the answer; every attestation of every burst was

@@ -211,11 +211,14 @@ node:
    healthy node is back.
 2. In the lagging node's `<data-dir>/node-<id>`, replace every partition with the healthy node's
    copy, **except** its own secret store (`registry-secrets`, `registry-secrets-pending`), its consensus journals
-   (`registry-consensus`, `registry-consensus-<e>`) and its `vault` directory.
+   (`registry-consensus`, `registry-consensus-<e>`), its `vault` directory and, in a build with
+   the research feature `pq`, its leanXMSS files (`registry-pq`, `registry-pq-openings`).
 3. Restart both.
 
-Never take the secret store or a consensus journal from another node, and never take a consensus
-journal from an old backup. Another node's key share makes this node's partials invalid. Another or
+Never take the secret store, the leanXMSS files or a consensus journal from another node, and never
+take a consensus journal from an old backup. Another node's key share makes this node's partials
+invalid. Another node's `registry-pq` is its leanXMSS share, and its `registry-pq-openings` is its
+record of the leaves it opened, not this node's. Another or
 an older journal makes it vote twice in a view, and its peers then block it for an hour (audit
 L-7).
 
@@ -298,6 +301,12 @@ attestation source and target it may sign.
   acknowledge`, then `mpc-admin sign`; nodes started with `--anchor-acknowledgment`). The nodes
   continue in a new anchor generation under the anchored marks, so nothing signed before can be
   signed again differently (`anchor::an_6`).
+- leanXMSS keys (research feature `pq`): an acknowledged rollback gives no leaf back. Each key's
+  leaf counter is then behind the nodes' leaf marks, and its duties get leaves that no keyholder
+  opens, so they fail. The approvers pass the key over them: `mpc-admin draft pq-skip` with
+  `ceremony_id` and `leaf`, one above the highest of the nodes' marks (`mpc-admin anchor check`
+  shows each node's), then `mpc-admin sign` and `submit` (`anchor::an_7`;
+  [research note](research/pq-validator-signatures.md#leaves-under-the-anchor-2026-12-15-per-key-since-2026-12-16)).
 - A single node rolled back alone is not stopped: it catches up from its peers (`anchor::an_3`).
 
 **Restarting nodes with the floor.** Restart one node at a time where you can: the other three
@@ -345,4 +354,4 @@ test hook does.
 | Slashing history: persistence, fail-closed startup on altered history | `storage::tests::validator::*` (unit) |
 | Slashing history across crashes, restarts, a lagging node and a single-node rollback | `eth2::e2e_eth_3_*`, `eth2::e2e_eth_4_*`, `eth2::e2e_eth_5_*`, `eth2::e2e_eth_6_*`, `eth2::e2e_eth_7_*`, `tests/eth_duties.rs`, `storage::tests::validator::a_torn_duty_block_is_applied_again_identically` |
 | Chain identity across restarts and recovery | `slashing_history_survives_a_full_restart`, `stale_node_cannot_authorize_another_chain`, `eth2::e2e_eth_8_*`, `storage::tests::validator::altered_history_fails_closed` (activation removed) |
-| L-1 | `rollback::a2_whole_network_rollback`, `eth2::e2e_eth_l1_whole_network_rollback_signs_a_double_proposal` (ignored, failing: no floor, no anchor); `floor::floor_1` to `floor_3`; `anchor::an_1` to `an_6` |
+| L-1 | `rollback::a2_whole_network_rollback`, `eth2::e2e_eth_l1_whole_network_rollback_signs_a_double_proposal` (ignored, failing: no floor, no anchor); `floor::floor_1` to `floor_3`; `anchor::an_1` to `an_6`; leanXMSS leaves (`pq`): `anchor::an_7` to `an_9` |

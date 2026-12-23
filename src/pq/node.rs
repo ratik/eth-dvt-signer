@@ -56,7 +56,7 @@ use zeroize::Zeroizing;
 /// Bytes of one read at most: what fits a p2p message with room to spare.
 pub const PIECE: u32 = 512 * 1024;
 const _: () = assert!(threshold::CHUNK_LEAVES * RECORD_LEN <= PIECE as usize);
-/// `cpk` is synced every this many chunks (about 16 MB) as it is written. One sync of the whole
+/// `cpk` is synced every this many chunks (about 20 MB) as it is written. One sync of the whole
 /// file at the end held every other sync on the disk, consensus's among them, for seconds.
 const SYNC_CHUNKS: u64 = 64;
 const SYNC_BYTES: u64 = SYNC_CHUNKS * (threshold::CHUNK_LEAVES * RECORD_LEN) as u64;

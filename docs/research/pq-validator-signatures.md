@@ -1,6 +1,7 @@
 # Post-quantum validator signatures: threshold leanXMSS in eth-mpc-signer
 
-Research note, 2026-12-14. Branch `feat/pq-validator-signatures`. Nothing here is built yet.
+Research note, 2026-12-14, merged to `main` on 2026-12-22. Behind the research feature `pq`, which
+no deployment enables. What is built, and how, is said in each section.
 
 Sources:
 
@@ -142,14 +143,14 @@ From the code and the specification named in Sources, not from Obol.
 | Signature | 2,264 B: leaf index (4 B, little endian), randomizer `R` (20 B), 80 chain values, 32 path nodes |
 | Verification | 114 Keccak-256 calls, 126 permutations |
 
-- Chain `i` of leaf `e`: `C[i][m+1] = Th(A(CHAIN, e, i, m), C[i][m])`. The leaf is `Th` over the 72
+- Chain `i` of leaf `e`: `C[i][m+1] = Th(A(CHAIN, e, i, m), C[i][m])`. The leaf is `Th` over the 80
   chain ends. Tree nodes are `Th` over two children.
 - Digest: `D = Keccak-256(R | P | root | FRAME | M | BE32(e))`. Its first 20 bytes give 80 two-bit
   digits. `D` is a codeword when the digits sum to 160. The signature opens chain `i` at the
   position of digit `i`.
 - A digest is a codeword with probability about 2^-16.4 (2^-17 with the old set). The reference
   signer tries `R = R0 + c` for c = 0, 1, ... and takes the least c that works: about 84,000
-  trials, one permutation each (130,000 with the old set, the figure used below in this note).
+  trials, one permutation each (84,352 on average; 129,958 with the old set).
   `R0` is a secret PRF of the message and the leaf. The verifier accepts any `R` that gives a
   codeword.
 - A single signer derives every secret from one 32-byte seed with SHAKE256. The verifier sees none
@@ -190,10 +191,10 @@ What it means for us **[ours]**:
 - A dense counter in the replicated state (§4.3) is the spec's own example, kept in consensus.
 - Grinding is public work: about 84,000 permutations per signature, made by each keyholder
   that opens (§4.4, "Who opens").
-- Keygen work per leaf: 288 PRF points, each one hash per `F_hash` key (6 keys for 3-of-4, 35 for
-  5-of-7), plus 216 chain steps and the leaf. That is about 2,000 hashes per leaf for 3-of-4 and
-  10,000 for 5-of-7: 5 x 10^8 and 2.7 x 10^9 hashes for 2^18 leaves, minutes on one core. Estimate,
-  not measured.
+- Keygen work per leaf: 320 PRF points, each one hash per `F_hash` key (6 keys for 3-of-4, 35 for
+  5-of-7), plus 240 chain steps and the leaf. That is about 2,200 hashes per leaf for 3-of-4 and
+  11,500 for 5-of-7: 5.7 x 10^8 and 3 x 10^9 hashes for 2^18 leaves. Estimate; the measured times
+  are in §6.3 and in [load-test.md](../load-test.md#11-leanxmss-research-pq-measured).
 
 ### 2.4 EIP-8483 and PQ Orbit (read 2026-12-16)
 
@@ -326,6 +327,10 @@ This is where our design is stronger than a middleware.
 Decision (2026-12-14): ρ comes from commit-reveal now. A threshold VRF can replace it later, when an
 audited post-quantum library exists.
 
+The steps below are the design of 2026-12-14. The code differs: every keyholder of the session
+commits, the first t to commit open, and the others only if those do not sign ("What is built"
+below).
+
 1. Coordinator fixes a quorum J of t keyholders (Eval depends on J, §2).
 2. Commit: each keyholder in J draws `r_i` and sends `c_i = H(r_i, validator, leaf, root, J)`.
 3. Reveal: the coordinator sends all t commitments. Each keyholder then sends `r_i`.
@@ -350,9 +355,8 @@ synced before the opening is returned. The keyholder takes the seed, not ρ, and
 itself, so ρ is never the coordinator's choice. A record that is neither empty nor the requested
 pair refuses: an interrupted write costs the leaf. Known limit **[ours]**: the record is local. If
 the disks of more than f keyholders are rolled back, they can open a second ρ for a root that
-consensus already assigned to the leaf. The anchor does not cover this file yet. The leaf counter
-(`src/pq/leaves.rs`) exists as a type; the state machine does not use it until a key can be
-installed (the dealer ceremony).
+consensus already assigned to the leaf. Since 2026-12-15 the anchor covers this ("Leaves under the
+anchor" below), and the state machine gives each duty its leaf (`src/pq/leaves.rs`).
 
 Failures **[ours]**:
 - A session that stops before any keyholder opens (step 4) leaves the leaf unused. A new session
@@ -391,7 +395,7 @@ above (the session and the openings):
 - **Who opens** (since 2026-12-19). Each keyholder that opens searches for the randomizer first,
   about 84,000 hashes: most of a signature's work. So only the first t to commit are asked to
   open. The others of the session, revealed already, are asked too once one of the t refuses, the
-  openings do not combine, two randomizers come back, or 2.5 s pass without a signature. They open
+  openings do not combine, two randomizers come back, or 2.5 s after the open requests pass without a signature. They open
   under the same randomizer, so with four keyholders in the session one wrong opening still costs
   no signature, only a second round of openings. The coordinator does not search: the randomizer
   the keyholders give is checked by the signature. Before, every keyholder of the session opened
@@ -428,8 +432,8 @@ Not built:
   still records and syncs one leaf at a time.
 
 Tests: the keyholder's rules and a coordinator against four keyholders with real files
-(`tests/unit/pq/signing.rs`: a silent keyholder, a wrong opening, the limit, a second
-randomizer at a leaf; five of seven with two silent and with a wrong opening); the simulated
+(`tests/unit/pq/signing.rs`: a silent keyholder, a spare that opens for a silent one of the
+quorum, a wrong opening, the limit, a second randomizer at a leaf; five of seven with two silent and with a wrong opening); the simulated
 network (`tests/pq.rs`); real processes with the approvers (`tests/e2e/pq.rs`).
 
 #### Leaves under the anchor (2026-12-15, per key since 2026-12-16)
@@ -808,10 +812,10 @@ derivation can be replaced. This table is our own specification and needs the re
 | Position 3, the chain end | recomputed | in clear in `cpk` (the paper's top row) | masked too: same size, no gain |
 | Hash inside `F_hash` | not present | SHAKE256 of `tag, k_S, e, i, m` with our own tag. The scheme keeps Keccak-256 for public values and SHAKE256 for secrets; we do the same | BLAKE3: faster, but a second hash assumption, and keygen time is minutes either way |
 | Context of a share | not present | the 32-byte digest `D`: it binds `R`, `P`, root, message and leaf | the same fields unhashed |
-| `P` | from the seed | 18 random bytes from the dealer | none |
+| `P` | from the seed | 20 random bytes from the dealer | none |
 | Surrogate nodes | SHAKE256 of the seed | random values from the dealer | none |
 | `R0` | secret PRF of message and leaf | from commit-reveal (§4.4) | threshold VRF, later |
-| `R` | `R0 + c`, least c | the same rule. A keyholder repeats the search (about 130,000 hashes) and refuses an `R` that is not the least | accept any codeword: the coordinator then chooses among about 2^15 values of `R` |
+| `R` | `R0 + c`, least c | the same rule. Each keyholder that opens makes the search (about 84,000 hashes) and refuses an `R` that is not the least | accept any codeword: the coordinator then chooses among about 2^15 values of `R` |
 
 Three rows carry a real choice: the hash inside `F_hash`, the context, and the least-c rule.
 
@@ -892,7 +896,7 @@ On a GCP confidential VM, after the tests on the remote server:
   signing. During the transfer one request in about fifteen took 2 to 4 s, in every run, all of
   it in the consensus commit. The cause was the disk: a node wrote `cpk` and synced the whole
   1 GB once at the end, which held every other sync on the same disk; with the nodes' data in
-  memory there was no slow request. Now `cpk` is synced every 16 MB as it is written: in two
+  memory there was no slow request. Now `cpk` is synced every 64 chunks as it is written (16 MB then, about 20 MB with 20-byte values): in two
   runs the slowest request of the transfer took 0.76 s (p50 about 420 ms against 300 before
   it), and the transfer 22 s. On this disk a signature costs about 300 ms, in memory 25 ms:
   signing latency here is the disk's sync time.
@@ -948,8 +952,8 @@ On a GCP confidential VM, after the tests on the remote server:
     both, and with 5 of 7 too
     ([load-test.md](../load-test.md#11-leanxmss-research-pq-measured)).
 - Transfer time of `cpk` to the nodes.
-- Signing on a WAN against the attestation deadline: three round trips, the search for `R`, and
-  the repeat of the search by each keyholder. Measured on 2026-12-18 with nodes in Europe and the
+- Signing on a WAN against the attestation deadline: three round trips and the search for `R` by
+  each keyholder that opens. Measured on 2026-12-18 with nodes in Europe and the
   US: 50 at once all within 4 s, 100 mostly not ([load-test.md](../load-test.md#11-leanxmss-research-pq-measured)).
 
 ### 6.4 Later

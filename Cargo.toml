@@ -147,7 +147,7 @@ opt-level = 3
 [profile.dev.package.salsa20]
 opt-level = 3
 
-# A leanXMSS signature tries about 130,000 randomizers, one Keccak permutation each.
+# A leanXMSS signature tries about 84,000 randomizers, one Keccak permutation each.
 [profile.dev.package.keccak]
 opt-level = 3
 

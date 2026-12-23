@@ -29,6 +29,27 @@ client
 Shared libraries: Crypto (src/dkg/signing.rs), Ethereum types (src/eth).
 ```
 
+A leanXMSS validator key (research feature `pq`) is authorized the same way, through consensus,
+the replicated state and slashing protection; the block that authorizes its duty also gives it
+the key's next leaf. The signature is then made by the key's keyholders, not by BLS partials:
+
+```
+HTTP API ── authorize_duty ──> Coordinator ──> Consensus ──> Replicated state (duty, leaf)
+   │
+   │ (validator's ceremony, message)
+   ▼
+┌──────────────────┐  commit / reveal / open        ┌───────────────┐
+│ leanXMSS session │ <────────────────────────────> │ pq keyholder  │
+│ (any node)       │  (leanXMSS p2p channel)        └───────┬───────┘
+└──────────────────┘                                        │ leaf mark, then the
+                                                            │ leaf bound to the message,
+                                                            ▼ before it opens
+                                                    ┌────────────┐
+                                                    │ Anchor     │
+                                                    │ (required) │
+                                                    └────────────┘
+```
+
 | Layer | Code | Role |
 | --- | --- | --- |
 | HTTP API | `src/rpc.rs` | Web3Signer API (`src/eth/web3signer.rs` parses typed duties); operations; the development API (`dev-api` builds only). |
@@ -36,7 +57,8 @@ Shared libraries: Crypto (src/dkg/signing.rs), Ethereum types (src/eth).
 | Consensus | `src/application.rs`, `src/engine.rs`, `src/epochs.rs` | Blocks from the mempool, simplex voting; marshal hands finalized blocks to the executor in order. |
 | Replicated state | `src/executor.rs`, `src/state.rs`, `src/storage.rs`, `src/slashing.rs` | Validator activations (chain identity, once); duties: signing root computed from the typed duty, activation, chain and slashing rules, record; development requests: (ceremony, nonce) -> payload. Committed atomically, one sync per block. |
 | Keyholder | `src/dkg/actor.rs` | Shares; signs only committed authorizations of the kind a request names: (validator key, root) for a validator key's ceremony (its active share generation only), (ceremony, nonce) for a development key's. |
-| Anchor (optional) | `src/anchor` | Append-only records on S3, GCS or a directory outside the nodes' storage. A keyholder writes one before it signs past its marks; a node reads them at start; a whole-network rollback stops the nodes. |
+| Anchor (optional) | `src/anchor` | Append-only records on S3, GCS or a directory outside the nodes' storage. A keyholder writes one before it signs past its marks; a node reads them at start; a whole-network rollback stops the nodes. With `pq`, records also carry each leanXMSS key's leaf mark, and a keyholder binds each leaf to its message, create-only, before it opens it; a leanXMSS key needs the anchor. |
+| leanXMSS (`pq` only) | `src/pq` | Research: the dealer ceremony, the keyholders' shares and one-opening-per-leaf records, the leaf counter, and the signing session (commit, reveal, open) ([research note](research/pq-validator-signatures.md)). |
 | Crypto | `src/dkg/signing.rs` | Ethereum ciphersuite over raw 32-byte roots. |
 | Ethereum types | `src/eth` | Containers, SSZ hash_tree_root, domains, roots. |
 
@@ -66,7 +88,8 @@ Other modules:
 | `src/peers.rs` | The peers file: each node's identity and p2p address. |
 | `src/dkg/` | The DKG and resharing ceremonies, the node's secrets, the operator's approval of new keyholders (R2). |
 | `src/import/` | Import of an existing key: the trusted dealer's split, the manifest, the HPKE share envelopes. |
-| `src/vault/` | The node's long-lived keys: plain files, or sealed (`--vault gcp-tdx`). |
+| `src/clock/` | The node's time from a quorum of Roughtime servers (`--roughtime`). |
+| `src/vault/` | The node's long-lived keys: plain files, or sealed (`--vault gcp-tdx` or `--vault sev-snp`). |
 | `src/attestation/` | A sealed node's attestation statement, and its check against a policy. |
 | `src/tls.rs` | The mTLS listener, client certificate revocation, and the client verifiers that accept only an attested key. |
 | `src/gateway/` | The validator client's endpoint, `mpc-gateway` ([gateway.md](gateway.md)). |
@@ -97,6 +120,11 @@ A validator duty takes the same steps, with these differences:
   its record and the authorization.
 - At T3' the keyholder receives the duty authorization: validator key, ceremony round and signing
   root.
+
+A leanXMSS key's duty (`pq`) takes T0 to T3, and its block also gives it the key's next leaf. T4
+to T6 are a leanXMSS session instead (`src/pq/signing.rs`): the keyholders commit and reveal, the
+first t to commit open after binding the leaf in the anchor, and the coordinator combines the openings
+and verifies the signature.
 
 ## Real-process E2E harness (`tests/e2e`)
 

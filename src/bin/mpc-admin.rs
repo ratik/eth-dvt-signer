@@ -182,7 +182,8 @@ enum Command {
     /// signed offline.
     Draft {
         /// `reconfigure`, `reshare`, `activate`, `activate-batch`, `register-import`,
-        /// `register-import-batch`, `import-history`, `sign-exit`, `sign-deposit` or `set-registration-policy`.
+        /// `register-import-batch`, `import-history`, `sign-exit`, `sign-deposit` or `set-registration-policy`;
+        /// with the feature `pq`, `pq-start`, `pq-sign`, `pq-skip` or `pq-register`.
         operation: String,
         /// The endpoint's request (JSON, or `@file`), without `authorization`. For
         /// `activate-batch`, `{"genesis_validators_root", "validators": [{"public_key",

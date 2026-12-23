@@ -147,7 +147,7 @@ impl PublicKey {
     }
 
     /// The first randomizer `base + c` whose digest is a codeword, and that codeword: the rule
-    /// of the reference signer. About 130,000 trials on average. `None` if none of the 2^32
+    /// of the reference signer. About 84,000 trials on average. `None` if none of the 2^32
     /// trials works, which does not happen in practice.
     pub fn grind(&self, leaf: u32, base: &Digest, message: &Message) -> Option<(Digest, [u8; V])> {
         (0..MAX_TRIALS).find_map(|c| {

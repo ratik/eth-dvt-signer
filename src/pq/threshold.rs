@@ -27,7 +27,7 @@ use std::io;
 pub const RECORD_LEN: usize = V * LAST as usize * N;
 /// The largest key: 2^20 leaves. The tree of the key's leaves is held in memory.
 pub const MAX_LOG_LEAVES: u8 = 20;
-/// Leaves of one chunk of `cpk`, the unit a node fetches and checks: about 250 KB.
+/// Leaves of one chunk of `cpk`, the unit a node fetches and checks: about 300 KB.
 pub const CHUNK_LEAVES: usize = 64;
 
 /// Where the value of `chain` at `position` (1 to 3) is in a record.

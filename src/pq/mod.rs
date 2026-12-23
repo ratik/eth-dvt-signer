@@ -3,8 +3,9 @@
 //!
 //! The cryptography, the dealer ceremony (through consensus, with the dealer's attestation), the
 //! keyholder's one-opening-per-leaf record, the leaf counter and the signing protocol (the
-//! commit-reveal of the randomizer) are here. A key signs only messages that the approvers
-//! approve: the duties of a validator and their rules are not built.
+//! commit-reveal of the randomizer) are here. A key signs messages that the approvers approve,
+//! and an activated key signs a validator's duties through the Web3Signer API under slashing
+//! protection (`state::signs`, `State::assign_duty`).
 
 pub mod actor;
 pub mod dealing;

@@ -41,6 +41,7 @@ directory. A record holds:
 | `generation` | 0, raised by each acknowledged rollback ([below](#operating)) |
 | `height`, `digest` | the latest block the writer had applied |
 | `marks` | `{block_slot, source, target}`: the highest block slot, attestation source and attestation target the writer may sign up to, one set for all validator keys |
+| `leaves` (`pq` builds, record version 2) | for each leanXMSS key, by its ceremony's number, the highest leaf the writer may open ([leanXMSS leaves](#leanxmss-leaves-research-pq)) |
 | `written_at` | the writer's clock, Unix milliseconds (informational) |
 | signature | the node's Ed25519 key, namespace `_ETH_MPC_SIGNER_ANCHOR` |
 
@@ -250,7 +251,7 @@ retention is the bucket's default. The examples below use one year.
   the node out. Keep records at least as long as the cluster runs, or acknowledge a new generation
   ([below](#operating)) before retention ends.
 
-**Size.** About 250 bytes per record. A node writes roughly one record per epoch, plus one per
+**Size.** About 250 bytes per record, and with `pq` 4 bytes more plus 12 per leanXMSS key. A node writes roughly one record per epoch, plus one per
 proposal and its heartbeats: under 100 KB per node per day on mainnet.
 
 **Checking a bucket.** `mpc-admin anchor check` shows what the nodes would read. It cannot read the

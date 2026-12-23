@@ -16,7 +16,7 @@ tests for each claim, are in [security-review.md](security-review.md) and [audit
 - Recommended: `--roughtime` (the time from a quorum of Roughtime servers) and the WORM anchor (an
   append-only bucket in S3 or GCS).
 - Research (cargo feature `pq`): a threshold leanXMSS key per validator beside its BLS key, made
-  by an attested dealer, 3 of 4 to sign
+  by an attested dealer, 3 of 4 to sign (or 5 of 7)
   ([research/pq-validator-signatures.md](research/pq-validator-signatures.md)). It needs the
   anchor.
 

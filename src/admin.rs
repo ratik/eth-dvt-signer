@@ -763,7 +763,8 @@ pub fn command(kind: &str, body: &serde_json::Value) -> Result<Command, String> 
         }
         other => Err(format!(
             "unknown operation {other} (reconfigure, reshare, activate, activate-batch, \
-             register-import, register-import-batch, import-history, sign-exit, sign-deposit, set-registration-policy)"
+             register-import, register-import-batch, import-history, sign-exit, sign-deposit, set-registration-policy; \
+             with the feature `pq`: pq-start, pq-sign, pq-skip, pq-register)"
         )),
     }
 }

@@ -984,5 +984,6 @@ talk to the beacon node over its REST API (Prysm's default is gRPC).
   the two-node case, not the devnet.
 - **Three devnet configurations, one client.** `network.yaml`, `network-mev.yaml` and
   `network-gloas.yaml`, each with one geth and one Lighthouse beacon node. Lighthouse's
-  doppelganger detection is not tested, no other validator client is, and no builder bids in
-  `run-gloas`.
+  doppelganger detection is not tested, and no builder bids in `run-gloas`. Teku, Nimbus, Prysm and
+  Lodestar's validator clients run with `IT_VC`
+  ([runs X to Z](#other-validator-clients-runs-x-to-z), [AA to AC](#prysm-and-lodestar-runs-aa-to-ac)).

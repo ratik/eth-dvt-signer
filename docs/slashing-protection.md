@@ -312,6 +312,8 @@ finalized block ──> Store::apply_block
 keyholder (dkg::actor::partial), request {ceremony, Duty {validator key}, root R}:
    signs only if the ceremony is a validator key's, it is the round holding that key, and
    (key, R) is among the key's committed records
+leanXMSS key (research feature `pq`): the same sync also writes the leaf the block gives the
+   duty's message; a keyholder opens that leaf only for that message (src/pq/keyholder.rs)
 ```
 
 - **One object.** For a duty, the signing authorization *is* the slashing record. No second store
@@ -497,7 +499,7 @@ keep (`eth::horizon::RestartFloor`).
   This includes the duties it loaded at start, its state's own records: after a whole-network
   rollback, the restored state may authorize a duty that conflicts with a lost one, and the next
   process loads it (BUG-10, found by the formal model:
-  [formal.md](formal.md#f-1-the-restart-floor-exempted-what-a-rollback-authorized)).
+  [formal.md](formal.md#f-1-the-restart-floor-exempted-what-a-rollback-authorized-fixed)).
 - **Why it holds.** A signature needs 3 of the 4 keyholders. So the quorum that signed a duty and
   any quorum that would sign a conflicting one share a keyholder. After a whole-network rollback,
   every process restarted. That shared keyholder's floor is at or above the duty's slot, so it
