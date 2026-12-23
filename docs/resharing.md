@@ -376,7 +376,7 @@ The two roles are separate:
 
 E runs the same binary as a **follower**, started with `--followers 1` (node `participants + j`).
 Every node of the network uses the same `--participants` and `--followers`. The table below was
-checked against the pinned commonware 2026.9.0 sources:
+checked against the commonware 2026.9.0 sources (the pin is 2026.10.0 now):
 
 | Need | How (commonware) |
 | --- | --- |

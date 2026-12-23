@@ -358,6 +358,19 @@ the E2E tests with a fake chip (TEE-7); the image's direct boot under QEMU witho
   other host's chip. The DKG, activation, duties, the reboot and the refused launches (on the
   second host) run across both.
 
+- **With two TDX VMs in one cluster** (`gcp.sh mixed`, research build with `pq`, run
+  `mixed-20261217T170145Z`, 65 checks pass). Nodes 0 and 1 on GCP Confidential VMs (Intel TDX),
+  nodes 2 and 3 as SEV-SNP guests of the same build on two Scaleway servers (EPYC 8124P and
+  8024P, Siena; reported TCB `0x1517000000000009`):
+  - each platform's policy verifies its own two nodes and refuses the other two;
+  - a BLS DKG, its activation and duties through a node of each platform;
+  - a leanXMSS dealer ceremony with the dealer on SEV-SNP, whose attestation the TDX nodes
+    check; 5 duties through each platform (p50 459 ms on TDX, 526 ms on SEV-SNP), a signing
+    root and the EIP-8483 registration's proof of possession, the same 2,264-byte signature from
+    both;
+  - a node of each platform restarts and unseals; 3 more duties through each;
+  - a leaf bound in the anchor for every leanXMSS duty signed, and no node degraded.
+
 - **On GCP** (`integration/tee/gcp/snp-guest.sh BIN RUN`, run of 2026-11-17, 12 checks pass).
   An N2D SEV-SNP VM (AMD Milan, Ubuntu 26.04, Linux 7.0) runs the release `eth-dvt-signer` as
   root. Google launches this guest, so its measurement is Google's firmware's and its HOST_DATA is

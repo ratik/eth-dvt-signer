@@ -78,6 +78,7 @@ client ──HTTP──> node i ──p2p gossip (mempool)──> every node
     executor: applies each command -> State -> Metadata store (one sync per block)
                                                      │
   committed changes -> DKG actor (shares, partial signatures); then the client gets its answer
+                       (with `pq`: also the leanXMSS actor: ceremonies, leaves, openings)
 ```
 
 - Every command goes through consensus. All nodes apply the same commands in the same order.
@@ -106,6 +107,7 @@ client ──HTTP──> node i ──p2p gossip (mempool)──> every node
 | 6 | DKG messages between dealers and players |
 | 7 | signing requests and partial signatures |
 | 8 + 3(e − 1), +1, +2 | consensus channels of epoch `e` ≥ 1 ([reconfiguration.md](reconfiguration.md)) |
+| `u64::MAX − 1` | leanXMSS ceremonies and signing sessions (`pq` builds only) |
 
 Each channel has a quota of 1 000 messages per second for each peer. The largest message is
 1 MiB.
@@ -410,6 +412,8 @@ Every storage partition name starts with `registry`.
 | `registry-finalizations-*`, `registry-blocks-*` | finalized blocks and their certificates (prunable archives) |
 | `registry-marshal-*` | marshal's progress and cache |
 | `registry-diagnostics` | copies that failed their integrity check, saved before opening the store |
+| `registry-pq` (`pq` only) | this node's leanXMSS files: its shares, sealed VRF seeds and each key's `cpk` ([research note](research/pq-validator-signatures.md)) |
+| `registry-pq-openings` (`pq` only) | the keyholder's record of the leaves it opened, one opening per leaf |
 | `vault/` (a directory, not a partition) | the node's identity and other long-lived keys ([tee.md](tee.md)) |
 
 ### Retention
@@ -446,14 +450,17 @@ peers. There is no state sync. Recover it by hand from a healthy node:
    its own:
    - `registry-secrets` and `registry-secrets-pending` (its secret store);
    - `registry-consensus` and every `registry-consensus-<e>` (its consensus journals);
+   - `registry-pq` and `registry-pq-openings` (its leanXMSS shares and record of opened
+     leaves), in a build with the research feature `pq`;
    - the `vault/` directory, if the node runs with real identities (`--peers`). A node whose
      identity is not its own in the peers file refuses to start.
 3. Restart both.
 
-Never take the secret store or a journal from another node. Never take a journal from an old
-backup.
+Never take the secret store, the leanXMSS files or a journal from another node. Never take a
+journal from an old backup.
 
-- Another node's key share makes this node's partial signatures invalid.
+- Another node's key share makes this node's partial signatures invalid. Another node's
+  `registry-pq-openings` is not this node's record of the leaves it opened.
 - Another or an older journal makes the node forget its own votes. It may then vote twice in a
   view, and its peers block it for an hour ([audit.md](audit.md), L-7).
 

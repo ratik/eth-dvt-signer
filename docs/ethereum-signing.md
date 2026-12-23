@@ -577,6 +577,13 @@ POST /api/v1/eth2/sign/{key} ──> rpc: parse the identifier and the request (
          validator's records for its active generation, and its horizon, restart floor,
          anchored marks and registration policy allow it
     4. 3 valid partials ──> recover ──> verify against the validator key ──> 200 {"signature"}
+
+  a leanXMSS key (research feature `pq`): steps 1 and 2 as above, and the block also gives the
+  duty the key's next leaf (none left ──> 412 no_leaf_left; not one of its four duty kinds ──>
+  412 not_a_lean_xmss_duty); then, instead of 3 and 4:
+    3'. a leanXMSS session (src/pq/signing.rs) over the key's keyholders: commit, reveal; the
+        first t to commit bind the leaf in the anchor and open it
+    4'. openings combined ──> verified ──> 200 {"signature"} (2,264 bytes); no signature ──> 503
 ```
 
 What identifies the authorization at each step, field by field (the binding is audited in
