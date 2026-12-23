@@ -194,12 +194,17 @@ fn the_keyholders_sign_and_a_second_session_gives_the_same_signature() {
         assert_eq!(signature.leaf, 1);
         assert!(xmss::verify(&key, &MESSAGE, &signature));
 
-        // Every keyholder opened the leaf: it answers the commit with its openings.
-        let again = cluster.sign(&context, 2, MESSAGE, |_, answer| {
-            assert!(matches!(answer, Answer::Opened { .. }));
+        // The first three to commit opened the leaf, and the fourth did not search: they answer
+        // the commit with their openings, and it with a commitment.
+        let opened = std::cell::Cell::new(0);
+        let again = cluster.sign(&context, 2, MESSAGE, |index, answer| {
+            let first = matches!(answer, Answer::Opened { .. });
+            assert_eq!(first, index < 3, "{index}: {answer:?}");
+            opened.set(opened.get() + usize::from(first));
             Some(answer)
         });
         assert_eq!(again.await.unwrap().to_bytes(), signature.to_bytes());
+        assert_eq!(opened.get(), 3);
 
         // Another message has the next leaf and its own randomizer.
         assert_eq!(cluster.assign(OTHER), 2);
@@ -256,6 +261,24 @@ fn a_wrong_opening_is_passed_by_while_another_quorum_answers() {
             panic!("signed with a wrong opening");
         };
         assert_eq!((step, got), ("gave openings that combine", 3));
+    });
+}
+
+#[test]
+fn a_spare_opens_for_a_keyholder_of_the_quorum_that_is_silent() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut cluster = Cluster::new(&context).await;
+        cluster.assign(MESSAGE);
+        let key = cluster.ceremony().installed().unwrap().0;
+        // Keyholder 0 commits first and reveals, then does not open: after `SPARES_AFTER` the
+        // fourth, revealed already, opens under the same randomizer.
+        let started = context.current();
+        let signature = cluster.sign(&context, 1, MESSAGE, |index, answer| {
+            (index != 0 || !matches!(answer, Answer::Opened { .. })).then_some(answer)
+        });
+        assert!(xmss::verify(&key, &MESSAGE, &signature.await.unwrap()));
+        let took = context.current().duration_since(started).unwrap();
+        assert!(took >= super::SPARES_AFTER, "{took:?}");
     });
 }
 

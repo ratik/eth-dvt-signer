@@ -126,54 +126,87 @@ pub struct Actor<E: Storage + Spawner + Clock, S> {
     executor: executor::Client,
     sender: Mutex<S>,
     pending: Pending,
-    /// The ceremonies that have not installed a key, as committed.
-    open: BTreeMap<CeremonyId, Ceremony>,
+    view: View,
     /// The last command submitted for a ceremony, and the tick it was submitted at.
     submitted: BTreeMap<CeremonyId, (Command, u64)>,
     /// Ceremonies this node cannot finish.
     failed: BTreeSet<CeremonyId>,
-    ticks: u64,
     /// Whether this node may take part: it has an anchor to bind the key's leaves.
     anchored: bool,
+}
+
+/// The open ceremonies as the actor read them from its mailbox, and which have a step due.
+#[derive(Default)]
+struct View {
+    /// The ceremonies that have not installed a key, as committed.
+    open: BTreeMap<CeremonyId, Ceremony>,
+    /// The blocks applied.
+    ticks: u64,
+    /// Each ceremony once, however many blocks and changes came since its last step.
+    due: BTreeSet<CeremonyId>,
+}
+
+impl View {
+    /// Reads `message`; returns the ceremony it closes (installed or failed), if any.
+    fn read(&mut self, message: Message) -> Option<CeremonyId> {
+        let ceremony = match message {
+            Message::Tick => {
+                self.ticks += 1;
+                self.due.extend(self.open.keys().cloned());
+                return None;
+            }
+            Message::Ceremony(ceremony) => ceremony,
+        };
+        let id = ceremony.config.id.clone();
+        if !ceremony.failed() && ceremony.installed().is_none() {
+            self.open.insert(id.clone(), ceremony);
+            self.due.insert(id);
+            return None;
+        }
+        self.due.remove(&id);
+        if self.open.remove(&id).is_some() {
+            match ceremony.installed() {
+                Some((key, _)) => {
+                    let key = hex::encode(key.to_bytes());
+                    info!(ceremony = %id, key, "leanXMSS key installed");
+                }
+                None => {
+                    warn!(ceremony = %id, "leanXMSS ceremony failed: a quorum's signature does not verify");
+                }
+            }
+        }
+        Some(id)
+    }
 }
 
 impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S> {
     async fn run(mut self, clock: impl Clock, mut rng: impl CryptoRng) {
         while let Some(message) = self.mailbox.recv().await {
-            match message {
-                Message::Ceremony(ceremony) => {
-                    let id = ceremony.config.id.clone();
-                    if ceremony.failed() {
-                        if self.open.remove(&id).is_some() {
-                            warn!(ceremony = %id, "leanXMSS ceremony failed: a quorum's signature does not verify");
-                        }
-                        self.submitted.remove(&id);
-                        continue;
-                    }
-                    if let Some((key, _)) = ceremony.installed() {
-                        if self.open.remove(&id).is_some() {
-                            let key = hex::encode(key.to_bytes());
-                            info!(ceremony = %id, key, "leanXMSS key installed");
-                        }
-                        self.submitted.remove(&id);
-                        continue;
-                    }
-                    self.open.insert(id.clone(), ceremony);
-                    self.step(&id, &clock, &mut rng).await;
+            self.read(message);
+            // A step can take minutes (making a key): what came meanwhile is read before the
+            // next step, so each acts on the state as committed now. Stepping from an older one,
+            // a node submitted again, every few blocks, commands long committed.
+            loop {
+                while let Ok(message) = self.mailbox.try_recv() {
+                    self.read(message);
                 }
-                Message::Tick => {
-                    self.ticks += 1;
-                    for id in self.open.keys().cloned().collect::<Vec<_>>() {
-                        self.step(&id, &clock, &mut rng).await;
-                    }
-                }
+                let Some(id) = self.view.due.pop_first() else {
+                    break;
+                };
+                self.step(&id, &clock, &mut rng).await;
             }
+        }
+    }
+
+    fn read(&mut self, message: Message) {
+        if let Some(closed) = self.view.read(message) {
+            self.submitted.remove(&closed);
         }
     }
 
     /// Does this node's next step of the ceremony `id`, if it has one.
     async fn step(&mut self, id: &CeremonyId, clock: &impl Clock, rng: &mut impl CryptoRng) {
-        let Some(ceremony) = self.open.get(id) else {
+        let Some(ceremony) = self.view.open.get(id) else {
             return;
         };
         if self.failed.contains(id) {
@@ -194,14 +227,15 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
             Ok(None) => {}
             Ok(Some(command)) => {
                 let waits = self.submitted.get(id).is_some_and(|(last, at)| {
-                    *last == command && self.ticks - at < RESUBMIT_BLOCKS
+                    *last == command && self.view.ticks - at < RESUBMIT_BLOCKS
                 });
                 if waits {
                     return;
                 }
                 debug!(ceremony = %id, ?command, "submitting a leanXMSS ceremony command");
                 let _ = self.executor.submit_pq(command.clone(), None);
-                self.submitted.insert(id.clone(), (command, self.ticks));
+                self.submitted
+                    .insert(id.clone(), (command, self.view.ticks));
             }
             // The dealer may still be making the key: the next block tries again.
             Err(error @ (Error::Missing(_) | Error::TimedOut(_) | Error::Storage(_))) => {
@@ -273,10 +307,9 @@ where
             executor,
             sender: Mutex::new(sender),
             pending: pending.clone(),
-            open: BTreeMap::new(),
+            view: View::default(),
             submitted: BTreeMap::new(),
             failed: BTreeSet::new(),
-            ticks: 0,
             anchored: anchor.is_some() || crate::hooks::pq_without_anchor(),
         };
         move |context| {
@@ -318,4 +351,47 @@ where
     });
     let handles = vec![actor_handle, receiver_handle, signing_handle];
     (handles, signing::Client::new(signing))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pq::state::{
+        State,
+        tests::{ceremony, commands},
+    };
+
+    /// Fifty blocks and two changes queued while a step ran: the next steps each ceremony once,
+    /// from its last change. Installed, it is closed and due no more.
+    #[test]
+    fn a_backlog_gives_one_step_from_the_latest_state() {
+        let (signers, config) = ceremony();
+        let commands = commands(&signers, &config);
+        let mut state = State::default();
+        let mut view = View::default();
+        let mut seen = Vec::new();
+        for command in &commands {
+            state.apply(command, &config.participants, 1).unwrap();
+            seen.push(state.get(&config.id).unwrap().clone());
+        }
+        let (recipient, manifest, installed) = (&seen[1], &seen[5], seen.last().unwrap());
+        assert!(installed.installed().is_some() && manifest.installed().is_none());
+
+        assert_eq!(view.read(Message::Ceremony(recipient.clone())), None);
+        for _ in 0..50 {
+            assert_eq!(view.read(Message::Tick), None);
+        }
+        assert_eq!(view.read(Message::Ceremony(manifest.clone())), None);
+        assert_eq!(view.ticks, 50);
+        assert_eq!(view.due.iter().collect::<Vec<_>>(), [&config.id]);
+        assert!(view.open[&config.id].manifest().is_some());
+
+        assert_eq!(
+            view.read(Message::Ceremony(installed.clone())),
+            Some(config.id.clone())
+        );
+        assert!(view.open.is_empty() && view.due.is_empty());
+        view.read(Message::Tick);
+        assert!(view.due.is_empty());
+    }
 }

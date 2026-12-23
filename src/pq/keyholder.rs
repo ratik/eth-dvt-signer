@@ -73,7 +73,7 @@ impl<B: Blob> Keyholder<B> {
     /// codeword, and this keyholder's opening under it (`threshold::combine` takes the openings of
     /// the whole quorum). The pair is durable in the record before this returns.
     ///
-    /// The search is about 130,000 hashes on the calling task.
+    /// The search is about 84,000 hashes on the calling task.
     pub async fn open(
         &mut self,
         quorum: Parties,
