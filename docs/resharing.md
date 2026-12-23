@@ -23,6 +23,15 @@ A reshare:
 
 DKG keys and imported keys are reshared by the same protocol.
 
+### leanXMSS keys (research, `pq`)
+
+A leanXMSS key is not reshared. Its keyholders' shares are PRF keys that the dealer made for the
+committee at `pq-start`; no protocol here refreshes them or hands them to new keyholders
+([research note](research/pq-validator-signatures.md), §4.6). `POST /validators/reshare` for its
+48-byte key answers `409` (no share generation to reshare). A keyholder lost for good lowers the
+key's fault tolerance for the rest of its leaves; the remedy is a new key. Every node must be built
+with the same features: a node without `pq` cannot decode a block with command tag 19.
+
 | Term | Meaning |
 | --- | --- |
 | node | One process of the network, with a consensus identity (`GET /identity`). |
@@ -304,7 +313,8 @@ generation or its shares before an activation.
 
 A binary that does not know a value or command tag refuses to start, or cannot decode the block:
 nothing is misread. `PROTOCOL_VERSION` stays 1. Mixed-version clusters are not supported: for
-example, an R1-only binary cannot decode a block with an R2 start.
+example, an R1-only binary cannot decode a block with an R2 start. Nor are clusters of mixed
+features: a node built without `pq` cannot decode a leanXMSS command.
 
 ## Liveness and Byzantine behavior
 

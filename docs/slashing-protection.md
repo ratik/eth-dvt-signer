@@ -80,7 +80,11 @@ Before these rules, in this order:
 6. An imported key's floors ([below](#imported-history-eip-3076)).
 
 A builder registration, Gloas proposer preferences or an envelope that the registration policy in
-force refuses is refused before any of these (`registration_policy`). Every refusal not given a
+force refuses is refused before any of these (`registration_policy`). A leanXMSS key (research
+feature `pq`) is refused, also before these, a duty its scheme does not have
+(`not_a_lean_xmss_duty`: it signs block proposals, attestations, PTC votes and proposer
+preferences) and any duty once its leaves are used (`no_leaf_left`); a duty these rules accept
+takes the key's next leaf in the same commit. Every refusal not given a
 status above answers `412`.
 
 ## Activation and chain identity
@@ -356,13 +360,15 @@ next to the authorizations, written in the same commit:
 | Key prefix | Entry | Value |
 | ---------- | ----- | ----- |
 | 3 | `(round, 0)` | the ceremony `round` was started as a validator key |
-| 4 | `(validator id, 0)` | key, ceremony round, activation (genesis validators root, height), chain pinned by the previous version, number of records |
+| 4 | `(validator id, 0)` | key, ceremony round (for a leanXMSS key: the top bit set, then its ceremony's number), activation (genesis validators root, height), chain pinned by the previous version, number of records |
 | 5 | `(validator id, slot)` | proposal: signing root, height |
 | 6 | `(validator id, target epoch)` | attestation: source epoch, signing root, height |
 | 16 + duty type | `(validator id, period)` | up to 8 signing roots with their heights |
 | 9 | `(validator id, administrative nonce)` | the approval of an exit's or deposit's signing root (P0.2) |
 | 10 | `(validator id, sequence number)` | an authorized builder registration: signing root, timestamp, policy terms, height |
 | 11 | `(validator id, sequence number)` | the policy terms of an authorized Gloas proposer preference or envelope |
+| 12 (`pq` only) | `(ceremony number, 0)` | a leanXMSS dealer ceremony (value tag 19): its configuration, keys, manifest, acknowledgments and, once installed, the key and its leaf counter |
+| 13 (`pq` only) | `(ceremony number, leaf)` | the message a leanXMSS key signs at the leaf (value tag 20) |
 | 7 | `(validator id, 0)` | an imported key's import state: its round, the history's chain, floors, number of imports, acknowledgment height |
 | 2 (ceremonies) | `(round, 0)` | an imported key's ceremony (value tag 8): the manifest, its sharing and the acknowledged shares |
 | 2 (ceremonies) | `(round, 0)` | a reshare (value tag 11): the DKG fields, the key, the generation it refreshes, that generation's public output, the acknowledged shares, its dealers (R1's tag 10, without dealers, is still read) |
@@ -445,7 +451,8 @@ as is) when:
 - an imported key has floors or a chain but no import, or is activated without its history for
   that chain or without the operator's acknowledgment;
 - a reshare names a dealer that is not a keyholder of the generation it refreshes (its players
-  need not be committee members: R2).
+  need not be committee members: R2);
+- with `pq`, a leanXMSS validator's key is not the installed key of its ceremony.
 
 These checks add to the recovery checks of [recovery.md](recovery.md) §2: the state must not be
 behind the finalized blocks the node acknowledged, and every share must have its ceremony. Before

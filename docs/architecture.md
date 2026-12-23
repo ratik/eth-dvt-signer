@@ -249,3 +249,8 @@ and cannot replace a beacon node or a validator client in signing tests.
     - stops (exit status 77) when the records show that the network was rolled back.
 
     The approvers can acknowledge a rollback whose newer state is lost ([anchor.md](anchor.md)).
+15. **Threshold leanXMSS keys** (research, cargo feature `pq`, never in a deployment). A dealer in a
+    sealed node makes a validator's post-quantum key and seals a share to each keyholder, who
+    checks its attestation. The replicated state gives each duty a leaf; a keyholder opens a
+    leaf for one message only, after the anchor binds it, so even f + 1 faulty nodes cannot use a
+    leaf twice ([research/pq-validator-signatures.md](research/pq-validator-signatures.md)).

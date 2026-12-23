@@ -358,6 +358,15 @@ the E2E tests with a fake chip (TEE-7); the image's direct boot under QEMU witho
   other host's chip. The DKG, activation, duties, the reboot and the refused launches (on the
   second host) run across both.
 
+- **The leanXMSS load on SNP guests** (research, `pq`): `cluster.sh` with `SNP_PQ_LOAD=N` runs
+  `snp/pq-load.sh` after `mpc-admin attest`, instead of the DKG and the refused launches: N
+  validators' keys through approved ceremonies, then bursts of attestations
+  ([load-test.md](load-test.md#11-leanxmss-research-pq-measured)). `SNP_ANCHOR` and
+  `SNP_ANCHOR_KEY` (required), `SNP_PQ_LEVELS`, `SNP_PQ_REPEATS`, `SNP_PQ_LOG_LEAVES` (default 5),
+  `SNP_PQ_KEY_WAIT` (seconds per key, default 600), `SNP_PQ_GLOAS=EPOCH`, and `SNP_DATA_SIZE`
+  (each guest's data disk, default 2G; about 1.3 GB of `cpk` per key of 2^18 leaves). `NODES` of 7
+  runs seven guests (5 of 7). Two hosts: `SNP_REMOTE`, `SNP_REMOTE_NODES`,
+  `SNP_LOCAL_IP`, `SNP_REMOTE_IP`.
 - **With two TDX VMs in one cluster** (`gcp.sh mixed`, research build with `pq`, run
   `mixed-20261217T170145Z`, 65 checks pass). Nodes 0 and 1 on GCP Confidential VMs (Intel TDX),
   nodes 2 and 3 as SEV-SNP guests of the same build on two Scaleway servers (EPYC 8124P and
@@ -553,6 +562,21 @@ The commands:
 
   The key is in the guests' configuration, so the servers' operator can read it: it grants
   nothing more than the guests' own writes. Delete it when the tests end.
+- **Research commands (`pq`).** The image and `mpc-admin` built with `pq`
+  (`TEE_FEATURES=pq`, [integration/tee/README.md](../integration/tee/README.md)); results in
+  [load-test.md](load-test.md#11-leanxmss-research-pq-measured) and above.
+  - **`pq IMAGE [MPC-ADMIN]`**: a leanXMSS dealer ceremony on four sealed nodes, every node
+    checking the dealer's attestation, with a BLS attestation signed and timed each epoch
+    meanwhile. `PQ_LOG_LEAVES` (default 18), `PQ_DEALER` (default node 2), `PQ_VRF_DEPTH` (a
+    shallower VRF tree, for a trial), `PQ_DEADLINE` (seconds, default 18000).
+  - **`pq-load IMAGE [MPC-ADMIN]`**: bursts of leanXMSS attestations by many validators.
+    `PQ_LOAD_KEYS` (default 150), `PQ_LOAD_LEVELS` (default 25,50,100,150), `PQ_LOAD_REPEATS`
+    (default 3), `PQ_LOAD_GLOAS=EPOCH` (each burst with a slot's other duties).
+  - **`mixed IMAGE MEASUREMENTS [MPC-ADMIN]`**: one cluster of two TDX VMs and two SEV-SNP guests
+    on the servers of `SNP_HOSTS` (with `SNP_KEY`, `SNP_DIR`; the guests write the anchor with
+    `ANCHOR_KEY`, below). Its run is in [the `sev-snp` platform](#the-sev-snp-platform).
+  - Any command: `MACHINE` (default `c3-standard-4`), `NODE_ZONES` (one zone per node, e.g. nodes
+    in several regions).
 - **VM lifetime.** VMs, their disks and addresses exist only while a command runs. A `trap`
   deletes them on any exit. `run`, `upgrade` and `down` also release every key to nobody. `up`
   leaves its VMs running until `down DIR`. `teardown` removes whatever any command left.

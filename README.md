@@ -159,6 +159,11 @@ Details: [docs/tee.md](docs/tee.md) (GCP), [docs/ethereum-devnet.md](docs/ethere
   cluster on two bare-metal SNP servers (EPYC 8124P, Warsaw and Paris): measured boot,
   attestation with each node's chip pinned, DKG, signing and reboots. An image upgrade on SEV-SNP
   replaces the node (R2).
+- **Post-quantum keys are research.** The cargo feature `pq` adds threshold leanXMSS validator
+  keys, made by an attested dealer, with each leaf bound in the anchor. No deployment enables it;
+  the design, its limits and the measured load are in
+  [docs/research/pq-validator-signatures.md](docs/research/pq-validator-signatures.md) and
+  [docs/load-test.md](docs/load-test.md).
 
 What the design protects and trusts, in short: [docs/threat-model.md](docs/threat-model.md). Every
 known limit and finding, with its tests: [docs/audit.md](docs/audit.md). Formal proofs of
@@ -207,6 +212,9 @@ What each test covers: [docs/internals.md](docs/internals.md#tests).
 | [threat-model.md](docs/threat-model.md) | Short threat model, and what the design trusts |
 | [audit.md](docs/audit.md) | Known limits, findings and their tests |
 | [security-review.md](docs/security-review.md) | Security review |
+| [rfp-compliance.md](docs/rfp-compliance.md) | The RFP's requirements, one by one, with their evidence |
+| [load-test.md](docs/load-test.md) | Load tests: key setup, and the leanXMSS load (research) |
+| [research/pq-validator-signatures.md](docs/research/pq-validator-signatures.md) | Threshold leanXMSS validator keys (research, cargo feature `pq`) |
 
 ## License
 

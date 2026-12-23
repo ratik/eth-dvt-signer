@@ -38,6 +38,10 @@ Web3Signer's eth2 API (`openapi-specs/eth2`, Consensys/web3signer master `92eed0
 | `POST /api/v1/eth2/sign/{identifier}` | Signs one duty for the validator key `identifier` (`0x` + 96 hex digits). A follower node answers `403`. |
 | `GET /upcheck` | `200 OK`. |
 
+With the research feature `pq`, leanXMSS keys use the same endpoints in their 48-byte form
+([below](#leanxmss-keys-research-pq)), and the `/pq/*` routes start and read their ceremonies
+([administration.md](administration.md#leanxmss-keys-research-pq)).
+
 The other Web3Signer endpoints do not exist here: the keymanager API, `/reload`, `/healthcheck`,
 and the eth1 and commit-boost APIs. Readiness is `GET /ready` ([recovery.md](recovery.md)).
 
@@ -162,6 +166,28 @@ history ([slashing-protection.md](slashing-protection.md#imported-history-eip-30
 
 The acknowledgment is the operator's statement. Nothing checks it
 ([key-import.md](key-import.md#assumptions)).
+
+### leanXMSS keys (research, `pq`)
+
+Only in a build with the research feature `pq`
+([research/pq-validator-signatures.md](research/pq-validator-signatures.md), §4.5). A leanXMSS
+key made by a dealer ceremony ([administration.md](administration.md#leanxmss-keys-research-pq))
+is a validator key of its own, beside the BLS keys:
+
+- **Identifier.** Its 48-byte form: eight zero bytes, then the 40-byte key (no compressed G1 key
+  starts so). `GET /api/v1/eth2/publicKeys` lists it in this form once it is activated.
+- **Duties.** `BLOCK_V2`, `ATTESTATION`, `PAYLOAD_ATTESTATION_MESSAGE` and
+  `PROPOSER_PREFERENCES` only; any other type is refused (`412`, `not_a_lean_xmss_duty`).
+- **Same checks.** Activation, fork schedule, time horizon, registration policy, consensus and
+  slashing protection, in one slashing database with the BLS keys.
+- **Leaves.** The block that authorizes a duty also gives its message (the signing root and
+  eight zero bytes) the key's next leaf; a retry has the same leaf. With no leaf left, `412`
+  (`no_leaf_left`).
+- **Signature.** 2,264 bytes, made by the key's keyholders in a leanXMSS session ([Flow](#flow)).
+  If they do not make it in time, or the node has no leanXMSS signing, `503`.
+- **RANDAO reveal.** `GET /pq/vrf/{ceremony_id}/{slot}`, a VRF proof that a node makes alone.
+- **Gateway.** `mpc-gateway` checks such a signature only when built with `pq`
+  ([gateway.md](gateway.md)).
 
 ## Request
 
@@ -627,7 +653,7 @@ verify every signature with blst like a consensus client: POP ciphersuite, subgr
 | Refused by the keyholders' own protection: too few keyholders may sign it, whoever coordinates ([restart floor](slashing-protection.md#the-restart-floor), [anchored marks](anchor.md)) | 412 | `{"error": "..", "protection": "restart_floor", "refusals": {"1": "restart_floor", ..}}` |
 | A signing request over 32 MiB | 413 | — (refused before the whole body is read) |
 | No Ethereum network configured; an `authorization` on a node without `--approvers` | 503 | `{"error": ".."}` |
-| This node is not ready to submit a new authorization; too few signers; too many requests in flight; a full queue of builder registrations; the node is stopping | 503 | `{"error": "..", "reasons": [..]}` when not ready; each participant's refusal in `refusals` |
+| This node is not ready to submit a new authorization; too few signers; too many requests in flight; a full queue of builder registrations; the node is stopping; a leanXMSS key's keyholders did not sign (`pq`) | 503 | `{"error": "..", "reasons": [..]}` when not ready; each participant's refusal in `refusals` |
 | Authorization or partial collection timed out | 504 | `{"error": ".."}`, with `refusals` for a partial timeout |
 | Anything else | 500 | `{"error": ".."}` |
 
@@ -645,7 +671,8 @@ The `refusal` reasons:
   `registration_for_another_key`, `registration_policy` (the policy in force when the block applied
   refused it), `envelope_without_own_block`;
 - for imported keys: `block_at_or_below_imported`, `source_below_imported` and
-  `target_at_or_below_imported`.
+  `target_at_or_below_imported`;
+- for leanXMSS keys (`pq`): `not_a_lean_xmss_duty`, `no_leaf_left`.
 
 The `registration` reasons are `no_policy`, `fee_recipient`, `gas_limit`, `too_new` and
 `too_old`. The `protection` values are `restart_floor` and `anchored_marks`.
@@ -846,6 +873,7 @@ machine, on the devnet and on GCP, are in the [README](../README.md#latency).
 | `src/rpc.rs` | Routes and status codes |
 | `src/signer/coordinator.rs` | `sign_duty`: decision, authorization, partials, verification |
 | `src/dkg/actor.rs` | The keyholder's checks before a partial signature |
+| `src/pq/` | leanXMSS keys (research, `pq`): the ceremony, the leaves, the keyholder's checks and the signing session |
 | `src/eth/interchange.rs` | EIP-3076 interchange: parsing, summary, digest, export |
 | `src/import/` | Key import: EIP-2335 decryption, the dealer's split, the manifest, share envelopes |
 | `src/bin/mpc-keytool.rs` | The offline CLI: share-encryption keys (`share-key`), `split`, `inspect` |

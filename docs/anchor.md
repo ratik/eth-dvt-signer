@@ -161,6 +161,27 @@ bound in the anchor too:
   about 3 years at one attestation per epoch): a binding deleted lets f + 1 nodes open its leaf
   again.
 
+**Leaf marks.** A `pq` build writes records of version 2, with a `leaves` field: for each
+leanXMSS key, the highest leaf the writer may open. Before a keyholder commits in a session that
+would open a leaf, its record covers the leaf; a record that raises a key's mark raises it 64
+further (`LEAF_RESERVE`), so one write serves the next 64 leaves.
+
+- At start a node opens no leaf of a key at or below its own latest mark in a new session (its
+  record of openings or its state may have been put back). The other nodes' marks are not a floor.
+- A node stopped in good order (SIGTERM, SIGINT) takes back what it reserved and opens the next
+  leaf after its restart. A killed node starts under its reserve: at most 64 leaves per key that
+  it will not open.
+- An acknowledged rollback gives no leaf back: a node's marks carry into the new generation. The
+  keys' counters are then behind the marks, and the approvers pass them over with
+  `mpc-admin draft pq-skip` ([administration.md](administration.md#leanxmss-keys-research-pq)).
+  `GET /status` shows each key's mark at start (`anchor.leaves_at_start`), `mpc-admin anchor
+  check` each node's latest marks.
+- The reserve is also how long a key signs while the anchor does not answer: 64 leaves. There is
+  no degraded mode for leaves.
+- A version 2 anchor is not shared with a build without `pq`.
+
+Why per key and not one mark for all keys: [research note](research/pq-validator-signatures.md#leaves-under-the-anchor-2026-12-15-per-key-since-2026-12-16).
+
 ## Configuration
 
 ```sh
@@ -377,5 +398,6 @@ it, started somewhere. Find it and stop it before you restart this node.
 | Acknowledgments: threshold, edits, merges, floors, written once | `anchor::tests::acknowledgment_tests` |
 | S3 and GCS as `object_store` speaks to them: `If-None-Match`, checksum, SigV4, `x-goog-if-generation-match`, 412 | `tests/anchor_protocol.rs` (in-process fake) |
 | Real processes, `file://` anchor, restart floor on | `anchor::an_1` (records, restart of every node), `an_2` (whole-network rollback: nothing signed, exit 77), `an_3` (one node rolled back catches up), `an_4` (a forged record ignored), `an_5` (unreachable at start, then recovered), `an_6` (acknowledged rollback) in `tests/e2e/anchor.rs` |
+| leanXMSS leaf marks: per key, the reserve, a stop in good order | `anchor::tests` (keeper), `anchor::an_7` (a rolled-back network opens no leaf a second time; `pq-skip`), `an_8` (a node stopped in good order passes over no leaf) in `tests/e2e/anchor.rs` |
 | leanXMSS leaves: bound once; refused when bound to another message; no key without an anchor | `anchor::tests::a_leaf_is_bound_to_one_pair_for_good`, `anchor::an_9` in `tests/e2e/anchor.rs`, `pq::a_node_without_an_anchor_makes_no_leanxmss_key` in `tests/e2e/pq.rs` |
 | A real bucket | `integration/anchor/check.sh` |
