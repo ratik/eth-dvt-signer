@@ -188,7 +188,8 @@ What it means for us **[ours]**:
   are random values. The key cannot be extended later: when the leaves are used, the validator needs
   a new key.
 - A dense counter in the replicated state (§4.3) is the spec's own example, kept in consensus.
-- Grinding is public work for the coordinator: about 130,000 permutations per signature.
+- Grinding is public work: about 84,000 permutations per signature, made by each keyholder
+  that opens (§4.4, "Who opens").
 - Keygen work per leaf: 288 PRF points, each one hash per `F_hash` key (6 keys for 3-of-4, 35 for
   5-of-7), plus 216 chain steps and the leaf. That is about 2,000 hashes per leaf for 3-of-4 and
   10,000 for 5-of-7: 5 x 10^8 and 2.7 x 10^9 hashes for 2^18 leaves, minutes on one core. Estimate,
@@ -386,16 +387,31 @@ above (the session and the openings):
   only with a value for each of them.
 - **The openings.** A keyholder answers with its opening for every quorum it is in (3 or 15),
   as in the check of the ceremony. The coordinator combines the first quorum whose keyholders
-  all answered and tries the next if the signature does not verify. With four keyholders in
-  the session, one wrong opening costs nothing.
+  all answered and tries the next if the signature does not verify.
+- **Who opens** (since 2026-12-19). Each keyholder that opens searches for the randomizer first,
+  about 84,000 hashes: most of a signature's work. So only the first t to commit are asked to
+  open. The others of the session, revealed already, are asked too once one of the t refuses, the
+  openings do not combine, two randomizers come back, or 2.5 s pass without a signature. They open
+  under the same randomizer, so with four keyholders in the session one wrong opening still costs
+  no signature, only a second round of openings. The coordinator does not search: the randomizer
+  the keyholders give is checked by the signature. Before, every keyholder of the session opened
+  and the coordinator searched too: 5 searches per signature for 3-of-4 and 8 for 5-of-7, now t.
+  In the SNP runs of 2026-12-19 on 8 cores a burst of 100 at once was late with keys of 2^5 as
+  with 2^18: the CPU, not the key size. On GCP TDX (4 x c3-standard-4, keys of 2^5) the change
+  signed more of 150 at once within 4 s, and past capacity, 200 at once, it left more unsigned: a
+  session gives up 5 s into the openings, where before it waited twice the coordinator's own
+  search more. The spares are asked after 2.5 s since 2026-12-21 (1 s before), so that a burst
+  that is only slow does not ask them too. Twice the cores (c3-standard-8) signed 200 at once all
+  within 4 s; on SEV-SNP with a core for each vCPU, 100 at once with keys of 2^18 all within 4 s
+  ([load-test.md](../load-test.md#11-leanxmss-research-pq-measured)).
 - A keyholder checks the leaf in its own committed state before it commits. One that has
   not applied the block yet says so and is asked again every 500 ms.
 - A keyholder that has opened a leaf answers the commit with the same openings. So a signature
   that was made is made again by any node, with no new session: nothing stores signatures.
+  Since only t open, that needs every one of them to answer; before, any t of the session.
 - The limit: a keyholder reveals 4 times for one leaf, then refuses the leaf. The count is in
   memory, so a restart of the node gives 4 more.
-- Each step waits 5 s; the last one waits twice the coordinator's own search for the
-  randomizer more, since every keyholder makes that search before it answers. A keyholder
+- Each step waits 5 s. A keyholder
   forgets a session it did not open after 30 s.
 
 Not built:
@@ -927,12 +943,14 @@ On a GCP confidential VM, after the tests on the remote server:
   - In a burst about 2 s pass before a session has its randomizer: the commits and reveals of
     100 sessions go through each keyholder's actor one after another, each commit with a read
     of the committed state and of the record. Not looked into.
-  - Not measured here: with the anchor, on separate machines, in a TEE, with 5 of 7. The first
-    three were measured on 2026-12-17 on four sealed nodes, TDX on GCP and SEV-SNP on one server:
-    100 at once all within 4 s on both ([load-test.md](../load-test.md#11-leanxmss-research-pq-measured)).
+  - Not measured here: with the anchor, on separate machines, in a TEE, with 5 of 7. All four
+    were measured since on sealed nodes, TDX on GCP and SEV-SNP: 100 at once all within 4 s on
+    both, and with 5 of 7 too
+    ([load-test.md](../load-test.md#11-leanxmss-research-pq-measured)).
 - Transfer time of `cpk` to the nodes.
 - Signing on a WAN against the attestation deadline: three round trips, the search for `R`, and
-  the repeat of the search by each keyholder.
+  the repeat of the search by each keyholder. Measured on 2026-12-18 with nodes in Europe and the
+  US: 50 at once all within 4 s, 100 mostly not ([load-test.md](../load-test.md#11-leanxmss-research-pq-measured)).
 
 ### 6.4 Later
 
@@ -964,6 +982,25 @@ To do when the format is fixed:
    place of its own message: only if the format has nothing that is unknown at key generation.
 6. Renewal: an expired binding is resubmitted with the same request and signature, so the
    signature must be kept (where: to decide).
+
+#### Fix: the ceremony actor falls behind while it deals
+
+Found on 2026-12-18, 100 keys of 2^18 leaves on four SEV-SNP guests: about 3 minutes a key.
+- The actor (`src/pq/actor.rs`) makes a key inside its step. One block's tick steps every open
+  ceremony, so a dealer of 25 keys holds its mailbox for about 80 minutes. The ticks and
+  ceremony updates queue behind it, up to an hour behind the committed state.
+- From that stale view it submits again commands already committed: node 1 sent its
+  `Recipient` about 59 times for each ceremony (each tick past `RESUBMIT_BLOCKS` of the queue).
+  Each one goes through consensus.
+- It fetches no other dealer's key until its own are all made, so the first key of a batch is
+  installed only after every dealer has made all of its own.
+
+Fixed in part (2026-12-19): before each step the actor reads every event queued, so it steps
+once from the latest state and submits nothing already committed. In the next run of 100 keys of
+2^18 leaves the commands through consensus fell from about 280,000 to 1,293 a node, and every
+burst was signed ([load-test.md](../load-test.md#11-leanxmss-research-pq-measured)). Still to do:
+make the key outside the actor's loop (a task that reports back), so a dealer reads ticks and
+updates while it makes its keys and fetches the other dealers' keys meanwhile.
 
 #### Other
 

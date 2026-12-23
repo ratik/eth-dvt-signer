@@ -28,6 +28,8 @@
 #
 # SNP_PQ_LOAD (research, `pq`): the leanXMSS load of pq-load.sh after `mpc-admin attest`, instead
 # of the DKG, the reboot and the refused launches.
+# SNP_DATA_SIZE: each guest's data disk, a sparse file (default 2G; a leanXMSS key of 2^18 leaves
+# keeps about 1.3 GB of `cpk` on every node).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -150,7 +152,7 @@ start() {
 	local index="$1" image="${2:-$build}" dir="$run/vm$1"
 	sync_to "$index" "$dir"
 	on "$index" "
-		[ -f $(q "$dir/data.raw") ] || truncate -s 2G $(q "$dir/data.raw")
+		[ -f $(q "$dir/data.raw") ] || truncate -s $(q "${SNP_DATA_SIZE:-2G}") $(q "$dir/data.raw")
 		rm -f $(q "$dir/monitor.sock")
 		echo $(q "=== boot $(date -u +%FT%TZ) with configuration $(cat "$dir/config.current") image $image") >>$(q "$dir/serial.log")
 		wc -l <$(q "$dir/serial.log") >$(q "$dir/boot.line")

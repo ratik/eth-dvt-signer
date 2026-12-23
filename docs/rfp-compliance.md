@@ -2,7 +2,7 @@
 
 How eth-dvt-signer meets the appendix of the Lido RFP
 [open Ethereum validator signers for on-prem and isolated hardware](https://research.lido.fi/t/rfp-open-ethereum-validator-signers-for-on-prem-and-isolated-hardware/12209).
-State as of 2026-12-17. Amendment 1 (2026-12-14, [post 21](https://research.lido.fi/t/12209/21)) makes leanXMSS required: [below](#amendment-1-leanxmss).
+State as of 2026-12-21. Amendment 1 (2026-12-14, [post 21](https://research.lido.fi/t/12209/21)) makes leanXMSS required: [below](#amendment-1-leanxmss).
 
 Status: **Met** (done and tested), **Gap** (met, with a limit named in the row), **Partial**, **Planned**.
 
@@ -61,6 +61,18 @@ Capacity, 150 validators, bursts of attestations at the start of an epoch, three
 - Key generation, 2^18 leaves, 3 of 4: 93 s on 5 threads on a 6-core server. A whole ceremony on
   four TDX VMs of 2 cores, with the VRF tree of 2^32 leaves: 2 h 9 min. BLS signing does not
   slow down meanwhile (p50 139 ms).
+- Nodes in two continents (two in `europe-west4`, one each in Iowa and Virginia, TDX), with a
+  block proposal, two PTC votes and proposer preferences in each burst: 50 at once all within 4 s,
+  100 at once 46 to 94 within 4 s (p50 3.2 to 4.3 s). Every duty signed. With a node in Singapore
+  instead of Virginia, its anchor records got no answer within 2 s during the bursts.
+- Keys of 2^18 leaves on SEV-SNP (Scaleway), with a block, two PTC votes and preferences in each
+  burst: 100 at once all within 4 s (p50 1.7 to 3.4 s) on a 48-core EPYC 8434P server, where each
+  guest's vCPU has a core of its own; on 8 cores shared by the four guests 0 to 41 within 4 s, as
+  with keys of 2^5. The limit is the CPU, not the key size. 100 keys of 2^18: 1.6 h on 48 cores.
+- More cores on TDX: on four `c3-standard-8` (4 cores each) 200 at once all within 4 s, p50 2.4
+  to 2.7 s, twice as fast as on `c3-standard-4`.
+- 5 of 7 (seven SEV-SNP guests, keys of 2^5): 100 at once all within 4 s, p50 2.6 to 2.7 s, on
+  the 48-core server; 25 at once all within 4 s on 8 cores.
 - Method, runs and every burst: [load-test.md](load-test.md#11-leanxmss-research-pq-measured).
 
 ## Nice to have

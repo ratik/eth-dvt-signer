@@ -77,6 +77,11 @@ const RETRY: Duration = Duration::from_millis(500);
 /// Once enough keyholders committed, the coordinator waits this long for the others: each one
 /// more is a quorum to spare.
 const GRACE: Duration = Duration::from_millis(200);
+/// A quorum is asked to open first; the session's other keyholders are asked too once one of it
+/// refuses, its openings do not combine, or it has not answered after this long: late enough that
+/// a burst which only queues its searches does not add more, soon enough that one stopped keyholder
+/// still leaves time for a signature (in the GCP runs of 2026-12-20, 1 s added work at 200 at once).
+const SPARES_AFTER: Duration = Duration::from_millis(2500);
 
 /// A coordinator's request to a keyholder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -675,6 +680,8 @@ pub async fn coordinate(
         message: *message,
     };
     let mut committed = BTreeMap::new();
+    // The keyholders in the order they committed: the first ones open (step 3).
+    let mut arrived = Vec::new();
     let mut opened: BTreeMap<xmss::Digest, BTreeMap<u8, Vec<Opening>>> = BTreeMap::new();
     let mut tried = BTreeSet::new();
     let deadline = clock.current() + STEP_TIMEOUT;
@@ -713,6 +720,9 @@ pub async fn coordinate(
                 };
                 match answer {
                     Answer::Commitment(commitment) => {
+                        if !committed.contains_key(&index) {
+                            arrived.push(index);
+                        }
                         committed.entry(index).or_insert(commitment);
                         if committed.len() == usize::from(t) {
                             until = deadline.min(clock.current() + GRACE);
@@ -788,63 +798,80 @@ pub async fn coordinate(
         }
     }
 
-    // 3. Their openings under the randomizer that all the values give.
+    // 3. Their openings under the randomizer that all the values give. Each keyholder that
+    // opens first searches for it, about 84,000 hashes, most of a signature's work: so the
+    // first quorum to commit opens, and the others, revealed already, only if it does not
+    // sign. The coordinator does not search: a randomizer is checked by the signature.
     let revealed: Vec<(u8, Value)> = values.into_iter().collect();
     debug!(leaf, after = ?since(started), "leanXMSS session: revealed");
-    let searching = clock.current();
-    let (randomizer, _) = key
-        .grind(leaf, &base(key, leaf, message, &revealed), message)
-        .ok_or(SignError::NoCodeword)?;
-    // Every keyholder makes the same search before it answers: the number of trials is a
-    // matter of luck, and this node has just seen how long this one takes.
-    let search = since(searching);
-    debug!(leaf, ?search, after = ?since(started), "leanXMSS session: randomizer found");
     let open = Step::Open {
         reveals: revealed.iter().map(|(_, value)| *value).collect(),
     };
-    members.iter().for_each(|peer| send(peer, &open));
-    let mut have = BTreeMap::new();
-    let (mut tried, mut answered) = (BTreeSet::new(), BTreeSet::new());
-    let deadline = clock.current() + STEP_TIMEOUT + 2 * search;
+    let peer = |index: u8| &job.participants[usize::from(index)];
+    let (quorum, spares) = arrived.split_at(usize::from(t));
+    quorum.iter().for_each(|index| send(peer(*index), &open));
+    let (mut asked, mut spares): (BTreeSet<u8>, Vec<u8>) =
+        (quorum.iter().copied().collect(), spares.to_vec());
+    // The openings, and the quorums tried, by randomizer.
+    let mut opened: BTreeMap<xmss::Digest, BTreeMap<u8, Vec<Opening>>> = BTreeMap::new();
+    let mut tried: BTreeMap<xmss::Digest, BTreeSet<Parties>> = BTreeMap::new();
+    let mut answered = BTreeSet::new();
+    let deadline = clock.current() + STEP_TIMEOUT;
+    let mut spares_at = clock.current() + SPARES_AFTER;
     loop {
+        if !spares.is_empty() && (answered.len() == asked.len() || clock.current() >= spares_at) {
+            spares.drain(..).for_each(|index| {
+                send(peer(index), &open);
+                asked.insert(index);
+            });
+        }
+        if answered.len() == asked.len() {
+            break;
+        }
+        let wake = if spares.is_empty() {
+            deadline
+        } else {
+            deadline.min(spares_at)
+        };
         select! {
             answer = answers.recv() => {
                 let (from, answer) = answer.ok_or(SignError::Stopped)?;
                 let Some(index) = index_of(&from).map(|index| index as u8) else {
                     continue;
                 };
-                if !revealed.iter().any(|(member, _)| *member == index) {
+                if !asked.contains(&index) {
                     continue;
                 }
-                answered.insert(index);
                 match answer {
-                    Answer::Opened { randomizer: theirs, openings }
-                        if theirs == randomizer && openings.len() == expected(index) =>
-                    {
+                    Answer::Opened { randomizer, openings } if openings.len() == expected(index) => {
+                        let have = opened.entry(randomizer).or_default();
                         have.insert(index, openings);
-                        if let Some(signature) = combine(job, &randomizer, &have, &mut tried) {
+                        let tried = tried.entry(randomizer).or_default();
+                        if let Some(signature) = combine(job, &randomizer, have, tried) {
                             return Ok(signature);
                         }
                     }
                     Answer::Refused(refusal) => {
                         refusals.insert(index, refusal);
                     }
-                    Answer::Opened { .. } => {
-                        refusals.insert(index, Refusal::Used);
-                    }
-                    _ => {
-                        answered.remove(&index);
-                    }
+                    Answer::Opened { .. } => {}
+                    _ => continue,
                 }
-                if answered.len() == revealed.len() {
-                    return Err(incomplete("gave openings that combine", have.len(), &refusals));
+                answered.insert(index);
+                // Honest keyholders give one randomizer: a second means one of them is wrong.
+                if refusals.contains_key(&index) || opened.len() > 1 {
+                    spares_at = clock.current();
                 }
             },
-            _ = clock.sleep_until(deadline) => {
-                return Err(incomplete("gave openings that combine", have.len(), &refusals));
+            _ = clock.sleep_until(wake) => {
+                if clock.current() >= deadline {
+                    break;
+                }
             },
         }
     }
+    let got = opened.values().map(BTreeMap::len).max().unwrap_or_default();
+    Err(incomplete("gave openings that combine", got, &refusals))
 }
 
 /// A signature and the leaf it is at.

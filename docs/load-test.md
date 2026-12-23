@@ -296,6 +296,13 @@ amendment's target of about 100 attestations a slot.
   Servers, Chicago), the anchor in `us-central1`.
 - Both write `RUN/load.tsv` (one line a request) and `RUN/load-report.txt`
   (`integration/tee/lib/pq_load.py report`).
+- Nodes in different regions: `NODE_ZONES="ZONE0 ZONE1 ZONE2 ZONE3"` (node I in zone I) for
+  `gcp.sh pq-load`. A slot's other duties with each burst: `PQ_LOAD_GLOAS=EPOCH` (gcp) or
+  `SNP_PQ_GLOAS=EPOCH` (snp), which adds Gloas to the fork schedule at that epoch and sets a
+  registration policy that allows the preferences' fee recipient.
+- Since 2026-12-19 the other duties go first, the block before the attestations, as in a slot.
+- Keys of 2^18 leaves: `SNP_PQ_LOG_LEAVES=18`. 5 of 7: `cluster.sh BUILD HOSTBIN RUN 7`. The
+  machine type on GCP: `MACHINE=c3-standard-8`.
 
 **Results (2026-12-17).** Milliseconds until the answer; every attestation of every burst was
 signed on both.
@@ -317,16 +324,129 @@ signed on both.
 
 Keys: 150 in 160 s (TDX), 179 s (SEV-SNP); activation 1 to 3 s.
 
+**Nodes in different regions, with a slot's other duties (TDX, 2026-12-18).** The same four
+`c3-standard-4` VMs and bursts, the anchor in `europe-west4`. With each burst, at once: a block
+proposal, two PTC votes and proposer preferences (Gloas), each by another validator. Two layouts:
+
+- A: two nodes in `europe-west4`, one in `us-central1` (Iowa), one in `us-east4` (Virginia).
+  `pq-load-20261218T094543Z`: every check passed.
+- B: two nodes in `europe-west4`, one in `us-central1`, one in `asia-southeast1` (Singapore).
+  `pq-load-20261218T091100Z`: every duty signed; one check failed, see below.
+
+| Burst | A: within 4 s | A: p50 | A: max | A: block | B: within 4 s | B: p50 | B: max | B: block |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 25 (1) | 25 | 2,597 | 3,222 | 3,024 | 22 | 3,444 | 4,144 | 3,239 |
+| 25 (2) | 25 | 1,612 | 2,190 | 1,958 | 25 | 2,318 | 2,956 | 2,354 |
+| 25 (3) | 25 | 1,871 | 2,285 | 2,185 | 25 | 2,825 | 3,235 | 2,822 |
+| 50 (1) | 50 | 2,280 | 2,931 | 2,631 | 50 | 2,675 | 3,530 | 3,427 |
+| 50 (2) | 50 | 2,008 | 2,855 | 2,521 | 50 | 2,661 | 3,884 | 3,929 |
+| 50 (3) | 50 | 2,227 | 2,890 | 2,346 | 50 | 2,508 | 3,244 | 3,027 |
+| 100 (1) | 90 | 3,243 | 4,343 | 3,831 | 7 | 4,808 | 5,792 | 4,984 |
+| 100 (2) | 94 | 3,564 | 4,575 | 3,897 | 33 | 4,325 | 5,771 | 4,945 |
+| 100 (3) | 46 | 4,344 | 5,287 | 5,087 | 17 | 4,479 | 5,477 | 4,430 |
+| 150 (1) | 9 | 4,548 | 5,678 | 5,197 | 7 | 5,941 | 6,689 | 6,651 |
+| 150 (2) | 0 | 5,399 | 5,941 | 5,288 | 5 | 6,847 | 7,753 | 7,628 |
+| 150 (3) | 1 | 4,762 | 5,431 | 5,708 | 11 | 4,422 | 6,097 | 5,976 |
+
+The PTC votes and preferences of A: 1.2 to 4.2 s. Keys: 150 in 422 s (A), 502 s (B); activation
+5 to 9 s.
+
+**SEV-SNP on Scaleway: keys of 2^18 leaves, a slot's other duties, 5 of 7 (2026-12-19 and 21).**
+100 validators, bursts of 25, 50 and 100 with a block, two PTC votes and preferences each; the
+anchor in `europe-west4`. Each guest has 4 vCPUs.
+
+- 8 cores: four guests on one EPYC 8024P server (`EM-I120E`, `fr-par-1`), 16 vCPUs on 8 cores.
+  Keys of 2^18 leaves (`pq-load-20261219T000621Z`) and, as a control, of 2^5
+  (`pq-load-20261219T072033Z`).
+- 48 cores: four guests on one EPYC 8434P server (`EM-I520E`, `nl-ams-1`), each vCPU on a core of
+  its own; keys of 2^18 leaves (`pq-load-20261221T193350Z`). Only this run had the change of who
+  opens (§4.4 of the research note, "Who opens").
+
+Every check passed in all three; every duty signed.
+
+| Burst | 8 cores, 2^18: within 4 s | p50 | max | 8 cores, 2^5: within 4 s | p50 | max | 48 cores, 2^18: within 4 s | p50 | max |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 25 (1) | 25 | 3,580 | 3,832 | 25 | 1,589 | 2,258 | 25 | 1,880 | 2,209 |
+| 25 (2) | 25 | 1,300 | 1,847 | 25 | 1,109 | 1,697 | 25 | 552 | 944 |
+| 25 (3) | 25 | 1,372 | 1,710 | 25 | 1,232 | 1,574 | 25 | 726 | 919 |
+| 50 (1) | 50 | 3,361 | 3,849 | 50 | 2,572 | 2,735 | 50 | 2,260 | 2,427 |
+| 50 (2) | 50 | 2,675 | 3,203 | 50 | 1,922 | 2,341 | 50 | 944 | 1,141 |
+| 50 (3) | 50 | 2,355 | 2,970 | 50 | 1,913 | 2,467 | 50 | 1,042 | 1,288 |
+| 100 (1) | 0 | 6,891 | 7,469 | 66 | 3,790 | 4,356 | 100 | 3,443 | 3,773 |
+| 100 (2) | 41 | 4,120 | 4,550 | 58 | 3,897 | 4,623 | 100 | 1,682 | 1,922 |
+| 100 (3) | 33 | 4,486 | 5,932 | 18 | 4,331 | 4,825 | 100 | 1,778 | 1,978 |
+
+The other duties at 100 at once: up to 7.3 s on 8 cores, up to 3.5 s on 48. Keys: 100 of 2^18 in
+8,445 s on 8 cores and 5,768 s on 48; 100 of 2^5 in 137 s.
+
+5 of 7, seven guests, keys of 2^5, with the other duties; every check passed in both:
+
+- 8 cores (`pq-load-20261219T073038Z`): 25 validators, bursts of 25: all within 4 s, p50 1.8 to
+  2.2 s, slowest 2.8 s. Keys: 25 in 94 s.
+- 48 cores (`pq-load-20261221T214543Z`, with the change of who opens): 100 validators, bursts of
+  25, 50 and 100: all within 4 s. p50 0.7 to 1.0 s (25), 1.2 to 1.4 s (50), 2.6 to 2.7 s (100),
+  slowest 3.7 s; the other duties up to 3.3 s. Keys: 100 in 177 s.
+
+**Who opens, and the machine size (TDX, 2026-12-20 and 21).** Four VMs in `europe-west4`, 200
+validators with keys of 2^5, bursts of 100, 150 and 200 with the other duties. The images: from
+the tree before the change of who opens (§4.4 of the research note: every keyholder of the session
+opened, and the coordinator searched for the randomizer too), after it with the spare keyholders
+asked after 1 s (two runs) and after 2.5 s, on `c3-standard-4`; and the last on `c3-standard-8`
+(8 vCPUs, 4 cores).
+
+| Burst | Before: within 4 s | p50 | 1 s, run 1: within 4 s | p50 | 1 s, run 2: within 4 s | p50 | 2.5 s: within 4 s | p50 | 2.5 s, `c3-standard-8`: within 4 s | p50 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 100 (1) | 100 | 2,927 | 100 | 2,423 | 100 | 2,677 | 100 | 2,778 | 100 | 1,425 |
+| 100 (2) | 100 | 2,710 | 100 | 2,426 | 100 | 2,629 | 100 | 2,293 | 100 | 1,469 |
+| 100 (3) | 97 | 3,314 | 100 | 2,695 | 100 | 2,675 | 100 | 2,376 | 100 | 1,497 |
+| 150 (1) | 91 | 2,854 | 59 | 4,231 | 109 | 3,937 | 150 | 3,722 | 150 | 2,046 |
+| 150 (2) | 45 | 4,359 | 122 | 3,924 | 146 | 3,374 | 147 | 3,833 | 150 | 2,035 |
+| 150 (3) | 49 | 4,158 | 51 | 4,040 | 60 | 4,041 | 29 | 4,336 | 150 | 2,082 |
+| 200 (1) | 5 | 5,474 | 18 | 5,000 | 73 | 4,603 | 1 | 4,881 | 200 | 2,436 |
+| 200 (2) | 4 | 5,397 | 147 | 3,580 | 1 | 5,027 | 1 | 5,151 | 200 | 2,641 |
+| 200 (3) | 24 | 6,024 | 0 | 5,151 | 24 | 4,963 | 19 | 5,161 | 200 | 2,732 |
+
+Signed of 200, by epoch: before 191, 200, 199; 1 s 199, 200, 5 and 199, 180, 184; 2.5 s 188, 100,
+175; `c3-standard-8` all. Every attestation of 100 and 150 signed in all. Runs:
+`pq-load-20261220T201436Z` (before), `…T203234Z`, `…T215314Z` (1 s), `pq-load-20261221T130001Z`
+(2.5 s), `…T142739Z` (`c3-standard-8`); every check passed in the last.
+
 **What it shows.**
 
 - 100 at once are all signed within 4 s on both platforms. 150 are all signed, in under 5.2 s.
 - Time grows with the burst: the sessions' commits and reveals go through each keyholder's actor
   one after another.
-- Not measured: proposals and other duties in the same slot, 5 of 7, nodes in different regions,
-  keys of 2^18 leaves (their `cpk` on the disk).
+- Across an ocean the capacity halves: 50 at once are all signed within 4 s, 100 mostly not.
+  Every quorum of three has a node in another continent, and a signature crosses to it several
+  times: the consensus commit, the commit, reveal and open of the session.
+- In those runs the block came after the attestations and took about as long as the slowest
+  of them. A block waits for its keyholder's anchor record to cover its slot, so a block that
+  arrives after a record was started waits for the next. The PTC votes and preferences wait for
+  no record and were faster. Sent first since, the block takes about as long as the attestations.
+- The limit is the CPU of each node, not the key size: on 8 cores 100 at once were as late with
+  keys of 2^5 as with 2^18. With each vCPU on a core of its own (48 cores), 100 at once were all
+  within 4 s with keys of 2^18. Twice the cores on GCP (`c3-standard-8`) halved the time: 200 at
+  once all within 4 s, p50 2.4 to 2.7 s.
+- The first burst of each size is the slowest: the first signature of each key.
+- Asking only the first quorum to open signs 150 at once sooner on `c3-standard-4`. Past the
+  capacity (200 at once there) it leaves more unsigned: a session now gives up 5 s into the
+  openings, where before it waited twice the coordinator's own search more. Not one of them is
+  within 4 s either way.
+- 5 of 7 signs 100 at once within 4 s (48 cores), p50 2.6 to 2.7 s against 1.7 to 3.4 s for
+  3 of 4 there (keys of 2^18). Why the later epochs are slower with seven: not looked into.
+- Not measured: the transfer of a key of 2^18 leaves (`cpk`) between nodes in different
+  regions.
 
 **Found by it.** The first TDX runs failed the first burst of every size: a new key's first leaf
 waited for its anchor record on the signing actor, about three a second (0 of 100 signed). The
 checks before a session now run beside the sessions, and one record covers the leaves of every
 session waiting (`ae83f56`). On Scaleway's servers a guest wrote no anchor record: QEMU's user
-network asks only the host's first nameserver, there `127.0.0.1` ([tee.md](tee.md)).
+network asks only the host's first nameserver, there `127.0.0.1` ([tee.md](tee.md)). With a node
+in Singapore and the anchor in `europe-west4` (layout B), that node's anchor records got no answer
+within 2 s twelve times, all during the bursts. A node without its record signs under its restart
+floor alone (degraded) until the next is written. Not fixed: the record writes may wait behind the
+burst's leaf bindings, which go through the same client. The first run with keys of 2^18 leaves
+(2026-12-18) signed 2 of 9 bursts: a dealer's ceremony actor fell behind the committed state while
+it made its keys and submitted committed commands again, about 280,000 through consensus where
+1,300 were needed; the logging of them held two nodes back during the bursts. The actor now reads
+every queued event before each step (research note, §6.4).
