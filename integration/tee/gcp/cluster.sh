@@ -202,10 +202,10 @@ config() {
 # authorization, and after three the vTPM locks the attestation key out for about 15 minutes
 # (TPM dictionary-attack lockout; observed on GCE, 2026-11-10), so the node cannot attest or unseal.
 restart_vm() {
-	gcloud compute instances stop "$1" --zone="$ZONE" --format=none
+	gcloud compute instances stop "$1" --zone="$(zone_of "$1")" --format=none
 	# A stopped VM's console starts again with its next boot.
 	rm -f "$run/$1.from"
-	gcloud compute instances start "$1" --zone="$ZONE" --format=none
+	gcloud compute instances start "$1" --zone="$(zone_of "$1")" --format=none
 }
 
 # refused_by NAME WHAT SECONDS: VM NAME's node refused to start because WHAT refused it (`STS: `,
@@ -246,7 +246,7 @@ anchor_answered() {
 }
 
 # The instance ID GCE gave VM NAME (what a TDX token names the VM by).
-instance_id() { gcloud compute instances describe "$1" --zone="$ZONE" --format='value(id)'; }
+instance_id() { gcloud compute instances describe "$1" --zone="$(zone_of "$1")" --format='value(id)'; }
 
 # The run's end, on any exit: its VMs, disks and addresses deleted, every key released to nobody,
 # the cluster released.
@@ -313,9 +313,9 @@ boot_vaults() {
 	local image="$1" i name
 	for ((i = 0; i < NODES; i++)); do
 		name="$(instance "$i")"
-		gcloud compute addresses create "mpc-tee-run-$i" --region="$REGION" --format=none
+		gcloud compute addresses create "mpc-tee-run-$i" --region="$(region_of "$name")" --format=none
 		echo "mpc-tee-run-$i" >>"$run/addresses"
-		gcloud compute addresses describe "mpc-tee-run-$i" --region="$REGION" \
+		gcloud compute addresses describe "mpc-tee-run-$i" --region="$(region_of "$name")" \
 			--format='value(address)' >"$run/address-$i"
 		mapfile -t vault < <(vault_args "$i")
 		config "$run/config-$i-identity" identity "--id=$i" "--tls-san=$(ip "$i")" "${vault[@]}"
@@ -333,7 +333,7 @@ boot_vaults() {
 		name="$(instance "$i")"
 		wait_serial "$name" 'eth-mpc-identity: ' 900 && statement "$i" ||
 			die "$name printed no valid statement: $run/$name.serial"
-		gcloud compute instances describe "$name" --zone="$ZONE" \
+		gcloud compute instances describe "$name" --zone="$(zone_of "$name")" \
 			--format='value(networkInterfaces[0].networkIP)' >"$run/internal-$i"
 	done
 	check "boot 1: every VM printed its sealed vault's statement ($NODES VMs)" true
@@ -451,11 +451,11 @@ cluster() {
 	# signing.
 	if [ -n "$debug" ]; then
 		name="$(instance 3)"
-		gcloud compute instances delete "$name" --zone="$ZONE" --keep-disks=data --quiet --format=none
+		gcloud compute instances delete "$name" --zone="$(zone_of "$name")" --keep-disks=data --quiet --format=none
 		mapfile -t vault < <(vault_args 3)
 		mkdir -p "$run/config-3-debug"
 		cp "$run/config-3-sealed/"* "$run/config-3-debug/"
-		gcloud compute instances create "$name" --zone="$ZONE" --machine-type="$MACHINE" \
+		gcloud compute instances create "$name" --zone="$(zone_of "$name")" --machine-type="$MACHINE" \
 			--confidential-compute-type=TDX --maintenance-policy=TERMINATE \
 			--no-shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
 			--image="$debug" --boot-disk-size=10GB --boot-disk-type=pd-balanced \
@@ -474,8 +474,8 @@ cluster() {
 
 		# The same disk on another VM with the release image: STS admits it, and KMS refuses it
 		# node 3's key (the key's binding names another instance ID).
-		gcloud compute instances delete "$name" --zone="$ZONE" --keep-disks=data --quiet --format=none
-		gcloud compute instances create mpc-tee-9 --zone="$ZONE" --machine-type="$MACHINE" \
+		gcloud compute instances delete "$name" --zone="$(zone_of "$name")" --keep-disks=data --quiet --format=none
+		gcloud compute instances create mpc-tee-9 --zone="$(zone_of mpc-tee-9)" --machine-type="$MACHINE" \
 			--confidential-compute-type=TDX --maintenance-policy=TERMINATE \
 			--no-shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
 			--image="$image" --boot-disk-size=10GB --boot-disk-type=pd-balanced \

@@ -11,6 +11,9 @@
 #   PQ_LOAD_KEYS     validators (default 150), at least the largest level
 #   PQ_LOAD_LEVELS   attestations per burst (default 25,50,100,150)
 #   PQ_LOAD_REPEATS  bursts per level, one an epoch (default 3)
+#   PQ_LOAD_GLOAS    Gloas from this epoch (e.g. 50000000, already started): the bursts carry the
+#                    slot's other duties too (lib/pq_load.py), under a registration policy
+#   NODE_ZONES       one zone per node (gcp.sh), e.g. nodes in three regions
 #
 # Writes RUN/summary, RUN/load.tsv (level, burst, request, node, milliseconds, HTTP status) and
 # RUN/load-report.txt.
@@ -100,12 +103,34 @@ print(sum(v.get("public_key") in keys and v.get("status") == "active" for v in j
 load_bursts() {
 	local i nodes=()
 	for ((i = 0; i < NODES; i++)); do nodes+=("$(ip "$i"):8443=$run/statements/$i.chain.pem"); done
-	"$PY" "$here/../lib/pq_load.py" bursts "$run" "$CHAIN" "$PQ_LOAD_LEVELS" "$PQ_LOAD_REPEATS" "${nodes[@]}"
+	PQ_LOAD_GLOAS="${PQ_LOAD_GLOAS:-}" "$PY" "$here/../lib/pq_load.py" bursts "$run" "$CHAIN" \
+		"$PQ_LOAD_LEVELS" "$PQ_LOAD_REPEATS" "${nodes[@]}"
 }
 
 # load_signed LEVEL: every attestation of the level's bursts was signed.
 load_signed() {
-	awk -F'\t' -v level="$1" '$1 == level { n++; if ($6 == 200) ok++ } END { exit !(n > 0 && n == ok) }' "$run/load.tsv"
+	awk -F'\t' -v level="$1" '$1 == level && ($7 == "" || $7 == "attestation") { n++; if ($6 == 200) ok++ } END { exit !(n > 0 && n == ok) }' "$run/load.tsv"
+}
+
+# load_others_signed: every other duty sent with the bursts was signed.
+load_others_signed() {
+	awk -F'\t' '$7 != "" && $7 != "attestation" { n++; if ($6 == 200) ok++ } END { exit !(n > 0 && n == ok) }' "$run/load.tsv"
+}
+
+# load_policy: a registration policy that allows lib/pq_load.py's preferences; mpc-admin waits
+# until every node applies it.
+load_policy() {
+	local nca="$run/admin/node-cas.pem" i
+	{
+		admin --tls-node-ca "$nca" draft set-registration-policy --output "$run/admin/policy.json" \
+			--request '{"fee_recipients": ["0xabababababababababababababababababababab"], "gas_limit_min": 30000000, "gas_limit_max": 60000000, "max_future_seconds": 30, "max_age_seconds": 3600}' &&
+			for i in 0 1; do
+				"$ADMIN" sign --command "$run/admin/policy.json" --key "$run/approvers/$i.key" \
+					--output "$run/admin/policy-$i.json" --yes || return 1
+			done &&
+			admin --tls-node-ca "$nca" submit --command "$run/admin/policy-0.json" \
+				--command "$run/admin/policy-1.json"
+	} >>"$run/admin/policy.txt" 2>&1
 }
 
 # load_bound: the anchor binds a leaf for every attestation signed.
@@ -134,11 +159,12 @@ pq_load() {
 	trap cluster_teardown EXIT
 	[ -s "$ANCHOR_FILE" ] || anchor_up
 	ANCHOR="$(cat "$ANCHOR_FILE")/${run##*/}"
-	log "run $run: image $image, $PQ_LOAD_KEYS leanXMSS validators, bursts of $PQ_LOAD_LEVELS, $PQ_LOAD_REPEATS each; anchor $ANCHOR"
+	log "run $run: image $image, $PQ_LOAD_KEYS leanXMSS validators, bursts of $PQ_LOAD_LEVELS, $PQ_LOAD_REPEATS each${PQ_LOAD_GLOAS:+, with the other duties of each slot (Gloas)}; zones ${NODE_ZONES:-$ZONE}; anchor $ANCHOR"
 
 	operator_certificates
 	approver_set
-	printf '%s\n' "${CHAIN_ARGS[@]}" >"$run/chain-args"
+	printf '%s\n' "${CHAIN_ARGS[@]}" |
+		sed "/^--eth-fork-schedule=/s/\$/${PQ_LOAD_GLOAS:+,gloas=0x07000000@$PQ_LOAD_GLOAS}/" >"$run/chain-args"
 	cp "$ADMITTED_POLICY" "$run/node-files/pq-dealer-policy"
 	for ((i = 0; i < NODES; i++)); do
 		echo "--pq-dealer-policy=$CONFIG_DIR/pq-dealer-policy" >"$run/node-$i-args"
@@ -155,12 +181,14 @@ pq_load() {
 	started=$SECONDS
 	check "$PQ_LOAD_KEYS validators activated (batches), active on every node" load_activate
 	echo "activation: $((SECONDS - started)) s" | tee -a "$run/load-keys-time" >&2
+	[ -z "${PQ_LOAD_GLOAS:-}" ] || check "a registration policy in force on every node" load_policy
 	: >"$run/load.tsv"
 	load_bursts
 	for level in ${PQ_LOAD_LEVELS//,/ }; do
 		[ "$level" -gt 100 ] || check "$level at once: every attestation signed" load_signed "$level"
 	done
-	check "anchor: a leaf bound for every attestation signed" load_bound
+	[ -z "${PQ_LOAD_GLOAS:-}" ] || check "every other duty of the bursts' slots signed" load_others_signed
+	check "anchor: a leaf bound for every duty signed" load_bound
 	check "anchor: every node read and wrote it without degrading (consoles)" anchor_answered
 	for ((i = 0; i < NODES; i++)); do serial "$(instance "$i")" >/dev/null; done
 	{

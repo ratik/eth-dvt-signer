@@ -9,11 +9,22 @@
 #   SNP_PQ_REPEATS       bursts per level, one an epoch (default 3)
 #   SNP_ANCHOR           the anchor's bucket and prefix, gs://... (required: a leanXMSS key needs it)
 #   SNP_ANCHOR_KEY       a service account key that writes it, JSON (required)
+#   SNP_PQ_LOG_LEAVES    each key's leaves, log2 (default 5; 18 is a real key's 3 years)
+#   SNP_PQ_KEY_WAIT      seconds each key may take to install after the one before (default 600)
+#   SNP_PQ_GLOAS         Gloas from this epoch (e.g. 50000000, already started): the bursts carry
+#                        the slot's other duties too (lib/pq_load.py), under a registration policy
 #
 # Writes RUN/load.tsv (lib/pq_load.py) and RUN/load-report.txt.
 
 SNP_PQ_LEVELS="${SNP_PQ_LEVELS:-25,50,100,150}"
 SNP_PQ_REPEATS="${SNP_PQ_REPEATS:-3}"
+SNP_PQ_LOG_LEAVES="${SNP_PQ_LOG_LEAVES:-5}"
+SNP_PQ_KEY_WAIT="${SNP_PQ_KEY_WAIT:-600}"
+if [ -n "${SNP_PQ_GLOAS:-}" ]; then
+	for i in "${!CHAIN_ARGS[@]}"; do
+		[[ "${CHAIN_ARGS[$i]}" != --eth-fork-schedule=* ]] || CHAIN_ARGS[$i]+=",gloas=0x07000000@$SNP_PQ_GLOAS"
+	done
+fi
 : "${SNP_ANCHOR:?the anchor (gs://...): a leanXMSS key needs one}"
 [ -s "${SNP_ANCHOR_KEY:?a key that writes the anchor}" ] || die "no $SNP_ANCHOR_KEY"
 
@@ -46,17 +57,17 @@ approved() {
 	} >>"$run/admin/$1.txt" 2>&1
 }
 
-# load_keys: SNP_PQ_LOAD ceremonies (2^5 leaves, a VRF tree of depth 10: the signing cost depends
-# on neither), the dealers in turn, each started once the one before is (an approval's nonce
+# load_keys: SNP_PQ_LOAD ceremonies (2^SNP_PQ_LOG_LEAVES leaves, a VRF tree of depth 10: signing
+# reads the VRF tree not at all), the dealers in turn, each started once the one before is (an approval's nonce
 # comes from the committed state); then every node installs every key. Keys in RUN/load-keys.
 load_keys() {
 	local k request deadline id
 	for ((k = 0; k < SNP_PQ_LOAD; k++)); do
-		request="$(python3 - "$run" "$cluster" "approved.load-$k" $((k % cluster)) <<'PY'
+		request="$(python3 - "$run" "$cluster" "approved.load-$k" $((k % cluster)) "$SNP_PQ_LOG_LEAVES" <<'PY'
 import json, sys
-run, n, ceremony, dealer = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+run, n, ceremony, dealer, leaves = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
 keys = [json.load(open(f"{run}/statements/{i}.json"))["keys"]["identity"] for i in range(n)]
-print(json.dumps({"ceremony_id": ceremony, "participants": keys, "dealer": keys[dealer], "log_leaves": 5,
+print(json.dumps({"ceremony_id": ceremony, "participants": keys, "dealer": keys[dealer], "log_leaves": leaves,
                   "vrf_depth": 10, "withdrawal_credentials": "0x01" + "00" * 11 + "11" * 20}))
 PY
 		)"
@@ -70,7 +81,7 @@ PY
 	: >"$run/load-keys"
 	for ((k = 0; k < SNP_PQ_LOAD; k++)); do
 		id="approved.load-$k"
-		deadline=$((SECONDS + 600))
+		deadline=$((SECONDS + SNP_PQ_KEY_WAIT))
 		until api_body 0 GET "/pq/status/$id" | python3 -c 'import json, sys; sys.exit(0 if json.load(sys.stdin)["installed"] else 1)' 2>/dev/null; do
 			[ $SECONDS -lt $deadline ] || return 1
 			sleep 2
@@ -113,7 +124,26 @@ print(json.dumps({"genesis_validators_root": sys.argv[1], "validators": [{"publi
 
 # load_signed LEVEL: every attestation of the level's bursts was signed.
 load_signed() {
-	awk -F'\t' -v level="$1" '$1 == level { n++; if ($6 == 200) ok++ } END { exit !(n > 0 && n == ok) }' "$run/load.tsv"
+	awk -F'\t' -v level="$1" '$1 == level && ($7 == "" || $7 == "attestation") { n++; if ($6 == 200) ok++ } END { exit !(n > 0 && n == ok) }' "$run/load.tsv"
+}
+
+# load_others_signed: every other duty sent with the bursts was signed.
+load_others_signed() {
+	awk -F'\t' '$7 != "" && $7 != "attestation" { n++; if ($6 == 200) ok++ } END { exit !(n > 0 && n == ok) }' "$run/load.tsv"
+}
+
+# load_policy: a registration policy that allows lib/pq_load.py's preferences, in force on every
+# node.
+load_policy() {
+	local i deadline
+	approved set-registration-policy '{"fee_recipients": ["0xabababababababababababababababababababab"], "gas_limit_min": 30000000, "gas_limit_max": 60000000, "max_future_seconds": 30, "max_age_seconds": 3600}' || return 1
+	for ((i = 0; i < cluster; i++)); do
+		deadline=$((SECONDS + 120))
+		until api_body "$i" GET /eth/registration-policy | grep -q abababab; do
+			[ $SECONDS -lt $deadline ] || return 1
+			sleep 2
+		done
+	done
 }
 
 # no_anchor_trouble: no guest's console says the anchor did not answer.
@@ -132,15 +162,18 @@ pq_load() {
 	started=$SECONDS
 	check "$SNP_PQ_LOAD validators activated (batches), active on every node" load_activate
 	echo "activation: $((SECONDS - started)) s" | tee -a "$run/load-keys-time" >&2
+	[ -z "${SNP_PQ_GLOAS:-}" ] || check "a registration policy in force on every node" load_policy
 	[ "$failed" -eq 0 ] || return 0
 	: >"$run/load.tsv"
 	for ((i = 0; i < cluster; i++)); do
 		nodes+=("$(host_ip "$i"):$(api_port "$i")=$run/statements/$i.chain.pem")
 	done
-	python3 "$lib/pq_load.py" bursts "$run" "$CHAIN" "$SNP_PQ_LEVELS" "$SNP_PQ_REPEATS" "${nodes[@]}"
+	PQ_LOAD_GLOAS="${SNP_PQ_GLOAS:-}" python3 "$lib/pq_load.py" bursts "$run" "$CHAIN" "$SNP_PQ_LEVELS" \
+		"$SNP_PQ_REPEATS" "${nodes[@]}"
 	for level in ${SNP_PQ_LEVELS//,/ }; do
 		[ "$level" -gt 100 ] || check "$level at once: every attestation signed" load_signed "$level"
 	done
+	[ -z "${SNP_PQ_GLOAS:-}" ] || check "every other duty of the bursts' slots signed" load_others_signed
 	check "anchor: every node read and wrote it without degrading (consoles)" no_anchor_trouble
 	{
 		cat "$run/load-keys-time"

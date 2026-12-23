@@ -72,6 +72,23 @@ print(value if isinstance(value, str) else json.dumps(value))' "$@"
 
 key_name() { echo "projects/$PROJECT/locations/$KEYS_LOCATION/keyRings/$KEYRING/cryptoKeys/node-$1"; }
 instance() { echo "mpc-tee-$1"; }
+# zone_of NAME: the zone of a node's VM, disk (`mpc-tee-<i>`, `mpc-tee-<i>-data`) or address
+# (`mpc-tee-run-<i>`): NODE_ZONES (one zone per node, e.g. nodes in several regions), else ZONE.
+# `mpc-tee-9` takes node 3's disk, so its zone.
+zone_of() {
+	local zones i
+	read -r -a zones <<<"${NODE_ZONES:-}"
+	i="${1#mpc-tee-}"
+	i="${i#run-}"
+	i="${i%%-*}"
+	[ "$i" != 9 ] || i=3
+	if [[ "$i" =~ ^[0-9]+$ ]] && [ -n "${zones[$i]:-}" ]; then echo "${zones[$i]}"; else echo "$ZONE"; fi
+}
+region_of() {
+	local zone
+	zone="$(zone_of "$1")"
+	echo "${zone%-*}"
+}
 
 # --- setup -------------------------------------------------------------------------------------
 
@@ -192,7 +209,7 @@ vm_create() {
 		IFS=,
 		echo "${files[*]}"
 	)"
-	gcloud compute instances create "$name" --zone="$ZONE" --machine-type="$MACHINE" \
+	gcloud compute instances create "$name" --zone="$(zone_of "$name")" --machine-type="$MACHINE" \
 		--confidential-compute-type=TDX --maintenance-policy=TERMINATE \
 		--no-shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
 		--image="$image" --boot-disk-size=10GB --boot-disk-type=pd-balanced \
@@ -207,7 +224,7 @@ vm_create() {
 vm_config() {
 	local name="$1" config="$2" files=() file
 	for file in "$config"/*; do files+=("mpc-$(basename "$file")=$file"); done
-	gcloud compute instances add-metadata "$name" --zone="$ZONE" \
+	gcloud compute instances add-metadata "$name" --zone="$(zone_of "$name")" \
 		--metadata-from-file="$(
 			IFS=,
 			echo "${files[*]}"
@@ -216,7 +233,7 @@ vm_config() {
 
 # The serial console of VM NAME so far (port 1), saved to RUN/NAME.serial.
 serial() {
-	gcloud compute instances get-serial-port-output "$1" --zone="$ZONE" --port=1 \
+	gcloud compute instances get-serial-port-output "$1" --zone="$(zone_of "$1")" --port=1 \
 		>"$run/$1.serial" 2>/dev/null || true
 	cat "$run/$1.serial"
 }
@@ -250,18 +267,18 @@ teardown_run() {
 	done
 	if [ -s "$run/addresses" ]; then
 		for name in $(sort -u "$run/addresses"); do
-			gcloud compute addresses describe "$name" --region="$REGION" >/dev/null 2>&1 || continue
+			gcloud compute addresses describe "$name" --region="$(region_of "$name")" >/dev/null 2>&1 || continue
 			log "releasing address $name"
-			gcloud compute addresses delete "$name" --region="$REGION" --quiet --format=none || true
+			gcloud compute addresses delete "$name" --region="$(region_of "$name")" --quiet --format=none || true
 		done
 	fi
 	if [ -s "$run/disks" ]; then
 		for name in $(sort -u "$run/disks"); do
-			users="$(gcloud compute disks describe "$name" --zone="$ZONE" \
+			users="$(gcloud compute disks describe "$name" --zone="$(zone_of "$name")" \
 				--format='value(users.len())' 2>/dev/null)" || continue
 			[ -z "$users" ] || [ "$users" = 0 ] || continue
 			log "deleting detached disk $name"
-			gcloud compute disks delete "$name" --zone="$ZONE" --quiet --format=none || true
+			gcloud compute disks delete "$name" --zone="$(zone_of "$name")" --quiet --format=none || true
 		done
 	fi
 }
@@ -281,10 +298,11 @@ teardown() {
 	fi
 	local addresses
 	addresses="$(gcloud compute addresses list --filter="name~^mpc-tee-run-" \
-		--format='value(name)' 2>/dev/null || true)"
-	for name in $addresses; do
+		--format='value(name,region.basename())' 2>/dev/null || true)"
+	echo "$addresses" | while read -r name region; do
+		[ -n "$name" ] || continue
 		log "releasing address $name"
-		gcloud compute addresses delete "$name" --region="$REGION" --quiet --format=none || true
+		gcloud compute addresses delete "$name" --region="$region" --quiet --format=none || true
 	done
 	local disks
 	disks="$(gcloud compute disks list --filter="name~^mpc-tee-" \
