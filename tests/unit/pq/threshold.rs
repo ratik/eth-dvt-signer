@@ -183,3 +183,19 @@ fn key_generation_at_full_size() {
     );
     std::fs::remove_file(path).unwrap();
 }
+
+/// A signing root's signature verifies as the Web3Signer validator key's (what the gateway
+/// checks); another root, a changed byte or a short signature do not.
+#[test]
+fn a_signature_of_a_root_verifies_as_the_validator_keys() {
+    let root = [0x24; 32];
+    let (key, signature) = test_signature(&root);
+    let (key, signature) = (crate::pq::state::validator_key(&key), signature.to_bytes());
+    let verify = crate::eth::web3signer::verify_signature;
+    assert!(verify(&key, &root, &signature));
+    assert!(!verify(&key, &[0x25; 32], &signature));
+    let mut changed = signature;
+    changed[100] ^= 1;
+    assert!(!verify(&key, &root, &changed));
+    assert!(!verify(&key, &root, &signature[..96]));
+}

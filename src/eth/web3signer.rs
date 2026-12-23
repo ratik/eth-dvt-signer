@@ -93,10 +93,24 @@ pub fn duty_request(
 }
 
 /// Whether `signature` (96 bytes, compressed G2) is the validator key's signature of `root`
-/// (BLS12-381 min-pk, the Ethereum ciphersuite).
+/// (BLS12-381 min-pk, the Ethereum ciphersuite). With `pq`, a leanXMSS validator key's
+/// (`pq::state::validator_key`) is checked as its 2,264-byte signature of the root's message.
 pub fn verify_signature(key: &ValidatorKey, root: &Root, signature: &[u8]) -> bool {
     use crate::dkg::{GroupKey, signing};
     use commonware_codec::DecodeExt as _;
+    // Eight zero bytes start no compressed G1 point (its first byte has the compression flag).
+    #[cfg(feature = "pq")]
+    if crate::pq::state::is_validator_key(key) {
+        use crate::pq::{state, xmss};
+        let (Ok(public), Ok(signature)) = (key[8..].try_into(), signature.try_into()) else {
+            return false;
+        };
+        return xmss::verify(
+            &xmss::PublicKey::from_bytes(public),
+            &state::message_of_root(root),
+            &xmss::Signature::from_bytes(signature),
+        );
+    }
     let (Ok(key), Ok(signature)) = (
         GroupKey::decode(commonware_codec::Copying(key.as_slice())),
         signing::Signature::decode(commonware_codec::Copying(signature)),
