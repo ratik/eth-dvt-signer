@@ -133,6 +133,9 @@ Each channel has a quota of 1 000 messages per second for each peer. The largest
 | `src/vault/` | the node's long-lived keys, plain or sealed in a TEE ([tee.md](tee.md)) | |
 | `src/attestation/` | attestation of a sealed node | |
 | `src/anchor/` | the WORM anchor ([anchor.md](anchor.md)) | |
+| `src/clock/` | the node's time from a quorum of Roughtime servers (`--roughtime`) | |
+| `src/encoded.rs` | a `Metadata` value kept in its encoded form, so a rewrite of the store does not encode it again | `storage::metadata` |
+| `src/pq/` | research, `pq` only: threshold leanXMSS keys: the dealer ceremony, keyholders, the leaf counter, the signing session (channel `u64::MAX − 1`) ([research note](research/pq-validator-signatures.md)) | `p2p` |
 | `src/import/` | key import: EIP-2335, the dealer's split, manifests, share envelopes | |
 | `src/gateway/` | `mpc-gateway` ([gateway.md](gateway.md)) | |
 | `src/eth/types.rs` | Ethereum consensus containers: Web3Signer JSON, SSZ, `hash_tree_root` | sigp `ethereum_ssz`, `tree_hash` |
@@ -186,7 +189,9 @@ POST /sign {ceremony_id, nonce, payload_hash} ──> any voter: the coordinator
 
 ### The signing gate
 
-- One function produces partial signatures: the keyholder in `dkg::actor`.
+- One function produces partial signatures: the keyholder in `dkg::actor`. (A leanXMSS key, `pq`
+  only, is signed by openings instead: `pq::keyholder` opens a leaf only for the message the
+  committed state gave it, after the anchor binds the leaf to that message.)
 - It signs a development request only for a `storage::Committed` authorization. Only the store
   creates one, from state it read from disk or just synced to disk.
 - It signs a duty only if its own committed state holds that signing root among the validator's
@@ -543,6 +548,7 @@ plus the node index). The plain HTTP API binds to `127.0.0.1` only. The mTLS lis
 | `POST /validators/activate`, `POST /validators/activate/batch`, `GET /admin`, `GET`/`POST /eth/registration-policy` | protected operations ([administration.md](administration.md)) |
 | `POST /keys/import`, `POST /keys/import/batch`, `POST /keys/import/share`, `GET /keys/import/{id}`, `POST /slashing-protection/import`, `GET /slashing-protection/export/{public_key}` | key import and EIP-3076 ([key-import.md](key-import.md)) |
 | `POST /validators/reshare`, `POST /validators/reshare/activate`, `POST /validators/reshare/abort`, `GET /validators/reshare/{id}` | resharing ([resharing.md](resharing.md)) |
+| `POST /pq/start`, `/pq/sign`, `/pq/skip`, `/pq/register`; `GET /pq/status/{id}`, `/pq/signature/{id}/{root}`, `/pq/registration/{id}/{chain_id}/{key}`, `/pq/vrf/{id}/{slot}` | leanXMSS keys (`pq` only; [administration.md](administration.md#leanxmss-keys-research-pq)) |
 | `GET /consensus`, `POST /consensus/reconfigure`, `POST /consensus/sync` | consensus epochs ([reconfiguration.md](reconfiguration.md)) |
 | `GET /identity`, `GET /attestation` | node keys and attestation ([tee.md](tee.md)) |
 
@@ -664,6 +670,8 @@ module's name: `slashing::tests::...`.
 | `vault::tests`, `vault::gcp::tests`, `attestation::verify::tests`, `attestation::config::tests`, `tls::tests`, `peers::tests` | sealed vault, attestation, mTLS ([tee.md](tee.md#tests)) |
 | `gateway::tests` | the gateway against fake nodes ([gateway.md](gateway.md#tests)) |
 | `fuzzing::tests` | every checked-in fuzz seed and regression |
+| `clock::tests` | Roughtime replies, the quorum's time (`tests/unit/clock/`) |
+| `pq::*::tests` (`--features pq`) | leanXMSS: the scheme against the reference vector, the threshold PRF, the VRF tree, the dealing, the ceremony's state, a node's steps, the keyholder's one opening per leaf, the leaves, the signing session (`tests/unit/pq/`) |
 
 ### Simulations and other integration tests
 
@@ -684,6 +692,7 @@ runtime: consensus, p2p and storage are real; the network and the clock are simu
 | `tests/key_import.rs` | EIP-2335 vectors, wrong passwords, any 3 shares sign as the original key and 2 cannot, manifests, envelopes bound to their node, the `mpc-keytool` binary |
 | `tests/anchor_protocol.rs` | the anchor's S3 and GCS requests against an in-process fake |
 | `tests/tee_token.rs` | `tee-token` against a fake `gotpm` |
+| `tests/pq.rs` (`--features pq`) | a leanXMSS dealer ceremony over the simulated network, and a signature by the installed key |
 
 `cargo test` also runs a model test of the replicated state. It applies random duty blocks
 against an independent reference of the slashing rules, with a replica reopened at random heights
@@ -708,7 +717,9 @@ storage. It needs the `test-hooks` feature.
 | `follower.rs`, `replace.rs` | FOL-1 to FOL-5 and R2-E2E-1 to R2-E2E-6, with E restarted at four points ([resharing.md](resharing.md#tests)) |
 | `reconfigure.rs` | R3-1 to R3-9 ([reconfiguration.md](reconfiguration.md#tests)) |
 | `admin.rs`, `exits.rs`, `forks.rs`, `horizon.rs`, `registrations.rs`, `gloas.rs` | approvers, exits and deposits, the fork schedule, the time horizon, builder registrations, Gloas ([administration.md](administration.md), [ethereum-signing.md](ethereum-signing.md)) |
-| `floor.rs`, `anchor.rs` | the restart floor; the WORM anchor `an_1` to `an_6` ([anchor.md](anchor.md#tests)) |
+| `floor.rs`, `anchor.rs` | the restart floor; the WORM anchor `an_1` to `an_6`, and with `pq` the leanXMSS leaves `an_7` to `an_9` ([anchor.md](anchor.md#tests)) |
+| `clock.rs` | the trusted clock (`--roughtime`) against fake Roughtime servers |
+| `pq.rs` (`--features test-hooks,pq`) | a leanXMSS dealer ceremony started by the approvers; `gloas.rs`' `gl_6` and `gl_7` are leanXMSS duties too |
 | `tee.rs`, `gateway.rs` | TEE-1 to TEE-6 and GW-1 to GW-4, against a fake of Google's attestation, STS and KMS ([tee.md](tee.md#tests), [gateway.md](gateway.md#tests)) |
 | `bench.rs` | the latency benchmarks (ignored by default, [below](#benchmarks)) |
 
@@ -734,7 +745,9 @@ IT_HOME=~/eth-mpc-it ./integration/ethereum/scripts/run.sh
 
 Every check, in a pinned Rust image, with logs in `$IT_HOME/validation/`: fmt, clippy (all
 features and default), `cargo test`, the E2E suite `RUNS` times (3 here), the L-1 reproducer
-(expected to fail), and every fuzz target for 30 s.
+(expected to fail), and every fuzz target for 30 s. The research tests of `pq` are not among them:
+clippy with all features builds them, and `cargo test --features pq` and `cargo test --features
+test-hooks,pq --test e2e` run them.
 
 ```bash
 IT_HOME=~/eth-mpc-it ./integration/ethereum/scripts/env.sh validate 3

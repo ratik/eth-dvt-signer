@@ -6,6 +6,9 @@ signer with its sealed vault (`gcp-tdx`) against `tee-fake-gcp`, a fake of Googl
 STS and KMS, as one cluster with the mTLS API.
 
 `docs/tee.md` covers the vault, attestation, the clients' checks and the runs on GCP (`gcp/`).
+The SEV-SNP guests of the same build run on an SNP server with `snp/launch.sh` and `snp/cluster.sh`
+(`docs/tee.md`, "The `sev-snp` platform"). `lib/pq_load.py` drives the leanXMSS load of both
+platforms (`docs/load-test.md`, section 11).
 
 ## Run
 
@@ -16,6 +19,7 @@ integration/ethereum/scripts/env.sh tee-qemu        # 4 sealed VMs and 5 control
 TEE_REPRO=0 integration/ethereum/scripts/env.sh tee-qemu   # skip the second build
 TEE_GOTPM=0 integration/ethereum/scripts/env.sh tee-qemu   # no gotpm: no GitHub or Go proxy; no GCE token
 TEE_IMAGE_VERSION=2 integration/ethereum/scripts/env.sh tee-qemu   # images of version 2 (below)
+TEE_FEATURES=pq integration/ethereum/scripts/env.sh tee-qemu   # a research image with `pq` (never deployed)
 ```
 
 `tee-qemu [NODES]` takes the number of sealed VMs (default 4).
@@ -51,7 +55,7 @@ tools' build, four image builds (about 2 minutes each with a warm package cache)
    (repart, ukify, stub), GRUB 2.12 (`grub-mkimage`, the x86_64-efi modules), QEMU 10, OVMF,
    swtpm, OpenSSL, Go 1.26; for SEV-SNP, Ubuntu's AmdSev OVMF and virtee's `sev-snp-measure`
    (each by SHA-256, `versions.env`).
-2. **Signer.** In `RUST_IMAGE` it builds `eth-dvt-signer` and `tee-token` with default features,
+2. **Signer.** In `RUST_IMAGE` it builds `eth-dvt-signer` and `tee-token` with default features (plus `TEE_FEATURES`),
    twice: first into the kept target directory, then from scratch into a tmpfs at the same path.
    - It builds `tee-fake-gcp`, `mpc-admin` and `mpc-keytool` with `test-hooks`, for the harness.
    - It builds the signer once more with `fake-gcp`, for the cluster's VMs. Only that build takes

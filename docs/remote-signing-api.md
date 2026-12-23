@@ -113,7 +113,7 @@ meaning:
 | `200` | The signature | The signature, as JSON or `text/plain` |
 | `400` | Bad request format | Bad requests, unsupported types and forks, a `signingRoot` that is not the computed root, a `fork_info` that is not the pinned schedule's |
 | `404` | Public key not found | An unknown key, or a key that is not activated |
-| `412` | Refused by slashing protection | Slashing protection, the time horizon, the registration policy, the keyholders' restart floor and anchored marks |
+| `412` | Refused by slashing protection | Slashing protection, the time horizon, the registration policy, the keyholders' restart floor and anchored marks; for a leanXMSS key (research, `pq`), a duty it does not sign or no leaf left |
 | `500` | Internal server error | Anything else |
 
 The signer adds these codes, which are not in the specification. A client treats them as
@@ -124,7 +124,7 @@ failures, as it treats any code other than `200`:
 | `403` | An exit or deposit without the approvers' authorization; a signing request to a follower node | No |
 | `409` | The authorization's administrative nonce is already used | No |
 | `413` | A request over 32 MiB | No |
-| `503` | No network configured; the node is not ready; too few signers; overload | Yes, it is transient |
+| `503` | No network configured; the node is not ready; too few signers; overload; a leanXMSS key's keyholders did not sign (`pq`) | Yes, it is transient |
 | `504` | Consensus or the partial signatures timed out | Yes, it is transient |
 
 `GET /upcheck` and `GET /ready` are also outside the specification. `/upcheck` is Web3Signer's

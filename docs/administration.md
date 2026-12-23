@@ -28,6 +28,10 @@ tag 15), `src/application.rs` (leaders and voters), `src/epochs.rs` (the termina
 | `sign-exit` (P0.2) | `POST /api/v1/eth2/sign/{key}` (`VOLUNTARY_EXIT`) | `Duty` of a voluntary exit | An exit cannot be undone: the validator leaves for good. |
 | `sign-deposit` (P0.2) | `POST /api/v1/eth2/sign/{key}` (`DEPOSIT`) | `Duty` of a deposit | A key signs one deposit message, ever. The first deposit on chain sets its withdrawal credentials for good. |
 | `set-registration-policy` | `POST /eth/registration-policy` | `SetRegistrationPolicy` | Decides which fee recipients builder registrations may name: where relays pay for the validators' builder blocks. |
+| `pq-start` (`pq` only) | `POST /pq/start` | `Pq` (`Start`) | Starts a leanXMSS dealer ceremony: who deals, who holds, how many leaves, and the withdrawal credentials the key is for ([below](#leanxmss-keys-research-pq)). |
+| `pq-sign` (`pq` only) | `POST /pq/sign` | `Pq` (`Sign`) | Gives a message no duty rule checks a leaf of a leanXMSS key: a signature the approvers vouch for. |
+| `pq-skip` (`pq` only) | `POST /pq/skip` | `Pq` (`Skip`) | Passes a leanXMSS key's counter over leaves that no keyholder will open (after a rollback): it spends leaves. |
+| `pq-register` (`pq` only) | `POST /pq/register` | `Pq` (`Register`) | The EIP-8483 registration's proof of possession: a leanXMSS signature that binds the key to a BLS validator on a chain. |
 
 Not protected: starting a DKG ceremony (`POST /dkg/start`), a refresh of the keyholders' shares
 (R1: `POST /validators/reshare` without a membership; it deals to the active generation's
@@ -167,6 +171,29 @@ vote, without knowing that outcome.
 
 A dry run (`"dry_run": true`) changes nothing and needs no approvals. A bare import (without
 approvals) is refused in new blocks and still applied from finalized history.
+
+### leanXMSS keys (research, `pq`)
+
+Only in a build with the research feature `pq`, which no deployment enables; the design is in
+[research/pq-validator-signatures.md](research/pq-validator-signatures.md). A leanXMSS key needs
+the WORM anchor on every node ([anchor.md](anchor.md#leanxmss-leaves-research-pq)).
+
+1. `mpc-admin draft pq-start`, signed and submitted. The dealer makes the key and seals a share
+   to each keyholder. With `--pq-dealer-policy` (an attestation policy file, as `mpc-admin attest
+   --policy` takes; for `gcp-tdx` also `--pq-dealer-jwks`), a node acknowledges its share only
+   if the dealer attests that policy. Without it the node checks no dealer.
+2. `GET /pq/status/{ceremony_id}` on any node: `installed`, then `public_key` (40 bytes),
+   `next_leaf` and `leaves_remaining`.
+3. `mpc-admin draft activate` with the key's 48-byte form (eight zero bytes, then the 40) and the
+   chain. From then on a validator client signs its duties at `POST /api/v1/eth2/sign/0x{48
+   bytes}` ([ethereum-signing.md](ethereum-signing.md#leanxmss-keys-research-pq)).
+4. Other signatures: `pq-sign`, then `GET /pq/signature/{ceremony_id}/{signing_root}`.
+   `pq-register`, then `GET /pq/registration/{ceremony_id}/{chain_id}/{validator_pubkey}` for the
+   proof of possession. Each takes the key's next leaf.
+5. After an acknowledged rollback: `pq-skip` ([recovery.md](recovery.md#7-whole-network-rollback-l-1)).
+
+Keyholders are the committee at `pq-start` and stay so: no reshare or reconfiguration moves a
+leanXMSS key ([resharing.md](resharing.md#leanxmss-keys-research-pq)).
 
 ## Approvers
 
@@ -370,6 +397,10 @@ What `draft` takes per operation (`--request` takes JSON or `@file`):
 | `import-history` | `--interchange FILE`, and optionally `--validator KEY` (repeatable), instead of `--request` |
 | `sign-exit` | `--validator`, `--epoch`, `--validator-index`; optionally `--fork-version`, `--genesis-validators-root` (default: the nodes' network, `GET /eth/network`) |
 | `sign-deposit` | `--validator`, `--withdrawal-credentials`, `--amount` (gwei); optionally `--genesis-fork-version` (default: the nodes' network) |
+| `pq-start` | `--request` with `ceremony_id`, `participants` (identities), `dealer` (one of them), `log_leaves` (18 for a real key), `withdrawal_credentials`; `vrf_depth` for tests only |
+| `pq-sign` | `--request` with `ceremony_id`, `signing_root` |
+| `pq-skip` | `--request` with `ceremony_id`, `leaf` (the first leaf to give) |
+| `pq-register` | `--request` with `ceremony_id`, `chain_id` (a number), `validator_pubkey` (the BLS key, 48 bytes) |
 | `set-registration-policy` | `--fee-recipient` (repeatable), `--gas-limit-min`, `--gas-limit-max`; optionally `--max-future-seconds` (default 30), `--max-age-seconds` (default 3600) |
 
 For a history import, `show` prints a summary, not the whole interchange:
@@ -450,6 +481,11 @@ mpc-admin --nodes ... resume
 - **Batch registration.** A command tag (18, `RegisterImportedKeys`); the state format is unchanged
   (each key is written as a single registration writes it). As for batch activation, upgrade every
   node before the first batch.
+- **`pq` (research).** A command tag (19, `Pq`) and state records under key prefixes 12 (the
+  ceremonies, value tag 19) and 13 (each message's leaf, value tag 20); anchor records of version
+  2. Every node must be built with the same features: a node without `pq` cannot decode a block
+  that carries tag 19, nor read the state once a ceremony is written, nor share an anchor with a
+  `pq` build.
 - **P0.3.** The cluster id binds the Ethereum network's identity, so approvals drafted before the
   upgrade must be drafted and signed again. The administrative record gains the network identity
   (value tag 15; a tag 13 record reads as "no network recorded"). A node started for another network
