@@ -226,6 +226,10 @@ pub fn verify(key: &PublicKey, message: &Message, signature: &Signature) -> bool
     fold(&key.param, 0, leaf, leaf_hash, &signature.path) == key.root
 }
 
+#[cfg(kani)]
+#[path = "../../formal/kani/xmss.rs"]
+mod proofs;
+
 #[cfg(test)]
 #[path = "../../tests/unit/pq/xmss.rs"]
 mod tests;

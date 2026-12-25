@@ -10,6 +10,9 @@ Two layers, checked by machine:
 The Quint model's rules are the specification the Kani proofs check the code against. So the two
 layers meet at one definition: `decide` in the model, `slashing::rules` in the code.
 
+The leaves of leanXMSS keys (research, `pq`) have a model and proofs of their own:
+[below](#leanxmss-leaves-research-pq).
+
 Results: [below](#results). Reproduce them with `formal/run.sh` ([below](#running)).
 
 ## The property
@@ -219,6 +222,72 @@ The proofs came with two changes to `src/slashing.rs` that a node does not see: 
 into `slashing::rules` behind `History`, and `Protection::verify`'s attestation-order check is
 the separate `attestation_disorder`.
 
+## leanXMSS leaves (research, `pq`)
+
+A leanXMSS key signs once at each leaf. Openings of two different `(message, randomizer)` pairs
+at one leaf by a quorum let anyone forge, so here a double signature is worse than a slashing.
+
+The safety of a signature reduces to one statement about one node: **a node opens at most one pair
+per leaf, for ever** (`oncePerNode`). Any two quorums of a key shape the code allows (3 of 4, 5 of
+7) have an honest keyholder in common while at most f are faulty (`quorumsMeetTest`, every pair of
+quorums), so two pairs of a leaf never both have a quorum. So the model
+(`formal/quint/leaves.qnt`) needs no other nodes and no consensus: it is of the keyholder's side
+against an arbitrary environment.
+
+| Part of the system | In the model |
+| ------------------ | ------------ |
+| Consensus, its rollbacks | Any message may have any leaf in the node's state at any time. This covers every log and every rollback, acknowledged ones too. |
+| Coordinators, the other keyholders | A session may give any randomizer, stop anywhere, and run beside other sessions of its leaf. |
+| The record of openings | Durable; a restart may find any older copy of it. In `diskBack` the copy is put back under the running process too. |
+| The anchor's leaf marks | A node's records are a chain: a write takes the next place if it is free. A record raises the mark by a reserve; a stop in good order lowers it to the highest leaf asked for. |
+| A write whose outcome is lost | It may land later, after a restart too, or never. |
+| A clone | Two processes of one node at once, each with its own storage (`clones`). |
+| The anchor's binding of a leaf | Off for `oncePerNode`, which must hold without it. Alone, without marks, for `oncePerLeaf` (`bound`). |
+
+| Configuration | Expected | TLC, every reachable state (2026-12-25) |
+| ------------- | -------- | --- |
+| `oneNode`: 4 leaves, reserve 1 | `oncePerNode`; a restart passes over at most the reserve | Hold: 227,032 distinct states, 4 s |
+| `oneNodeReserve2`: 5 leaves, reserve 2 | The same | Hold: 2.86 M, 46 s |
+| `clones`: 4 leaves | The same | Hold: 4.34 M, 58 s |
+| `diskBack`: 3 leaves | The same | Hold: 39,770, 1 s |
+| `bound`: two nodes whose states have nothing in common (f + 1 faulty) | `oncePerLeaf`: no two nodes open different pairs at a leaf | Holds: 709 |
+| `unbound`: the same without the binding | Fails: what the binding is for | A violation |
+| `noMarks` | Fails: a node put back opens a leaf again | A violation |
+| `closeForgets`: a stop in good order lowers the mark to the one at its start | Fails | A violation |
+| `diskBackBefore`: the code before F-3's fix | Fails | A violation |
+
+The Kani proofs run the code (`formal/kani/leaves.rs`, `formal/kani/xmss.rs`):
+
+| Proof | Claim | Result |
+| ----- | ----- | ------ |
+| L-1 `l1_a_leaf_is_given_once` | The replicated counter never gives a leaf that it gave or passed over, and only leaves of the key. For every counter and every operation (an inductive step), so for any number of them. | Proved, under 1 s. With `skip_to` able to go back it fails. |
+| L-2 `l2_only_a_valid_counter_is_read` | No stored bytes give a counter past the key's leaves. | Proved, under 1 s |
+| X-1 `x1_no_codeword_covers_another` | Of two different codewords (`xmss::codeword`, every pair of digests) neither is at or above the other in every digit: one signature never gives another. | Proved, 7 min |
+
+Not covered: the security of Keccak-256 and of the threshold scheme (a proof on paper, not a
+model); that `src/pq/xmss.rs` is the reference's leanXMSS (the reference's vector checks it); the
+code of the keeper itself (`anchor::keeper`), which the model describes and the unit tests check:
+its marks are in a `BTreeMap`, which Kani cannot follow. The model's scope is small (up to 5
+leaves, 2 messages, 2 randomizers, 2 processes), as the slashing model's is.
+
+### F-3: a second session past the process's own memory (fixed)
+
+A keyholder process remembers the leaves it opened, for the case that its storage is put back while
+it runs. `commit` checked that memory, and `finish`, which opens the leaf, did not. TLC's trace
+(`diskBackBefore`, 7 steps):
+
+1. Two sessions of one leaf begin: both pass `commit`, since nothing is opened yet.
+2. The first opens the leaf. Its record of openings is written.
+3. The storage is put back: the leaf is free in the record.
+4. The second session finishes with another randomizer. The record allows it: a second opening.
+
+`a_keyholder_whose_record_is_put_back_opens_no_second_randomizer` (`tests/unit/pq/signing.rs`)
+did this to the code. **The fix.** `finish` checks the memory too: a leaf this process opened is
+given again only as the record still has it.
+
+What limited it: the storage must change under a running process between two sessions at most 30
+seconds apart, and the anchor's binding, which every keyholder needs, refuses the second randomizer.
+
 ## Running
 
 `formal/run.sh` runs both layers in containers on any Docker host, under `FORMAL_HOME`
@@ -229,6 +298,7 @@ the separate `attestation_disorder`.
 ./formal/run.sh kani k1_authorized_duties_are_never_slashable
 ./formal/run.sh quint                                    # every configuration, both invariants
 ./formal/run.sh quint rollbackFloor
+./formal/run.sh quint leaves                             # the leaf model, about 3 minutes
 ```
 
 `cargo kani` builds the library with Kani's own nightly (installed once under `FORMAL_HOME`); the

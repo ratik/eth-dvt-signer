@@ -199,7 +199,7 @@ What each test covers: [docs/internals.md](docs/internals.md#tests).
 | [ethereum-signing.md](docs/ethereum-signing.md) | The Web3Signer API, duties, status codes, time horizon, fork schedule |
 | [remote-signing-api.md](docs/remote-signing-api.md) | Conformance with the remote-signing API specification v1.4.0 |
 | [slashing-protection.md](docs/slashing-protection.md) | Slashing rules, the restart floor |
-| [formal.md](docs/formal.md) | Formal proofs of slashing protection (Kani, Quint and TLC) |
+| [formal.md](docs/formal.md) | Formal proofs of slashing protection and of leanXMSS leaves (Kani, Quint and TLC) |
 | [anchor.md](docs/anchor.md) | The WORM anchor in S3 or GCS |
 | [administration.md](docs/administration.md) | Approvers and protected operations |
 | [key-import.md](docs/key-import.md) | Importing an existing validator key and its history |

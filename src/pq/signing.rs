@@ -548,6 +548,18 @@ impl<E: Storage + Spawner + Clock> Holder<E> {
             return Answer::Refused(Refusal::NoShare);
         };
         let leaf = session.leaf;
+        // As in `commit`: the record may have been put back since this session began. What this
+        // process opened may be given again only as the record still has it.
+        if self.opened.contains(&(session.ceremony.clone(), leaf)) {
+            return match keyholder.opened(leaf, &session.message).await {
+                Ok(Some((stored, openings))) if stored == randomizer => Answer::Opened {
+                    randomizer,
+                    openings,
+                },
+                Ok(_) | Err(keyholder::Error::Used(_)) => Answer::Refused(Refusal::Used),
+                Err(_) => Answer::Refused(Refusal::Storage),
+            };
+        }
         match keyholder
             .open_with(leaf, &randomizer, &session.message)
             .await

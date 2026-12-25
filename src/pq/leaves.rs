@@ -72,6 +72,10 @@ impl FixedSize for Leaves {
     const SIZE: usize = 2 * u32::SIZE;
 }
 
+#[cfg(kani)]
+#[path = "../../formal/kani/leaves.rs"]
+mod proofs;
+
 #[cfg(test)]
 #[path = "../../tests/unit/pq/leaves.rs"]
 mod tests;

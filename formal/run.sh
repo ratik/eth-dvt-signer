@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# The formal checks of slashing protection (docs/formal.md), in containers on any Docker host:
+# The formal checks of slashing protection and of leanXMSS leaves (docs/formal.md), in containers on any Docker host:
 #
 #   run.sh kani [HARNESS]   the Kani proofs (formal/kani), all or one
-#   run.sh quint [MODULE]   the Quint model (formal/quint): its scenarios, then TLC on every
-#                           property that must hold; all configurations, or one
+#   run.sh quint [MODULE]   the Quint models (formal/quint): their scenarios, then TLC on every
+#                           property that must hold; all configurations, one, or one model's
+#                           (`slashing`, days; `leaves`, minutes)
 #
 #   FORMAL_HOME  work directory on the host (default: ~/eth-mpc-formal): cargo, rustup, target, logs
 #   KANI_JOBS    proofs at once (default 1); KANI_MEMORY  the Kani container's memory (default 16g);
@@ -39,7 +40,7 @@ kani() {
 	local harness=()
 	[ $# -gt 0 ] && harness=(--harness "$1")
 	log "cargo kani --lib ${harness[*]}"
-	"${run[@]}" timeout "${KANI_TIMEOUT:-7200}" cargo kani --lib -Z unstable-options \
+	"${run[@]}" timeout "${KANI_TIMEOUT:-7200}" cargo kani --lib --features pq -Z unstable-options \
 		--jobs "${KANI_JOBS:-1}" --output-format terse "${harness[@]}" \
 		--cbmc-args --unwindset memcmp.0:33 # a signing root's comparison: 32 bytes
 }
@@ -59,20 +60,42 @@ quint() {
 	# configurations refuse it.
 	local module
 	for module in rollbackNoFloor rollbackFloorExempt rollbackFloor rollbackAnchorExempt rollbackAnchor; do
-		[ $# -gt 0 ] && [ "$1" != "$module" ] && continue
+		[ $# -gt 0 ] && [ "$1" != "$module" ] && [ "$1" != slashing ] && continue
 		log "quint test --main=$module"
 		"${run[@]}" quint test --main="$module" /spec/slashing.qnt
 	done
+	if [ $# -eq 0 ] || [ "$1" = quorums ] || [ "$1" = leaves ]; then
+		log "quint test --main=quorums"
+		"${run[@]}" quint test --main=quorums /spec/leaves.qnt
+	fi
 	# Exhaustive (TLC): every reachable state of the configuration, for the properties that must
-	# hold there (docs/formal.md), in one search (`safety` is both).
-	local check invariant
-	for check in faultModel:safety rollbackFloor:noDoubleSignature rollbackAnchor:safety; do
-		module="${check%%:*}" invariant="${check#*:}"
-		[ $# -gt 0 ] && [ "$1" != "$module" ] && continue
-		log "quint verify --backend=tlc --main=$module --invariant=$invariant"
+	# hold there (docs/formal.md), in one search (`safety` is both). `!`: a configuration without
+	# one of the rules, whose property must fail: the rule is what holds it.
+	local check spec invariant fails status
+	for check in slashing:faultModel:safety slashing:rollbackFloor:noDoubleSignature \
+		slashing:rollbackAnchor:safety \
+		leaves:oneNode:nodeSafety leaves:oneNodeReserve2:nodeSafety leaves:clones:nodeSafety \
+		leaves:diskBack:nodeSafety leaves:bound:oncePerLeaf \
+		leaves:diskBackBefore:!oncePerNode leaves:unbound:!oncePerLeaf \
+		leaves:noMarks:!oncePerNode leaves:closeForgets:!oncePerNode; do
+		IFS=: read -r spec module invariant <<<"$check"
+		[ $# -gt 0 ] && [ "$1" != "$module" ] && [ "$1" != "$spec" ] && continue
+		fails=0
+		[ "${invariant#!}" = "$invariant" ] || fails=1
+		invariant="${invariant#!}"
+		log "quint verify --backend=tlc --main=$module --invariant=$invariant (fails: $fails)"
+		status=0
 		"${run[@]}" sh -c "mkdir -p work/$module-$invariant && cd work/$module-$invariant &&
-			cp /spec/slashing.qnt . &&
-			quint verify --backend=tlc --main=$module --invariant=$invariant slashing.qnt"
+			cp /spec/$spec.qnt . &&
+			quint verify --backend=tlc --main=$module --invariant=$invariant $spec.qnt" \
+			>"$FORMAL_HOME/quint/$module.log" 2>&1 || status=$?
+		grep -E 'distinct states found, 0|depth of the complete|^\[(ok|violation)' "$FORMAL_HOME/quint/$module.log" || true
+		# A tool that breaks is no violation: the log must say which of the two it was.
+		if [ "$fails" = 1 ]; then
+			grep -q '^\[violation\]' "$FORMAL_HOME/quint/$module.log" || return 1
+		else
+			[ "$status" = 0 ] || return "$status"
+		fi
 	done
 }
 
@@ -83,7 +106,7 @@ kani | quint)
 	"$cmd" "$@"
 	;;
 *)
-	sed -n '2,10p' "$0" >&2
+	sed -n '2,11p' "$0" >&2
 	exit 2
 	;;
 esac

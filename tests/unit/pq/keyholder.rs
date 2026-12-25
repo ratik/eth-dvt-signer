@@ -6,6 +6,16 @@ use crate::pq::{threshold, xmss};
 use commonware_runtime::{Runner as _, deterministic};
 use rand::{SeedableRng as _, rngs::StdRng};
 
+impl<B: Blob> Keyholder<B> {
+    /// The record of openings as an older copy of the storage has it: `leaf` is free.
+    pub(crate) async fn put_back(&mut self, leaf: u32) {
+        let at = u64::from(leaf) * RECORD_LEN as u64;
+        let free = vec![0; RECORD_LEN];
+        let written = self.record.write_at(at, free, Default::default()).await;
+        written.unwrap();
+    }
+}
+
 const PARTITION: &str = "pq-openings";
 const MESSAGE: Message = [0x42; MESSAGE_LEN];
 const OTHER: Message = [0x43; MESSAGE_LEN];

@@ -180,6 +180,9 @@ further (`LEAF_RESERVE`), so one write serves the next 64 leaves.
   no degraded mode for leaves.
 - A version 2 anchor is not shared with a build without `pq`.
 
+The marks, the record of openings and the binding are checked in a model:
+[formal.md](formal.md#leanxmss-leaves-research-pq).
+
 Why per key and not one mark for all keys: [research note](research/pq-validator-signatures.md#leaves-under-the-anchor-2026-12-15-per-key-since-2026-12-16).
 
 ## Configuration
