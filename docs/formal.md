@@ -5,10 +5,13 @@ Two layers, checked by machine:
 | Layer | What | Tool | Where |
 | ----- | ---- | ---- | ----- |
 | The rules | The replicated slashing rules in `src/slashing.rs` decide exactly the specification: no two authorized duties are slashable, nothing is refused that the specification allows | [Kani](https://github.com/model-checking/kani) (bounded model checking of the Rust code itself) | `formal/kani/slashing.rs` |
-| The protocol | The network signs no slashable pair: consensus, the atomic record and authorization, the keyholders' signing gate, crashes, rollbacks of one node or of every node, the restart floor, the WORM anchor | [Quint](https://quint-lang.org), checked exhaustively by TLC | `formal/quint/slashing.qnt` |
+| The protocol | The network signs no slashable pair: consensus, the atomic record and authorization, the keyholders' signing gate, crashes, rollbacks of one node or of every node, the restart floor, the WORM anchor | [Quint](https://quint-lang.org), checked exhaustively by TLC, and by induction with Apalache | `formal/quint/slashing.qnt` |
 
 The Quint model's rules are the specification the Kani proofs check the code against. So the two
 layers meet at one definition: `decide` in the model, `slashing::rules` in the code.
+
+The leaves of leanXMSS keys (research, `pq`) have a model and proofs of their own:
+[below](#leanxmss-leaves-research-pq).
 
 Results: [below](#results). Reproduce them with `formal/run.sh` ([below](#running)).
 
@@ -93,16 +96,18 @@ The model (`formal/quint/slashing.qnt`) has 4 nodes, one of them Byzantine, and 
 
 The scope: blocks of slot 1 (two different ones), attestations `(0, 1)` (two different ones),
 `(1, 1)` and `(0, 2)`, which surrounds `(1, 1)`; slots and epochs 0 to 2; at most 2 decided
-commands between rollbacks (1 in `rollbackAnchor`: with 2, TLC's state space still grew 2.3 times
-per level at depth 18, beyond reach). Every kind of slashable pair occurs in it; with one command
+commands between rollbacks (1 in `rollbackAnchor`, whose proof is not by search:
+[below](#the-anchor-by-induction)). Every kind of slashable pair occurs in it; with one command
 per log, a pair is one duty signed before a rollback and the other decided after it, which is L-1.
 
-Two kinds of check:
+Three kinds of check:
 
 - **Scenarios** (`quint test`): a fixed sequence of steps that shows a violation the model
   admits, or that a stricter configuration refuses it.
 - **Exhaustive** (`quint verify --backend=tlc`): every reachable state of the configuration, for
   the properties that must hold there.
+- **By induction** (`quint verify`, Apalache): the first state has an invariant, and one step from
+  any state that has it, reachable or not, keeps it. It then holds after any number of steps.
 
 | Configuration | Faults | Expected | Checked by |
 | ------------- | ------ | -------- | ---------- |
@@ -111,10 +116,43 @@ Two kinds of check:
 | `rollbackFloorExempt` | And the restart floor as it was before BUG-10 | **A double proposal ([F-1](#f-1-the-restart-floor-exempted-what-a-rollback-authorized-fixed))** | Scenario `restartAfterRollbackSignsADoubleProposalTest` |
 | `rollbackFloor` | And the restart floor | No double proposal or vote; a crafted surround vote is signed (L-1 as documented) | TLC (doubles); scenarios `restartAfterRollbackStillRefusesTest`, `surroundVoteTest` |
 | `rollbackAnchorExempt` | And the WORM anchor as it was before BUG-11 | **A surround vote ([F-2](#f-2-the-anchor-exempted-what-a-rollback-authorized-fixed))** | TLC found it; scenario `loadedDutyPassesTheMarksTest` |
-| `rollbackAnchor` | And the WORM anchor | Safe | TLC, both properties; scenarios `rollbackIsDetectedTest`, `loadedDutyIsRefusedTest` |
+| `rollbackAnchor`, `anchorInductive`, `anchorAnyPair` | And the WORM anchor | Safe, for any two slashable duties and logs of any length | [Induction](#the-anchor-by-induction), both properties; TLC (one command per log); scenarios `rollbackIsDetectedTest`, `loadedDutyIsRefusedTest` |
 
 Removing an exemption only removes steps from the model. So a property that holds with an
 exemption holds without it.
+
+### The anchor, by induction
+
+With the anchor, no two slashable duties `a` and `b` both get a quorum. Say `a` had one first:
+
+1. Two honest keyholders at least gave a partial of `a`. Each had raised its anchor record to
+   `a`'s marks before it, and a record's marks only rise.
+2. One log never authorizes both (`decide`). So the partial that completes `b`'s quorum comes after
+   a rollback of every node that lost `a`.
+3. At that rollback every node read the anchor again. The second-highest of each mark is at least
+   `a`'s, whatever the Byzantine record says.
+4. Past those marks a node signs only a block of a later slot, or an attestation with a later
+   target and a source not below. No such duty is slashable with `a`.
+
+The invariant is that argument (`inductive`): the log holds no slashable pair; a record covers
+what its keyholder signed; and a signed duty is in the log, or the marks every honest node read
+cover it. The length of a log appears nowhere, nor do clocks, floors or stopped nodes. It is
+checked twice:
+
+- **`anchorInductive`** is the model itself, `step` unchanged, from any state with the invariant
+  and a log of up to 6 commands. The scope has 6 duties and a command that authorizes nothing new
+  leaves the state as it was, so 6 commands give every log there is, of any length.
+- **`anchorAnyPair`** has no bound: any two slashable duties, their slots and epochs any integers
+  from 0, among any other duties, which raise a record to any marks. The log is reduced to whether
+  it holds `a` and `b`. What is left out only refuses more.
+
+The proof is not empty. With BUG-11 (`anchorInductiveExempt`) the step breaks the invariant. So it
+does in `anchorAnyPair` with any of these changed: a node that signs without looking at the marks,
+or at the source mark; one that writes no record; one that does not read the anchor after a rollback;
+a log that authorizes both; two faulty nodes.
+
+It covers four nodes with one faulty, as the anchor's rules do (`anchor::rules::FAULTY`), and an
+anchor that answers: the degraded mode is not modeled ([anchor.md](anchor.md)).
 
 ## Findings
 
@@ -212,12 +250,81 @@ State as of 2026-11-25, on the test host (12 cores, 64 GB). `run.sh kani` runs a
 | TLC `rollbackNoFloor` | Found, unguided, a double vote (13 steps) and a surround vote (15 steps, 9 M distinct states) |
 | TLC `faultModel`, both properties | Hold: 36.6 M distinct states, the whole graph (depth 30); 2 h 28 min for double signatures, 1 h 59 min for surround votes |
 | TLC `rollbackFloor`, double signatures | Hold: 1.008 G distinct states, the whole graph (depth 47); 2 d 13 h |
+| Apalache `anchorAnyPair` (2026-12-25) | Inductive, 11 s: no bound on slots, epochs, duties or commands |
+| Apalache `anchorInductive`, logs of 6 commands (2026-12-25) | Inductive, 3 min 33 s |
+| Apalache `anchorInductiveExempt` (BUG-11's code) | A step that breaks the invariant, 1 min |
 | TLC `rollbackAnchor` before BUG-11's fix, one command per log | A surround vote (24 states, 52.6 M distinct states, 9 h): [F-2](#f-2-the-anchor-exempted-what-a-rollback-authorized-fixed) |
-| TLC `rollbackAnchor`, both properties, one command per log | Hold: 128.6 M distinct states, the whole graph (depth 38); 1 d 4 h. TLC's estimate of a fingerprint collision: 0.4 % from the actual fingerprints |
+| TLC `rollbackAnchor`, both properties, one command per log | Hold: 128.6 M distinct states, the whole graph (depth 38); 1 d 4 h. TLC's estimate of a fingerprint collision: 0.4 % from the actual fingerprints. The induction has replaced this run in `run.sh` |
 
 The proofs came with two changes to `src/slashing.rs` that a node does not see: the rules moved
 into `slashing::rules` behind `History`, and `Protection::verify`'s attestation-order check is
 the separate `attestation_disorder`.
+
+## leanXMSS leaves (research, `pq`)
+
+A leanXMSS key signs once at each leaf. Openings of two different `(message, randomizer)` pairs
+at one leaf by a quorum let anyone forge, so here a double signature is worse than a slashing.
+
+The safety of a signature reduces to one statement about one node: **a node opens at most one pair
+per leaf, for ever** (`oncePerNode`). Any two quorums of a key shape the code allows (3 of 4, 5 of
+7) have an honest keyholder in common while at most f are faulty (`quorumsMeetTest`, every pair of
+quorums), so two pairs of a leaf never both have a quorum. So the model
+(`formal/quint/leaves.qnt`) needs no other nodes and no consensus: it is of the keyholder's side
+against an arbitrary environment.
+
+| Part of the system | In the model |
+| ------------------ | ------------ |
+| Consensus, its rollbacks | Any message may have any leaf in the node's state at any time. This covers every log and every rollback, acknowledged ones too. |
+| Coordinators, the other keyholders | A session may give any randomizer, stop anywhere, and run beside other sessions of its leaf. |
+| The record of openings | Durable; a restart may find any older copy of it. In `diskBack` the copy is put back under the running process too. |
+| The anchor's leaf marks | A node's records are a chain: a write takes the next place if it is free. A record raises the mark by a reserve; a stop in good order lowers it to the highest leaf asked for. |
+| A write whose outcome is lost | It may land later, after a restart too, or never. |
+| A clone | Two processes of one node at once, each with its own storage (`clones`). |
+| The anchor's binding of a leaf | Off for `oncePerNode`, which must hold without it. Alone, without marks, for `oncePerLeaf` (`bound`). |
+
+| Configuration | Expected | TLC, every reachable state (2026-12-25) |
+| ------------- | -------- | --- |
+| `oneNode`: 4 leaves, reserve 1 | `oncePerNode`; a restart passes over at most the reserve | Hold: 227,032 distinct states, 4 s |
+| `oneNodeReserve2`: 5 leaves, reserve 2 | The same | Hold: 2.86 M, 46 s |
+| `clones`: 4 leaves | The same | Hold: 4.34 M, 58 s |
+| `diskBack`: 3 leaves | The same | Hold: 39,770, 1 s |
+| `bound`: two nodes whose states have nothing in common (f + 1 faulty) | `oncePerLeaf`: no two nodes open different pairs at a leaf | Holds: 709 |
+| `unbound`: the same without the binding | Fails: what the binding is for | A violation |
+| `noMarks` | Fails: a node put back opens a leaf again | A violation |
+| `closeForgets`: a stop in good order lowers the mark to the one at its start | Fails | A violation |
+| `diskBackBefore`: the code before F-3's fix | Fails | A violation |
+
+The Kani proofs run the code (`formal/kani/leaves.rs`, `formal/kani/xmss.rs`):
+
+| Proof | Claim | Result |
+| ----- | ----- | ------ |
+| L-1 `l1_a_leaf_is_given_once` | The replicated counter never gives a leaf that it gave or passed over, and only leaves of the key. For every counter and every operation (an inductive step), so for any number of them. | Proved, under 1 s. With `skip_to` able to go back it fails. |
+| L-2 `l2_only_a_valid_counter_is_read` | No stored bytes give a counter past the key's leaves. | Proved, under 1 s |
+| X-1 `x1_no_codeword_covers_another` | Of two different codewords (`xmss::codeword`, every pair of digests) neither is at or above the other in every digit: one signature never gives another. | Proved, 7 min |
+
+Not covered: the security of Keccak-256 and of the threshold scheme (a proof on paper, not a
+model); that `src/pq/xmss.rs` is the reference's leanXMSS (the reference's vector checks it); the
+code of the keeper itself (`anchor::keeper`), which the model describes and the unit tests check:
+its marks are in a `BTreeMap`, which Kani cannot follow. The model's scope is small (up to 5
+leaves, 2 messages, 2 randomizers, 2 processes), as the slashing model's is.
+
+### F-3: a second session past the process's own memory (fixed)
+
+A keyholder process remembers the leaves it opened, for the case that its storage is put back while
+it runs. `commit` checked that memory, and `finish`, which opens the leaf, did not. TLC's trace
+(`diskBackBefore`, 7 steps):
+
+1. Two sessions of one leaf begin: both pass `commit`, since nothing is opened yet.
+2. The first opens the leaf. Its record of openings is written.
+3. The storage is put back: the leaf is free in the record.
+4. The second session finishes with another randomizer. The record allows it: a second opening.
+
+`a_keyholder_whose_record_is_put_back_opens_no_second_randomizer` (`tests/unit/pq/signing.rs`)
+did this to the code. **The fix.** `finish` checks the memory too: a leaf this process opened is
+given again only as the record still has it.
+
+What limited it: the storage must change under a running process between two sessions at most 30
+seconds apart, and the anchor's binding, which every keyholder needs, refuses the second randomizer.
 
 ## Running
 
@@ -229,6 +336,8 @@ the separate `attestation_disorder`.
 ./formal/run.sh kani k1_authorized_duties_are_never_slashable
 ./formal/run.sh quint                                    # every configuration, both invariants
 ./formal/run.sh quint rollbackFloor
+./formal/run.sh quint induction                          # the anchor's proof, about 5 minutes
+./formal/run.sh quint leaves                             # the leaf model, about 3 minutes
 ```
 
 `cargo kani` builds the library with Kani's own nightly (installed once under `FORMAL_HOME`); the

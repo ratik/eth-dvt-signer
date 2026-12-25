@@ -432,6 +432,31 @@ fn a_keyholder_opens_one_randomizer_at_a_leaf() {
     });
 }
 
+/// The storage is put back under a running keyholder while a second session of the leaf is open:
+/// its record of openings is free again, and this process still knows what it opened (the trace
+/// of `formal/quint/leaves.qnt`, `diskBackBefore`).
+#[test]
+fn a_keyholder_whose_record_is_put_back_opens_no_second_randomizer() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut cluster = Cluster::new(&context).await;
+        let leaf = cluster.assign(MESSAGE);
+        let now = SystemTime::UNIX_EPOCH;
+        let mut sessions = Vec::new();
+        for id in [1, 2] {
+            let commitments = cluster.commitments(id, MESSAGE, &[0, 1, 2]).await;
+            sessions.push(cluster.reveals(id, &commitments).await);
+        }
+        let [first, second] = sessions.try_into().unwrap();
+        let opened = cluster.answer(0, 1, Step::Open { reveals: first }, now);
+        assert!(matches!(opened.await, Answer::Opened { .. }));
+
+        let keyholder = cluster.holders[0].keyholders.get_mut(&cluster.config.id);
+        keyholder.unwrap().put_back(leaf).await;
+        let refused = cluster.answer(0, 2, Step::Open { reveals: second }, now);
+        assert_eq!(refused.await, Answer::Refused(Refusal::Used));
+    });
+}
+
 #[test]
 fn the_messages_survive_the_wire() {
     let steps = [

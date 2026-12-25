@@ -130,7 +130,7 @@ name = "pq"
 path = "tests/pq.rs"
 required-features = ["pq"]
 
-# `cfg(kani)`: the Kani proofs of the slashing rules (formal/kani, docs/formal.md).
+# `cfg(kani)`: the Kani proofs of the slashing rules and of leanXMSS leaves (formal/kani, docs/formal.md).
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
