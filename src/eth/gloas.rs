@@ -256,8 +256,13 @@ pub struct BuilderExitRequest {
     pub pubkey: [u8; 48],
 }
 
-fn roots<T: tree_hash::TreeHash>(items: &[T]) -> Vec<Root> {
+pub(super) fn roots<T: tree_hash::TreeHash>(items: &[T]) -> Vec<Root> {
     items.iter().map(|item| item.tree_hash_root().0).collect()
+}
+
+/// A fork's `ExecutionRequests`, which an envelope commits to by their root.
+pub trait Requests {
+    fn root(&self) -> Root;
 }
 
 /// `ExecutionRequests` (Gloas: a progressive container of progressive lists).
@@ -271,8 +276,8 @@ pub struct ExecutionRequests {
     pub builder_exits: Vec<BuilderExitRequest>,
 }
 
-impl ExecutionRequests {
-    pub fn root(&self) -> Root {
+impl Requests for ExecutionRequests {
+    fn root(&self) -> Root {
         progressive::container_root(&[
             progressive::list_root(&roots(&self.deposits)),
             progressive::list_root(&roots(&self.withdrawals)),
@@ -326,12 +331,13 @@ pub struct ExecutionPayload {
     pub slot_number: u64,
 }
 
-/// `ExecutionPayloadEnvelope` (Gloas: a progressive container of 5 fields).
+/// `ExecutionPayloadEnvelope` (Gloas: a progressive container of 5 fields). A later fork's
+/// differs in its execution requests only (`eth::izar`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExecutionPayloadEnvelope {
+pub struct ExecutionPayloadEnvelope<R = ExecutionRequests> {
     pub payload: ExecutionPayload,
-    pub execution_requests: ExecutionRequests,
+    pub execution_requests: R,
     #[serde(with = "serde_utils::quoted_u64")]
     pub builder_index: u64,
     #[serde(with = "hex_bytes")]
@@ -345,7 +351,7 @@ pub struct ExecutionPayloadEnvelope {
 #[error("extra_data has {0} bytes, more than {MAX_EXTRA_DATA_BYTES}")]
 pub struct ExtraDataTooLong(pub usize);
 
-impl ExecutionPayloadEnvelope {
+impl<R: Requests> ExecutionPayloadEnvelope<R> {
     /// The envelope's summary: what consensus carries and every node signs.
     pub fn summary(&self) -> Result<EnvelopeSummary, ExtraDataTooLong> {
         let payload = &self.payload;
@@ -461,4 +467,4 @@ impl EnvelopeSummary {
 
 #[cfg(test)]
 #[path = "../../tests/unit/eth/gloas.rs"]
-mod tests;
+pub(super) mod tests;

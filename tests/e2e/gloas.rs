@@ -668,7 +668,7 @@ fn gl_5_an_envelope_through_a_node_behind_its_block() {
 /// proposer preferences, which the registration policy binds as it binds a BLS key's.
 #[cfg(feature = "pq")]
 #[test]
-fn gl_6_a_leanxmss_validator_signs_ptc_votes_and_preferences_under_the_policy() {
+fn gl_6_a_leanxmss_validator_signs_the_gloas_duties_under_the_policy() {
     let (network, _) = start(None);
     let (key, public) = crate::pq::install(&network, "approved.pq-gloas", 4);
     crate::eth2::activate_everywhere(&network, 0, &key);
@@ -690,6 +690,24 @@ fn gl_6_a_leanxmss_validator_signs_ptc_votes_and_preferences_under_the_policy() 
         2,
         &key,
         &other,
+        412,
+        "registration",
+        "fee_recipient",
+    );
+    // The envelope of a self-built payload, after its block only.
+    let slot = GLOAS_SLOT + 200;
+    let block = gloas_block(slot, 1);
+    let built = envelope(slot, &block_root(&block), A, vec!["0x02f8".into()]);
+    let no_block = "envelope_without_own_block";
+    refused(&network, 1, &key, &built, 412, "refusal", no_block);
+    signed(1, &block);
+    signed(2, &built);
+    let other_payee = envelope(slot, &block_root(&block), B, vec![]);
+    refused(
+        &network,
+        3,
+        &key,
+        &other_payee,
         412,
         "registration",
         "fee_recipient",

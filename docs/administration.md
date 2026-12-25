@@ -397,7 +397,7 @@ What `draft` takes per operation (`--request` takes JSON or `@file`):
 | `import-history` | `--interchange FILE`, and optionally `--validator KEY` (repeatable), instead of `--request` |
 | `sign-exit` | `--validator`, `--epoch`, `--validator-index`; optionally `--fork-version`, `--genesis-validators-root` (default: the nodes' network, `GET /eth/network`) |
 | `sign-deposit` | `--validator`, `--withdrawal-credentials`, `--amount` (gwei); optionally `--genesis-fork-version` (default: the nodes' network) |
-| `pq-start` | `--request` with `ceremony_id`, `participants` (identities), `dealer` (one of them), `log_leaves` (18 for a real key), `withdrawal_credentials`; `vrf_depth` for tests only |
+| `pq-start` | `--request` with `ceremony_id`, `participants` (identities), `dealer` (one of them), `log_leaves` (18 for a real key), `withdrawal_credentials`; `vrf_depth` for tests only (the VRF tree then has the first 2^depth slots) |
 | `pq-sign` | `--request` with `ceremony_id`, `signing_root` |
 | `pq-skip` | `--request` with `ceremony_id`, `leaf` (the first leaf to give) |
 | `pq-register` | `--request` with `ceremony_id`, `chain_id` (a number), `validator_pubkey` (the BLS key, 48 bytes) |

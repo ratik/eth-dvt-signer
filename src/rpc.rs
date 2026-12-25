@@ -466,7 +466,7 @@ pub fn router(
             "/pq/signature/{ceremony_id}/{signing_root}",
             get(pq_signature),
         )
-        .route("/pq/vrf/{ceremony_id}/{slot}", get(pq_vrf));
+        .route("/pq/vrf/{validator}/{slot}", get(pq_vrf));
     #[cfg(feature = "dev-api")]
     let router = router
         .route("/sign", coordinates(post(sign)))
@@ -2397,19 +2397,52 @@ async fn pq_signature(
     }
 }
 
-/// `GET /pq/vrf/{ceremony_id}/{slot}`: the VRF proof for `slot` of the validator of the ceremony,
-/// the RANDAO reveal of its block at that slot: the slot's secret, then its path to the VRF
-/// root. This node makes it from its own copy of the seed: no other node takes part.
+/// `GET /pq/vrf/{validator}/{slot}`: the VRF proof for `slot` of the validator, the RANDAO reveal
+/// of its block at that slot: the slot's secret, then its path to the VRF root. The validator is
+/// its ceremony's id or, once activated, its 48-byte key, the name a validator client has. This
+/// node makes the proof from its own copy of the seed: no other node takes part. As a BLS RANDAO
+/// reveal, it is given no further ahead than the time horizon (`eth::horizon`).
 #[cfg(feature = "pq")]
 async fn pq_vrf(
     State(api): State<Api>,
-    Path((ceremony_id, slot)): Path<(String, u64)>,
+    Path((validator, slot)): Path<(String, u64)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let id = parse_id(ceremony_id)?;
+    // A ceremony id is shorter than a key.
+    let id = if let Some(key) = crate::import::unhex_array::<48>(&validator) {
+        let mut validators = api
+            .client
+            .validators()
+            .await
+            .map_err(unavailable)?
+            .into_iter();
+        validators
+            .find(|entry| entry.key == key && entry.activation.is_some())
+            .map(|entry| entry.ceremony)
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("no active validator {validator}"),
+                )
+            })?
+    } else {
+        parse_id(validator)?
+    };
     let Some(signer) = &api.options.pq else {
         let why = "no leanXMSS on this node".into();
         return Err((StatusCode::SERVICE_UNAVAILABLE, why));
     };
+    if !crate::hooks::no_horizon() {
+        use crate::eth::duty::{DutyKind, SLOTS_PER_EPOCH};
+        let epoch = slot / SLOTS_PER_EPOCH;
+        let now = crate::clock::now_or_refuse(SystemTime::now());
+        api.options
+            .horizon
+            .authorized(DutyKind::RandaoReveal, epoch, now, Horizon::ADMISSION)
+            .map_err(|beyond| match beyond {
+                Beyond::NotConfigured => (StatusCode::SERVICE_UNAVAILABLE, beyond.to_string()),
+                _ => (StatusCode::PRECONDITION_FAILED, beyond.to_string()),
+            })?;
+    }
     let Some(proof) = signer.vrf_proof(id.clone(), slot).await else {
         let why = format!("no VRF proof for slot {slot} of {id} on this node");
         return Err((StatusCode::NOT_FOUND, why));

@@ -50,6 +50,18 @@ fn a_proof_is_of_its_slot_and_its_secret() {
     assert_ne!(Tree::build(&[8; 32], 8, 3, 2).root(), root);
 }
 
+/// A test's small tree gives a root and proofs of the validator's depth.
+#[test]
+fn a_smaller_tree_is_the_start_of_a_whole_one() {
+    let tree = Tree::build(&SEED, 8, 3, 2);
+    let root = tree.validator_root();
+    let proof = tree.validator_proof(&SEED, 100).unwrap();
+    assert_eq!(proof.len(), 1 + DEPTH as usize);
+    assert!(verify(&root, 100, &proof));
+    assert!(!verify(&root, 100 + 256, &proof));
+    assert!(tree.validator_proof(&SEED, 256).is_none());
+}
+
 /// A measurement, not a check: the validator's whole tree.
 /// `cargo test --release --features pq --lib the_whole_tree_at_full_size -- --ignored --nocapture`
 #[test]

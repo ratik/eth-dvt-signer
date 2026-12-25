@@ -334,7 +334,7 @@ fn a_keyholder_refuses_a_seed_of_another_vrf_root() {
         let mut cpk = Vec::new();
         let (threshold, leaves) = (config.threshold, config.log_leaves);
         let dealt = threshold::deal(&mut rng, 4, threshold, leaves, &mut cpk).unwrap();
-        let root = vrf::Tree::build(&[1; 32], u32::from(config.vrf_depth), 0, 1).root();
+        let root = vrf::Tree::build(&[1; 32], u32::from(config.vrf_depth), 0, 1).validator_root();
         let members = config.participants.iter().zip(&recipients);
         let members = members
             .map(|(identity, key)| Member {
