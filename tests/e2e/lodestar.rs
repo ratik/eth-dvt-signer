@@ -1,6 +1,7 @@
 //! A leanXMSS key of the cluster behind a real validator client: Lodestar's `pq-devnet-5` with
-//! `integration/lodestar/lodestar.patch`, on a devnet of one beacon node that forks into Izar
-//! (Lodestar's post-quantum fork) at epoch 1. Needs Docker, Python 3 and about 15 minutes:
+//! `integration/lodestar/lodestar.patch`, through `mpc-gateway`, on a devnet of one beacon node
+//! that forks into Izar (Lodestar's post-quantum fork) at epoch 1. Needs Docker, Python 3 and
+//! about 17 minutes:
 //!
 //! ```sh
 //! integration/lodestar/run.sh tools DIR
@@ -22,6 +23,7 @@ use std::{
 
 const CEREMONY: &str = "approved.lodestar";
 const BEACON: &str = "127.0.0.1:9596";
+const GATEWAY: &str = "127.0.0.1:9100";
 /// The validator's index: the last one of the genesis.
 const VALIDATOR: &str = "63";
 /// Its balance in gwei, 8 times a local validator's: it proposes about every ninth block.
@@ -50,6 +52,38 @@ impl Drop for Devnet {
         if std::env::var_os("LODESTAR_KEEP").is_none() {
             run(&["down"]);
         }
+    }
+}
+
+/// `mpc-gateway` in front of the nodes: Lodestar signs and gets its VRF proofs through it.
+struct Gateway(std::process::Child);
+
+impl Gateway {
+    fn start(nodes: &[String], network: &[String]) -> Self {
+        let gateway = Command::new(env!("CARGO_BIN_EXE_mpc-gateway"))
+            .args(["--listen", GATEWAY, "--allow-unattested"])
+            .args(["--nodes", &nodes.join(",")])
+            .args(network)
+            .spawn();
+        let gateway = Self(gateway.unwrap());
+        let start = Instant::now();
+        let up = || {
+            let address = GATEWAY.parse().unwrap();
+            http::request(address, "GET", "/upcheck", None, Duration::from_secs(5))
+                .is_ok_and(|(status, _)| status == 200)
+        };
+        while !up() {
+            assert!(start.elapsed() < Duration::from_secs(60), "no gateway");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        gateway
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -116,7 +150,7 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         FORKS,
     ];
     let args = args.map(str::to_string).to_vec();
-    let network = TestNetwork::start_with_args(NODES, args, |_| Vec::new());
+    let network = TestNetwork::start_with_args(NODES, args.clone(), |_| Vec::new());
     network.wait_for_ready(&network.all());
     let (key, _) = install(&network, CEREMONY, 10);
     let status = network.get(0, &format!("/pq/status/{CEREMONY}")).1;
@@ -135,13 +169,11 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     // The preferences and envelopes of its proposals pay the policy's recipient.
     set_policy(&network, 0, policy(&[A]), &network.all());
 
+    let url = |node| format!("http://{}", network.http_addr(node));
+    let nodes: Vec<_> = network.all().into_iter().map(url).collect();
+    let _gateway = Gateway::start(&nodes, &args);
     let _devnet = Devnet;
-    run(&[
-        "up",
-        &dir,
-        &format!("http://{}", network.http_addr(0)),
-        &key,
-    ]);
+    run(&["up", &dir, &format!("http://{GATEWAY}"), &key]);
     // The rewards of an epoch are known two epochs later. The client finds the validator's new
     // key after the fork, so epoch 1 may be missed.
     let start = Instant::now();

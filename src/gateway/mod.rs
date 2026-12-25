@@ -18,6 +18,8 @@ pub mod log;
 pub mod metrics;
 pub mod nodes;
 pub mod route;
+#[cfg(feature = "pq")]
+mod vrf;
 
 use crate::{
     attestation::{
@@ -94,6 +96,10 @@ pub struct Gateway {
     pub(crate) metrics: Metrics,
     log: RequestLog,
     next_id: AtomicU64,
+    /// The VRF root of each leanXMSS validator, once two nodes agreed on it (`vrf`).
+    #[cfg(feature = "pq")]
+    vrf_roots:
+        Mutex<std::collections::HashMap<crate::eth::duty::ValidatorKey, crate::pq::vrf::Node>>,
 }
 
 impl Gateway {
@@ -134,6 +140,8 @@ impl Gateway {
             metrics: Metrics::default(),
             log: RequestLog::open(config.request_log.as_deref(), config.requests.as_deref())?,
             next_id: AtomicU64::new(0),
+            #[cfg(feature = "pq")]
+            vrf_roots: Mutex::default(),
         }))
     }
 
@@ -228,10 +236,13 @@ impl Gateway {
 
     /// The validator client's API.
     pub fn router(self: &Arc<Self>) -> Router {
-        Router::new()
+        let router = Router::new()
             .route("/api/v1/eth2/sign/{identifier}", post(sign))
             .route("/api/v1/eth2/publicKeys", get(public_keys))
-            .route("/upcheck", get(upcheck))
+            .route("/upcheck", get(upcheck));
+        #[cfg(feature = "pq")]
+        let router = router.route("/pq/vrf/{key}/{slot}", get(vrf_proof));
+        router
             .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
             .with_state(self.clone())
     }
@@ -333,10 +344,38 @@ async fn sign(
 }
 
 async fn public_keys(State(gateway): State<Arc<Gateway>>, headers: HeaderMap) -> Response {
+    let path = "/api/v1/eth2/publicKeys";
+    logged_get(&gateway, &headers, path, gateway.forward(path)).await
+}
+
+/// `GET /pq/vrf/{key}/{slot}` (research, `pq`): the validator's RANDAO reveal, checked (`vrf`).
+#[cfg(feature = "pq")]
+async fn vrf_proof(
+    State(gateway): State<Arc<Gateway>>,
+    Path((key, slot)): Path<(String, u64)>,
+    headers: HeaderMap,
+) -> Response {
+    let path = format!("/pq/vrf/{key}/{slot}");
+    let key = crate::import::unhex_array(&key).filter(crate::pq::state::is_validator_key);
+    let Some(key) = key else {
+        return response(route::own(
+            StatusCode::BAD_REQUEST,
+            "not a leanXMSS validator key: 48 bytes of hex, the first eight zero",
+        ));
+    };
+    logged_get(&gateway, &headers, &path, gateway.vrf_proof(key, slot)).await
+}
+
+/// Answers a `GET` with what `asked` gives, and logs it.
+async fn logged_get(
+    gateway: &Gateway,
+    headers: &HeaderMap,
+    path: &str,
+    asked: impl Future<Output = (Answer, Vec<log::Attempt>)>,
+) -> Response {
     let id = gateway.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     let (ts, began) = (now_unix(), Instant::now());
-    let path = "/api/v1/eth2/publicKeys";
-    let (answer, attempts) = gateway.forward(path).await;
+    let (answer, attempts) = asked.await;
     gateway.log.write(
         &Entry {
             id,
