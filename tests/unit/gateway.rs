@@ -104,6 +104,17 @@ async fn fake(behaviour: Behaviour, network: NetworkJson) -> Fake {
                 }
             }),
         );
+    #[cfg(feature = "pq")]
+    let router = {
+        let counter = requests.clone();
+        router.route(
+            "/pq/vrf/{key}/{slot}",
+            get(move |AxumPath((_, slot)): AxumPath<(String, u64)>| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async move { vrf_answer(behaviour, slot) }
+            }),
+        )
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -119,7 +130,8 @@ async fn start(fakes: &[&Fake], hedge_after: Duration) -> Arc<Gateway> {
         allow_unattested: true,
         network: Network::MAINNET,
         hedge_after,
-        node_timeout: Duration::from_secs(5),
+        // A debug build makes a leanXMSS signature in seconds, more on a busy machine.
+        node_timeout: Duration::from_secs(30),
         request_deadline: Duration::from_secs(10),
         attest_every: Duration::from_secs(60),
         request_log: None,
@@ -519,5 +531,86 @@ fn a_wrong_lean_xmss_signature_is_not_passed_on() {
         assert!(signed_by(&answer, &key));
         assert_eq!(attempts.len(), 2);
         assert!(attempts[0].invalid_signature);
+    });
+}
+
+/// A fake node's VRF proof for `slot`: of the seed `07..07`, or of another one.
+#[cfg(feature = "pq")]
+fn vrf_answer(behaviour: Behaviour, slot: u64) -> Response {
+    use crate::pq::vrf::Tree;
+    let seed = match behaviour {
+        Behaviour::Status(status) => return StatusCode::from_u16(status).unwrap().into_response(),
+        Behaviour::WrongSignature => [8; 32],
+        _ => [7; 32],
+    };
+    let proof = Tree::build(&seed, 6, 6, 1).validator_proof(&seed, slot);
+    let proof: Vec<String> = proof.unwrap().iter().map(hex::encode).collect();
+    axum::Json(json!({"slot": slot, "proof": proof})).into_response()
+}
+
+/// Whether the answer is the proof of the seed `07..07` for `slot`.
+#[cfg(feature = "pq")]
+fn right_proof(answer: &Answer, slot: u64) -> bool {
+    use crate::pq::vrf::{Node, Tree, verify};
+    let body: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+    let nodes = body["proof"].as_array().cloned().unwrap_or_default();
+    let proof: Vec<Node> = nodes
+        .iter()
+        .map(|node| crate::import::unhex_array(node.as_str().unwrap()).unwrap())
+        .collect();
+    let root = Tree::build(&[7; 32], 6, 6, 1).validator_root();
+    answer.status == 200 && verify(&root, slot, &proof)
+}
+
+/// A wrong VRF proof is not passed on, whichever node answers first: two nodes agree on the
+/// validator's root, and afterwards one right proof is enough.
+#[cfg(feature = "pq")]
+#[test]
+fn a_wrong_vrf_proof_is_not_passed_on() {
+    run(async {
+        let network = Network::MAINNET.to_json();
+        let (wrong, first, second) = (
+            fake(Behaviour::WrongSignature, network.clone()).await,
+            fake(Behaviour::Sign(0), network.clone()).await,
+            fake(Behaviour::Sign(0), network).await,
+        );
+        let key = [[0; 8].as_slice(), &[9; 40]].concat().try_into().unwrap();
+        let gateway = start(&[&wrong, &first, &second], Duration::from_secs(1)).await;
+        for slot in 0..4 {
+            let (answer, _) = gateway.vrf_proof(key, slot).await;
+            assert!(right_proof(&answer, slot), "slot {slot}");
+        }
+
+        // With the root known, a wrong proof is refused though no other node contradicts it.
+        let alone = start(&[&wrong], Duration::from_secs(1)).await;
+        let root = *gateway.vrf_roots.lock().unwrap().get(&key).unwrap();
+        alone.vrf_roots.lock().unwrap().insert(key, root);
+        let (answer, attempts) = alone.vrf_proof(key, 3).await;
+        assert_eq!(answer.status, 503);
+        assert!(attempts[0].error.is_some());
+    });
+}
+
+/// Nodes that are down or do not have the key do not stop a proof, and if none has it, their
+/// answer is returned.
+#[cfg(feature = "pq")]
+#[test]
+fn a_vrf_proof_past_failed_nodes() {
+    run(async {
+        let network = Network::MAINNET.to_json();
+        let (busy, unknown, right) = (
+            fake(Behaviour::Status(503), network.clone()).await,
+            fake(Behaviour::Status(404), network.clone()).await,
+            fake(Behaviour::Sign(0), network).await,
+        );
+        let key = [[0; 8].as_slice(), &[9; 40]].concat().try_into().unwrap();
+        let gateway = start(&[&busy, &unknown, &right], Duration::from_secs(1)).await;
+        let (answer, attempts) = gateway.vrf_proof(key, 5).await;
+        assert!(right_proof(&answer, 5));
+        assert_eq!(attempts.len(), 3);
+        // Nobody confirmed it, so its root is not kept.
+        assert!(gateway.vrf_roots.lock().unwrap().is_empty());
+        let gateway = start(&[&unknown], Duration::from_secs(1)).await;
+        assert_eq!(gateway.vrf_proof(key, 5).await.0.status, 404);
     });
 }

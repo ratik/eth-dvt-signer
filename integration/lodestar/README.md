@@ -11,14 +11,15 @@ LODESTAR_DIR=DIR cargo test --release --features test-hooks,pq --test e2e lodest
 ```
 
 The test (`tests/e2e/lodestar.rs`, about 17 minutes) makes the key by a dealer ceremony of four
-nodes, puts it into the genesis, activates it and starts the devnet. It passes when:
+nodes, puts it into the genesis, activates it and starts the devnet, with `mpc-gateway` between
+Lodestar and the nodes. It passes when:
 
 - the chain pays the validator for its attestation of epoch 3: a block included the vote, with a
   proof of its signature;
 - the chain has blocks of the validator, and the block after each builds on its payload: the VRF
   proof, the block and the envelope were all valid.
  `LODESTAR_KEEP=1` leaves the containers (`pql-bn`, `pql-local`, `pql-signer`) running
-after the test; `run.sh down` removes them. Port 9596 must be free.
+after the test; `run.sh down` removes them. Ports 9000, 9100 and 9596 must be free.
 
 - `lodestar.patch`: what Lodestar needs, on `df260d7`. Stock Lodestar signs with local leanXMSS
   keys only. With the patch a remote signer signs from Izar on and gives the VRF proof of a

@@ -67,6 +67,17 @@ else the last 502, 503 or 504 answer it got. Otherwise it answers itself:
 The other endpoints:
 - `GET /api/v1/eth2/publicKeys` goes to the usable nodes in order, without hedging. The first
   answer that is not 502, 503 or 504 is returned (otherwise 503, `no MPC node answered`).
+- `GET /pq/vrf/{key}/{slot}` (research, a gateway built with `pq`): the RANDAO reveal of a leanXMSS
+  validator's block, a VRF proof that each node makes alone. `key` is the validator's 48-byte key.
+  - Every usable node is asked at once: the block waits for the answer, and a proof is a read.
+  - **The proof is checked**, because a wrong one loses the block. Every right proof leads to the
+    validator's VRF root, which never changes. The gateway takes the root that two nodes' proofs
+    lead to and keeps it until it restarts; from then on one proof that leads to it is enough. A
+    node whose proof leads elsewhere goes last for 60 s.
+  - If only one node gives a proof and the root is not known yet, the proof is passed on
+    unchecked, with a warning in the log: without it the block is lost anyway.
+  - If no node gives one, the answer is a node's own (`404` for an unknown key, `412` for a slot
+    too far ahead), or `503`.
 - `GET /upcheck` answers 200 while at least one node is usable, and 503 otherwise.
 - A request body may be at most 32 MiB, the node's own limit (`rpc::MAX_SIGN_REQUEST_BYTES`).
 

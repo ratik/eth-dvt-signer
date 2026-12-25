@@ -188,7 +188,7 @@ is a validator key of its own, beside the BLS keys:
 - **RANDAO reveal.** `GET /pq/vrf/{validator}/{slot}`, a VRF proof that a node makes alone. The
   validator is its 48-byte key, once activated, or its ceremony's id. As a BLS reveal, a proof
   is given at most 2 epochs ahead of the node's clock (`412`).
-- **Gateway.** `mpc-gateway` checks such a signature only when built with `pq`
+- **Gateway.** `mpc-gateway` checks such a signature, and passes on a VRF proof, only when built with `pq`
   ([gateway.md](gateway.md)).
 - **Forks.** A devnet's `--eth-fork-schedule` may go on after Gloas with `heze` and `izar`
   (Lodestar's name for the post-quantum fork). `BLOCK_V2`, `PAYLOAD_ATTESTATION_MESSAGE` and

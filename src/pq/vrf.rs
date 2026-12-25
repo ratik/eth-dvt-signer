@@ -212,9 +212,12 @@ impl Tree {
 
 /// `is_valid_vrf_proof` against `root`, for a tree as deep as the proof's branch.
 pub fn verify(root: &Node, slot: u64, proof: &[Node]) -> bool {
-    let Some((secret, branch)) = proof.split_first() else {
-        return false;
-    };
+    root_of(slot, proof).as_ref() == Some(root)
+}
+
+/// The root that `proof` leads to from the leaf of `slot`. `None` for an empty proof.
+pub fn root_of(slot: u64, proof: &[Node]) -> Option<Node> {
+    let (secret, branch) = proof.split_first()?;
     let mut value = leaf(secret, slot);
     for (height, sibling) in branch.iter().enumerate() {
         value = if slot >> height & 1 == 1 {
@@ -223,7 +226,7 @@ pub fn verify(root: &Node, slot: u64, proof: &[Node]) -> bool {
             parent(&value, sibling)
         };
     }
-    value == *root
+    Some(value)
 }
 
 #[cfg(test)]

@@ -316,10 +316,10 @@ curl -s -X POST -H 'Content-Type: application/json' -d '["63"]' \
 node /pq/status/approved.first | field leaves_remaining
 ```
 
-**Blocks do not work through the gateway yet:** it does not pass on `/pq/vrf`, the validator's
-RANDAO reveal, so Lodestar logs `No VRF proof from the remote signer: 404` at the validator's turn to
-propose. `AGGREGATE_AND_PROOF_V2 is not signed by a remote signer` is expected too: the Web3Signer
-API has no type for the new aggregate, and the other validators aggregate.
+At its turn it proposes too, about once in two epochs with these 64 validators: `Published beacon
+block`, then `Published execution payload envelope`. `AGGREGATE_AND_PROOF_V2 is not signed by a
+remote signer` is expected: the Web3Signer API has no type for the new aggregate, and the other
+validators aggregate.
 
 ## 8. Stop, restart, clean up
 
