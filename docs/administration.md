@@ -176,7 +176,8 @@ approvals) is refused in new blocks and still applied from finalized history.
 
 Only in a build with the research feature `pq`, which no deployment enables; the design is in
 [research/pq-validator-signatures.md](research/pq-validator-signatures.md). A leanXMSS key needs
-the WORM anchor on every node ([anchor.md](anchor.md#leanxmss-leaves-research-pq)).
+the WORM anchor on every node ([anchor.md](anchor.md#leanxmss-leaves-research-pq)). Every command in
+order, on SEV-SNP: [pq-quickstart.md](pq-quickstart.md).
 
 1. `mpc-admin draft pq-start`, signed and submitted. The dealer makes the key and seals a share
    to each keyholder. With `--pq-dealer-policy` (an attestation policy file, as `mpc-admin attest

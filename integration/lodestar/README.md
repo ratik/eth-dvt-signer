@@ -27,6 +27,9 @@ after the test; `run.sh down` removes them. Port 9596 must be free.
 - `patch.py`: the same changes for the compiled files of the image, which has no compiler.
 - `config.yaml.in`, `genesis.json.in`: the network.
 
+The same network against sealed nodes on SEV-SNP, by hand:
+[docs/pq-quickstart.md](../../docs/pq-quickstart.md).
+
 Not covered: an aggregator's header, which the Web3Signer API has no type for, so the validator
 does not aggregate; a VRF tree of the full depth (the ceremony's has 2^10 slots, filled up with
 zero nodes); a real execution client. The genesis generator is of a later specification than this

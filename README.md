@@ -213,6 +213,7 @@ What each test covers: [docs/internals.md](docs/internals.md#tests).
 | [audit.md](docs/audit.md) | Known limits, findings and their tests |
 | [security-review.md](docs/security-review.md) | Security review |
 | [rfp-compliance.md](docs/rfp-compliance.md) | The RFP's requirements, one by one, with their evidence |
+| [pq-quickstart.md](docs/pq-quickstart.md) | Step by step: a leanXMSS validator on SEV-SNP behind Lodestar (research) |
 | [load-test.md](docs/load-test.md) | Load tests: key setup, and the leanXMSS load (research) |
 | [research/pq-validator-signatures.md](docs/research/pq-validator-signatures.md) | Threshold leanXMSS validator keys (research, cargo feature `pq`) |
 
