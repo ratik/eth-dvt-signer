@@ -4,7 +4,8 @@
 #   run.sh kani [HARNESS]   the Kani proofs (formal/kani), all or one
 #   run.sh quint [MODULE]   the Quint models (formal/quint): their scenarios, then TLC on every
 #                           property that must hold; all configurations, one, or one model's
-#                           (`slashing`, days; `leaves`, minutes)
+#                           (`slashing`, days; `leaves`, minutes); `induction`: the proofs by
+#                           induction only, minutes
 #
 #   FORMAL_HOME  work directory on the host (default: ~/eth-mpc-formal): cargo, rustup, target, logs
 #   KANI_JOBS    proofs at once (default 1); KANI_MEMORY  the Kani container's memory (default 16g);
@@ -68,12 +69,30 @@ quint() {
 		log "quint test --main=quorums"
 		"${run[@]}" quint test --main=quorums /spec/leaves.qnt
 	fi
+	# By induction (Apalache): the first state has the invariant, and one step from any state that
+	# has it, reachable or not, keeps it. So it holds after any number of steps. The `Exempt` one
+	# is the code before BUG-11's fix: its step must break the invariant.
+	local apalache=("quint verify --init=first --step=once --max-steps=0 --invariant=inductive"
+		"quint verify --init=from --step=once --max-steps=1 --invariant=kept")
+	for module in anchorAnyPair anchorInductive anchorInductiveExempt; do
+		[ $# -gt 0 ] && [ "$1" != "$module" ] && [ "$1" != induction ] && [ "$1" != slashing ] && continue
+		local query out="$FORMAL_HOME/quint/$module.log"
+		for query in "${apalache[@]}"; do
+			log "$query --main=$module"
+			"${run[@]}" sh -c "mkdir -p work/$module && cd work/$module && cp /spec/slashing.qnt . &&
+				$query --main=$module slashing.qnt" >"$out" 2>&1 || true
+			grep -E '^\[(ok|violation)' "$out" || { tail -20 "$out" >&2; return 1; }
+			case "$module:$query" in
+			*Exempt:*from*) grep -q '^\[violation' "$out" || return 1 ;;
+			*) grep -q '^\[ok' "$out" || return 1 ;;
+			esac
+		done
+	done
 	# Exhaustive (TLC): every reachable state of the configuration, for the properties that must
 	# hold there (docs/formal.md), in one search (`safety` is both). `!`: a configuration without
 	# one of the rules, whose property must fail: the rule is what holds it.
 	local check spec invariant fails status
 	for check in slashing:faultModel:safety slashing:rollbackFloor:noDoubleSignature \
-		slashing:rollbackAnchor:safety \
 		leaves:oneNode:nodeSafety leaves:oneNodeReserve2:nodeSafety leaves:clones:nodeSafety \
 		leaves:diskBack:nodeSafety leaves:bound:oncePerLeaf \
 		leaves:diskBackBefore:!oncePerNode leaves:unbound:!oncePerLeaf \
@@ -106,7 +125,7 @@ kani | quint)
 	"$cmd" "$@"
 	;;
 *)
-	sed -n '2,11p' "$0" >&2
+	sed -n '2,12p' "$0" >&2
 	exit 2
 	;;
 esac

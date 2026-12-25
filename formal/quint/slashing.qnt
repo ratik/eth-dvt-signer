@@ -17,19 +17,7 @@
 // - The anchor's records are the marks an honest keyholder wrote before each partial. At start a
 //   node takes, for each mark, the second-highest value across nodes; the Byzantine record is
 //   chosen at each read, as low or as high as it can be.
-module slashing {
-  const BYZANTINE: Set[str]
-  const WHOLE_ROLLBACK: bool
-  const RESTART_FLOOR: bool
-  const ANCHOR: bool
-  // The restart floor exempts the duties a keyholder loaded at start (the code before the fix of
-  // BUG-10); the anchor exempts them (before the fix of BUG-11).
-  const FLOOR_EXEMPTS_LOADED: bool
-  const ANCHOR_EXEMPTS_LOADED: bool
-  const MAX_LOG: int
-
-  pure val NODES = Set("n1", "n2", "n3", "n4")
-  pure val QUORUM = 3
+module duties {
   pure val NONE = -1
 
   type Duty = { block: bool, slot: int, source: int, target: int, data: int }
@@ -37,22 +25,10 @@ module slashing {
 
   pure val NO_MARKS: Marks = { slot: NONE, source: NONE, target: NONE }
 
-  val HONEST = NODES.exclude(BYZANTINE)
-
   pure def block(slot: int, data: int): Duty =
     { block: true, slot: slot, source: NONE, target: NONE, data: data }
   pure def attestation(source: int, target: int, data: int): Duty =
     { block: false, slot: NONE, source: source, target: target, data: data }
-
-  // The duties clients may send (a small scope, chosen so that every kind of conflict occurs):
-  // two blocks of slot 1, two attestations of target 1 (a double vote), and an attestation
-  // (1, 1) that (0, 2) surrounds. Every slot and epoch is at most MAX_TIME.
-  pure val MAX_TIME = 2
-  pure val DUTIES: Set[Duty] = Set(
-    block(1, 0), block(1, 1),
-    attestation(0, 1, 0), attestation(0, 1, 1),
-    attestation(1, 1, 0), attestation(0, 2, 0),
-  )
 
   // The slot a duty belongs to: a block's slot, an attestation's target.
   pure def time(d: Duty): int = if (d.block) d.slot else d.target
@@ -70,11 +46,6 @@ module slashing {
 
   pure def slashable(a: Duty, b: Duty): bool = double(a, b) or surround(a, b)
 
-  // The replicated rules: an exact repeat stays authorized, a slashable duty is refused, any
-  // other is authorized (Kani K-1 and K-2 show the code decides exactly this).
-  pure def decide(auth: Set[Duty], d: Duty): Set[Duty] =
-    if (auth.contains(d) or auth.exists(a => slashable(a, d))) auth else auth.union(Set(d))
-
   pure def raise(m: Marks, d: Duty): Marks =
     if (d.block) { ...m, slot: if (d.slot > m.slot) d.slot else m.slot }
     else {
@@ -88,6 +59,48 @@ module slashing {
     v.keys().fold(NONE, (acc, i) =>
       if (v.keys().exists(j => j != i and v.get(j) >= v.get(i)) and v.get(i) > acc) v.get(i)
       else acc)
+
+  // Whether marks are at or above a duty's.
+  pure def covers(m: Marks, d: Duty): bool =
+    if (d.block) m.slot >= d.slot else m.source >= d.source and m.target >= d.target
+
+  // `keeper::anchored_refusal`: a new duty past the marks a node read from the anchor.
+  pure def past(m: Marks, d: Duty): bool =
+    if (d.block) d.slot > m.slot else d.target > m.target and d.source >= m.source
+}
+
+module slashing {
+  import duties.*
+  export duties.*
+
+  const BYZANTINE: Set[str]
+  const WHOLE_ROLLBACK: bool
+  const RESTART_FLOOR: bool
+  const ANCHOR: bool
+  // The restart floor exempts the duties a keyholder loaded at start (the code before the fix of
+  // BUG-10); the anchor exempts them (before the fix of BUG-11).
+  const FLOOR_EXEMPTS_LOADED: bool
+  const ANCHOR_EXEMPTS_LOADED: bool
+  const MAX_LOG: int
+
+  pure val NODES = Set("n1", "n2", "n3", "n4")
+  pure val QUORUM = 3
+  val HONEST = NODES.exclude(BYZANTINE)
+
+  // The duties clients may send (a small scope, chosen so that every kind of conflict occurs):
+  // two blocks of slot 1, two attestations of target 1 (a double vote), and an attestation
+  // (1, 1) that (0, 2) surrounds. Every slot and epoch is at most MAX_TIME.
+  pure val MAX_TIME = 2
+  pure val DUTIES: Set[Duty] = Set(
+    block(1, 0), block(1, 1),
+    attestation(0, 1, 0), attestation(0, 1, 1),
+    attestation(1, 1, 0), attestation(0, 2, 0),
+  )
+
+  // The replicated rules: an exact repeat stays authorized, a slashable duty is refused, any
+  // other is authorized (Kani K-1 and K-2 show the code decides exactly this).
+  pure def decide(auth: Set[Duty], d: Duty): Set[Duty] =
+    if (auth.contains(d) or auth.exists(a => slashable(a, d))) auth else auth.union(Set(d))
 
   var authAt: List[Set[Duty]]
   var height: str -> int
@@ -140,8 +153,7 @@ module slashing {
   def anchorAllows(i: str, d: Duty): bool = {
     val m = anchored.get(i)
     not(ANCHOR) or (ANCHOR_EXEMPTS_LOADED and loaded.get(i).contains(d)) or (
-      if (d.block) d.slot > m.slot
-      else d.target > m.target and d.source >= m.source
+      past(m, d)
     )
   }
 
@@ -269,12 +281,55 @@ module slashing {
       .then(decideDuty(outer)).then(apply("n2"))
       .then(restart("n2", 1, HIGH_MARKS)).then(tick("n2"))
 
+  // The inductive invariant of the anchor (docs/formal.md): with it, safety holds after any number
+  // of steps, from one step out of any state that has it. Nothing here is about the length of a
+  // log, clocks, floors or stopped nodes.
+  val log = authAt[authAt.length() - 1]
+
+  // A log authorizes no slashable pair, and a node's state is a part of it.
+  val logSound = and {
+    log.forall(a => log.forall(b => not(slashable(a, b)))),
+    authAt.indices().forall(k => authAt[k].subseteq(log)),
+    NODES.forall(i => height.get(i) >= 0 and height.get(i) < authAt.length()),
+  }
+  // A keyholder's record covers what it signed.
+  val recorded = partials.forall(p => covers(records.get(p._1), p._2))
+  // A signed duty is in the log, or a rollback lost it and every keyholder read the anchor since.
+  val remembered = DUTIES.forall(d => signed(d) implies
+    (log.contains(d) or HONEST.forall(i => covers(anchored.get(i), d))))
+
   // No two slashable duties both have a quorum of partials.
   val noDoubleSignature = DUTIES.forall(a => DUTIES.forall(b =>
     double(a, b) implies not(signed(a) and signed(b))))
   val noSurroundSignature = DUTIES.forall(a => DUTIES.forall(b =>
     surround(a, b) implies not(signed(a) and signed(b))))
   val safety = noDoubleSignature and noSurroundSignature
+  val inductive = logSound and recorded and remembered and safety
+
+  // Any state at all, reachable or not, with a log the rules decided: MAX_LOG commands or fewer.
+  pure val TIMES = NONE.to(MAX_TIME)
+  pure val ALL_MARKS = tuples(TIMES, TIMES, TIMES).map(t => { slot: t._1, source: t._2, target: t._3 })
+  action anyInductive = {
+    nondet commands = 1.to(MAX_LOG).setOfMaps(DUTIES).oneOf()
+    nondet decided = 0.to(MAX_LOG).oneOf()
+    nondet heights = NODES.setOfMaps(0.to(MAX_LOG)).oneOf()
+    nondet clocks = NODES.setOfMaps(0.to(MAX_TIME)).oneOf()
+    nondet floors = NODES.setOfMaps(TIMES).oneOf()
+    nondet loads = NODES.setOfMaps(DUTIES.powerset()).oneOf()
+    nondet recs = NODES.setOfMaps(ALL_MARKS).oneOf()
+    nondet recHeights = NODES.setOfMaps(0.to(MAX_LOG)).oneOf()
+    nondet recStates = NODES.setOfMaps(DUTIES.powerset()).oneOf()
+    nondet marks = NODES.setOfMaps(ALL_MARKS).oneOf()
+    nondet halts = NODES.setOfMaps(Bool).oneOf()
+    nondet given = tuples(HONEST, DUTIES).powerset().oneOf()
+    all {
+      authAt' = 1.to(MAX_LOG).fold([Set()], (acc, k) =>
+        if (k <= decided) acc.append(decide(acc[acc.length() - 1], commands.get(k))) else acc),
+      height' = heights, clock' = clocks, floor' = floors, loaded' = loads, records' = recs,
+      recordHeight' = recHeights, recordState' = recStates, anchored' = marks, halted' = halts,
+      partials' = given,
+    }
+  }
 }
 
 // Every configuration but the `...Exempt` ones is the code as it is. Removing an exemption only
@@ -365,8 +420,8 @@ module rollbackFloor {
 }
 
 // L-1 with the restart floor and the WORM anchor: no slashable pair.
-// One command per log: with two, the state space grows 2.3 times per level past depth 18 (beyond
-// reach). Every L-1 pair still occurs: one duty signed, the log rolled back, the other decided.
+// Proved by induction for logs of any length (`anchorInductive`, `anchorAnyPair`). TLC once
+// checked every reachable state with one command per log, which is what this configuration has.
 module rollbackAnchor {
   import slashing(
     BYZANTINE = Set("n4"), WHOLE_ROLLBACK = true, RESTART_FLOOR = true, ANCHOR = true,
@@ -389,6 +444,184 @@ module rollbackAnchor {
   // BUG-11's trace: the anchored marks refuse the loaded surrounding vote.
   run loadedDutyIsRefusedTest =
     loadedPastTheMarks.expect(not(anchorAllows("n2", outer)))
+}
+
+// The invariant of the anchor is inductive: one step from any state that has it (Apalache). So
+// `rollbackAnchor` is safe after any number of steps, not only in the states TLC reached.
+module anchorInductive {
+  import slashing(
+    BYZANTINE = Set("n4"), WHOLE_ROLLBACK = true, RESTART_FLOOR = true, ANCHOR = true,
+    FLOOR_EXEMPTS_LOADED = false, ANCHOR_EXEMPTS_LOADED = false, MAX_LOG = 6,
+  ).*
+
+  var stepped: bool
+  action first = all { init, stepped' = false }
+  action from = all { anyInductive, stepped' = false }
+  action once = all { inductive, step, stepped' = true }
+  val kept = stepped implies inductive
+}
+
+// The same with BUG-11: the step that signs a loaded duty breaks the invariant.
+module anchorInductiveExempt {
+  import slashing(
+    BYZANTINE = Set("n4"), WHOLE_ROLLBACK = true, RESTART_FLOOR = true, ANCHOR = true,
+    FLOOR_EXEMPTS_LOADED = false, ANCHOR_EXEMPTS_LOADED = true, MAX_LOG = 6,
+  ).*
+
+  var stepped: bool
+  action first = all { init, stepped' = false }
+  action from = all { anyInductive, stepped' = false }
+  action once = all { inductive, step, stepped' = true }
+  val kept = stepped implies inductive
+}
+
+// The same argument for any two slashable duties, of any slots and epochs, among any number of
+// other duties and of commands: no bound at all, so TLC cannot check it and Apalache does, over
+// the integers. What `slashing` has and this leaves out only refuses more (clocks, floors, stopped
+// nodes) or is covered by an arbitrary choice:
+// - the log is whether it holds `a` and `b`; a node may sign what the log holds, applied or not;
+// - a keyholder that signs another duty raises its marks by any duty's;
+// - at each read the Byzantine record is any marks, others for each node.
+module anchorAnyPair {
+  import duties.*
+
+  pure val HONEST = Set("n1", "n2", "n3")
+  pure val PAIR = Set("a", "b")
+
+  var duty: str -> Duty
+  // Which of the two the current log holds.
+  var log: Set[str]
+  var records: str -> Marks
+  var anchored: str -> Marks
+  // Which honest keyholders ever gave a partial of each.
+  var gave: str -> Set[str]
+  var stepped: bool
+
+  // With the Byzantine partial, two honest ones are a quorum.
+  def signed(d: str): bool = gave.get(d).size() >= 2
+
+  val safety = not(signed("a") and signed("b"))
+  val inductive = and {
+    slashable(duty.get("a"), duty.get("b")),
+    log != PAIR,
+    PAIR.forall(d => gave.get(d).forall(i => covers(records.get(i), duty.get(d)))),
+    PAIR.forall(d => signed(d) implies
+      (log.contains(d) or HONEST.forall(i => covers(anchored.get(i), duty.get(d))))),
+    safety,
+  }
+
+  def read(byzantine: Marks): Marks = {
+    val recs = HONEST.union(Set("n4")).mapBy(i => if (i == "n4") byzantine else records.get(i))
+    {
+      slot: secondHighest(recs.keys().mapBy(i => recs.get(i).slot)),
+      source: secondHighest(recs.keys().mapBy(i => recs.get(i).source)),
+      target: secondHighest(recs.keys().mapBy(i => recs.get(i).target)),
+    }
+  }
+
+  // Any two slashable duties. Slots and epochs are at least 0: NONE is below them all.
+  action anyPair = {
+    nondet blocks = PAIR.setOfMaps(Bool).oneOf()
+    nondet slots = PAIR.setOfMaps(Int).oneOf()
+    nondet sources = PAIR.setOfMaps(Int).oneOf()
+    nondet targets = PAIR.setOfMaps(Int).oneOf()
+    nondet data = PAIR.setOfMaps(Int).oneOf()
+    val chosen = PAIR.mapBy(d =>
+      if (blocks.get(d)) block(slots.get(d), data.get(d))
+      else attestation(sources.get(d), targets.get(d), data.get(d)))
+    all {
+      PAIR.forall(d => slots.get(d) >= 0 and sources.get(d) >= 0 and targets.get(d) >= 0),
+      slashable(chosen.get("a"), chosen.get("b")),
+      duty' = chosen,
+      stepped' = false,
+    }
+  }
+
+  action init = all {
+    anyPair,
+    log' = Set(),
+    records' = HONEST.mapBy(_ => NO_MARKS),
+    anchored' = HONEST.mapBy(_ => NO_MARKS),
+    gave' = PAIR.mapBy(_ => Set()),
+  }
+
+  // Any state at all, reachable or not.
+  action from = {
+    nondet held = PAIR.powerset().oneOf()
+    nondet given = PAIR.setOfMaps(HONEST.powerset()).oneOf()
+    nondet recSlot = HONEST.setOfMaps(Int).oneOf()
+    nondet recSource = HONEST.setOfMaps(Int).oneOf()
+    nondet recTarget = HONEST.setOfMaps(Int).oneOf()
+    nondet readSlot = HONEST.setOfMaps(Int).oneOf()
+    nondet readSource = HONEST.setOfMaps(Int).oneOf()
+    nondet readTarget = HONEST.setOfMaps(Int).oneOf()
+    all {
+      anyPair,
+      log' = held,
+      records' = HONEST.mapBy(i =>
+        { slot: recSlot.get(i), source: recSource.get(i), target: recTarget.get(i) }),
+      anchored' = HONEST.mapBy(i =>
+        { slot: readSlot.get(i), source: readSource.get(i), target: readTarget.get(i) }),
+      gave' = given,
+    }
+  }
+
+  // Consensus decides one of the two, never the second of them.
+  action decided(d: str): bool = all {
+    log.subseteq(Set(d)),
+    log' = Set(d), records' = records, anchored' = anchored, gave' = gave,
+  }
+
+  action sign(i: str, d: str): bool = all {
+    log.contains(d),
+    past(anchored.get(i), duty.get(d)),
+    records' = records.set(i, raise(records.get(i), duty.get(d))),
+    gave' = gave.set(d, gave.get(d).union(Set(i))),
+    log' = log, anchored' = anchored,
+  }
+
+  action signOther(i: str, d: Duty): bool = all {
+    records' = records.set(i, raise(records.get(i), d)),
+    log' = log, anchored' = anchored, gave' = gave,
+  }
+
+  action restart(i: str, byzantine: Marks): bool = all {
+    anchored' = anchored.set(i, read(byzantine)),
+    log' = log, records' = records, gave' = gave,
+  }
+
+  // Every node put back: the log keeps any part of what it had.
+  action rollbackAll(kept: Set[str], byzantine: str -> Marks): bool = all {
+    log' = log.intersect(kept),
+    anchored' = HONEST.mapBy(i => read(byzantine.get(i))),
+    records' = records, gave' = gave,
+  }
+
+  action step = {
+    nondet i = HONEST.oneOf()
+    nondet d = PAIR.oneOf()
+    nondet part = PAIR.powerset().oneOf()
+    nondet slots = HONEST.setOfMaps(Int).oneOf()
+    nondet sources = HONEST.setOfMaps(Int).oneOf()
+    nondet targets = HONEST.setOfMaps(Int).oneOf()
+    val byzantine = HONEST.mapBy(j =>
+      { slot: slots.get(j), source: sources.get(j), target: targets.get(j) })
+    val other = if (d == "a") block(slots.get(i), 0) else attestation(sources.get(i), targets.get(i), 0)
+    all {
+      any {
+        decided(d),
+        sign(i, d),
+        signOther(i, other),
+        restart(i, byzantine.get(i)),
+        rollbackAll(part, byzantine),
+      },
+      duty' = duty, stepped' = true,
+    }
+  }
+
+  action first = init
+  action once = all { inductive, step }
+  val kept = stepped implies inductive
 }
 
 // BUG-11, the code before its fix: a duty loaded at start passed the anchored marks. TLC found

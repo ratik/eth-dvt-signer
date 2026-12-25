@@ -5,7 +5,7 @@ Two layers, checked by machine:
 | Layer | What | Tool | Where |
 | ----- | ---- | ---- | ----- |
 | The rules | The replicated slashing rules in `src/slashing.rs` decide exactly the specification: no two authorized duties are slashable, nothing is refused that the specification allows | [Kani](https://github.com/model-checking/kani) (bounded model checking of the Rust code itself) | `formal/kani/slashing.rs` |
-| The protocol | The network signs no slashable pair: consensus, the atomic record and authorization, the keyholders' signing gate, crashes, rollbacks of one node or of every node, the restart floor, the WORM anchor | [Quint](https://quint-lang.org), checked exhaustively by TLC | `formal/quint/slashing.qnt` |
+| The protocol | The network signs no slashable pair: consensus, the atomic record and authorization, the keyholders' signing gate, crashes, rollbacks of one node or of every node, the restart floor, the WORM anchor | [Quint](https://quint-lang.org), checked exhaustively by TLC, and by induction with Apalache | `formal/quint/slashing.qnt` |
 
 The Quint model's rules are the specification the Kani proofs check the code against. So the two
 layers meet at one definition: `decide` in the model, `slashing::rules` in the code.
@@ -96,16 +96,18 @@ The model (`formal/quint/slashing.qnt`) has 4 nodes, one of them Byzantine, and 
 
 The scope: blocks of slot 1 (two different ones), attestations `(0, 1)` (two different ones),
 `(1, 1)` and `(0, 2)`, which surrounds `(1, 1)`; slots and epochs 0 to 2; at most 2 decided
-commands between rollbacks (1 in `rollbackAnchor`: with 2, TLC's state space still grew 2.3 times
-per level at depth 18, beyond reach). Every kind of slashable pair occurs in it; with one command
+commands between rollbacks (1 in `rollbackAnchor`, whose proof is not by search:
+[below](#the-anchor-by-induction)). Every kind of slashable pair occurs in it; with one command
 per log, a pair is one duty signed before a rollback and the other decided after it, which is L-1.
 
-Two kinds of check:
+Three kinds of check:
 
 - **Scenarios** (`quint test`): a fixed sequence of steps that shows a violation the model
   admits, or that a stricter configuration refuses it.
 - **Exhaustive** (`quint verify --backend=tlc`): every reachable state of the configuration, for
   the properties that must hold there.
+- **By induction** (`quint verify`, Apalache): the first state has an invariant, and one step from
+  any state that has it, reachable or not, keeps it. It then holds after any number of steps.
 
 | Configuration | Faults | Expected | Checked by |
 | ------------- | ------ | -------- | ---------- |
@@ -114,10 +116,43 @@ Two kinds of check:
 | `rollbackFloorExempt` | And the restart floor as it was before BUG-10 | **A double proposal ([F-1](#f-1-the-restart-floor-exempted-what-a-rollback-authorized-fixed))** | Scenario `restartAfterRollbackSignsADoubleProposalTest` |
 | `rollbackFloor` | And the restart floor | No double proposal or vote; a crafted surround vote is signed (L-1 as documented) | TLC (doubles); scenarios `restartAfterRollbackStillRefusesTest`, `surroundVoteTest` |
 | `rollbackAnchorExempt` | And the WORM anchor as it was before BUG-11 | **A surround vote ([F-2](#f-2-the-anchor-exempted-what-a-rollback-authorized-fixed))** | TLC found it; scenario `loadedDutyPassesTheMarksTest` |
-| `rollbackAnchor` | And the WORM anchor | Safe | TLC, both properties; scenarios `rollbackIsDetectedTest`, `loadedDutyIsRefusedTest` |
+| `rollbackAnchor`, `anchorInductive`, `anchorAnyPair` | And the WORM anchor | Safe, for any two slashable duties and logs of any length | [Induction](#the-anchor-by-induction), both properties; TLC (one command per log); scenarios `rollbackIsDetectedTest`, `loadedDutyIsRefusedTest` |
 
 Removing an exemption only removes steps from the model. So a property that holds with an
 exemption holds without it.
+
+### The anchor, by induction
+
+With the anchor, no two slashable duties `a` and `b` both get a quorum. Say `a` had one first:
+
+1. Two honest keyholders at least gave a partial of `a`. Each had raised its anchor record to
+   `a`'s marks before it, and a record's marks only rise.
+2. One log never authorizes both (`decide`). So the partial that completes `b`'s quorum comes after
+   a rollback of every node that lost `a`.
+3. At that rollback every node read the anchor again. The second-highest of each mark is at least
+   `a`'s, whatever the Byzantine record says.
+4. Past those marks a node signs only a block of a later slot, or an attestation with a later
+   target and a source not below. No such duty is slashable with `a`.
+
+The invariant is that argument (`inductive`): the log holds no slashable pair; a record covers
+what its keyholder signed; and a signed duty is in the log, or the marks every honest node read
+cover it. The length of a log appears nowhere, nor do clocks, floors or stopped nodes. It is
+checked twice:
+
+- **`anchorInductive`** is the model itself, `step` unchanged, from any state with the invariant
+  and a log of up to 6 commands. The scope has 6 duties and a command that authorizes nothing new
+  leaves the state as it was, so 6 commands give every log there is, of any length.
+- **`anchorAnyPair`** has no bound: any two slashable duties, their slots and epochs any integers
+  from 0, among any other duties, which raise a record to any marks. The log is reduced to whether
+  it holds `a` and `b`. What is left out only refuses more.
+
+The proof is not empty. With BUG-11 (`anchorInductiveExempt`) the step breaks the invariant. So it
+does in `anchorAnyPair` with any of these changed: a node that signs without looking at the marks,
+or at the source mark; one that writes no record; one that does not read the anchor after a rollback;
+a log that authorizes both; two faulty nodes.
+
+It covers four nodes with one faulty, as the anchor's rules do (`anchor::rules::FAULTY`), and an
+anchor that answers: the degraded mode is not modeled ([anchor.md](anchor.md)).
 
 ## Findings
 
@@ -215,8 +250,11 @@ State as of 2026-11-25, on the test host (12 cores, 64 GB). `run.sh kani` runs a
 | TLC `rollbackNoFloor` | Found, unguided, a double vote (13 steps) and a surround vote (15 steps, 9 M distinct states) |
 | TLC `faultModel`, both properties | Hold: 36.6 M distinct states, the whole graph (depth 30); 2 h 28 min for double signatures, 1 h 59 min for surround votes |
 | TLC `rollbackFloor`, double signatures | Hold: 1.008 G distinct states, the whole graph (depth 47); 2 d 13 h |
+| Apalache `anchorAnyPair` (2026-12-25) | Inductive, 11 s: no bound on slots, epochs, duties or commands |
+| Apalache `anchorInductive`, logs of 6 commands (2026-12-25) | Inductive, 3 min 33 s |
+| Apalache `anchorInductiveExempt` (BUG-11's code) | A step that breaks the invariant, 1 min |
 | TLC `rollbackAnchor` before BUG-11's fix, one command per log | A surround vote (24 states, 52.6 M distinct states, 9 h): [F-2](#f-2-the-anchor-exempted-what-a-rollback-authorized-fixed) |
-| TLC `rollbackAnchor`, both properties, one command per log | Hold: 128.6 M distinct states, the whole graph (depth 38); 1 d 4 h. TLC's estimate of a fingerprint collision: 0.4 % from the actual fingerprints |
+| TLC `rollbackAnchor`, both properties, one command per log | Hold: 128.6 M distinct states, the whole graph (depth 38); 1 d 4 h. TLC's estimate of a fingerprint collision: 0.4 % from the actual fingerprints. The induction has replaced this run in `run.sh` |
 
 The proofs came with two changes to `src/slashing.rs` that a node does not see: the rules moved
 into `slashing::rules` behind `History`, and `Protection::verify`'s attestation-order check is
@@ -298,6 +336,7 @@ seconds apart, and the anchor's binding, which every keyholder needs, refuses th
 ./formal/run.sh kani k1_authorized_duties_are_never_slashable
 ./formal/run.sh quint                                    # every configuration, both invariants
 ./formal/run.sh quint rollbackFloor
+./formal/run.sh quint induction                          # the anchor's proof, about 5 minutes
 ./formal/run.sh quint leaves                             # the leaf model, about 3 minutes
 ```
 
