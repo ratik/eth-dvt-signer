@@ -59,7 +59,8 @@ pub struct NetworkArgs {
     pub eth_genesis_validators_root: Option<String>,
 
     /// Another network's fork schedule: `phase0=0x<version>@0,altair=0x<version>@<epoch>,...`,
-    /// every fork it has scheduled, in order (`phase0` to `gloas`).
+    /// every fork it has scheduled, in order (`phase0` to `gloas`;
+    /// with `pq`, `heze` and `izar` too).
     #[arg(long, requires = "eth_genesis_time")]
     pub eth_fork_schedule: Option<String>,
 
@@ -120,10 +121,16 @@ pub enum ForkName {
     Electra,
     Fulu,
     Gloas,
+    /// Between Gloas and the post-quantum fork; signs nothing of its own.
+    #[cfg(feature = "pq")]
+    Heze,
+    /// The post-quantum fork, as Lodestar's `pq-devnet-5` names it (research).
+    #[cfg(feature = "pq")]
+    Izar,
 }
 
 impl ForkName {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: &[Self] = &[
         Self::Phase0,
         Self::Altair,
         Self::Bellatrix,
@@ -132,6 +139,10 @@ impl ForkName {
         Self::Electra,
         Self::Fulu,
         Self::Gloas,
+        #[cfg(feature = "pq")]
+        Self::Heze,
+        #[cfg(feature = "pq")]
+        Self::Izar,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -144,11 +155,15 @@ impl ForkName {
             Self::Electra => "electra",
             Self::Fulu => "fulu",
             Self::Gloas => "gloas",
+            #[cfg(feature = "pq")]
+            Self::Heze => "heze",
+            #[cfg(feature = "pq")]
+            Self::Izar => "izar",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|fork| fork.name() == name)
+        Self::ALL.iter().copied().find(|fork| fork.name() == name)
     }
 }
 
@@ -324,7 +339,7 @@ impl Network {
                     .split_once('@')
                     .ok_or_else(|| format!("{entry}: name=0x<version>@<epoch>"))?;
                 let name = ForkName::parse(name)
-                    .ok_or_else(|| format!("{name}: unknown fork (phase0 to gloas)"))?;
+                    .ok_or_else(|| format!("{name}: not a fork this build knows"))?;
                 let version = crate::import::unhex(version)
                     .and_then(|bytes| bytes.try_into().ok())
                     .ok_or_else(|| format!("{version}: a fork version is 4 bytes of hex"))?;
@@ -360,7 +375,7 @@ impl Network {
             return Err("the fork schedule starts with phase0 at epoch 0".into());
         }
         for (index, fork) in self.forks.iter().enumerate() {
-            if fork.name != ForkName::ALL[index] {
+            if ForkName::ALL.get(index) != Some(&fork.name) {
                 return Err(format!(
                     "fork {} is out of order: the schedule lists {} in order, none skipped",
                     fork.name.name(),

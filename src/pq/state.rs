@@ -138,14 +138,15 @@ pub fn ceremony_of_round(round: u64) -> Option<u64> {
 
 const VALIDATOR_ROUNDS: u64 = 1 << 63;
 
-/// Whether a leanXMSS validator key signs duties of `kind`: those of the `pq` branch whose
-/// signed object is the one `eth::duty` has (docs/research/pq-validator-signatures.md, §4.5).
+/// Whether a leanXMSS validator key signs duties of `kind`: those of the `pq` branch that
+/// `eth::duty` has the signed object of (docs/research/pq-validator-signatures.md, §4.5).
 pub fn signs(kind: DutyKind) -> bool {
     matches!(
         kind,
         DutyKind::BlockProposal
             | DutyKind::Attestation
             | DutyKind::PayloadAttestation
+            | DutyKind::ExecutionPayloadEnvelope
             | DutyKind::ProposerPreferences
     )
 }

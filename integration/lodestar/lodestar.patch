@@ -1,0 +1,69 @@
+diff --git a/packages/cli/src/util/format.ts b/packages/cli/src/util/format.ts
+index 6f47448..8752b21 100644
+--- a/packages/cli/src/util/format.ts
++++ b/packages/cli/src/util/format.ts
+@@ -51,6 +51,8 @@ export function parseRange(range: string): number[] {
+ export function assertValidPubkeysHex(pubkeysHex: string[]): void {
+   for (const pubkeyHex of pubkeysHex) {
+     const pubkeyBytes = fromHex(pubkeyHex);
++    // The 48-byte form of a leanXMSS key (`toValidatorPubkey`) is no BLS public key
++    if (isValidatePubkeyHex(pubkeyHex) && pubkeyBytes.subarray(0, 8).every((byte) => byte === 0)) continue;
+     PublicKey.fromBytes(pubkeyBytes, true);
+   }
+ }
+diff --git a/packages/validator/src/services/block.ts b/packages/validator/src/services/block.ts
+index efa9081..da6420e 100644
+--- a/packages/validator/src/services/block.ts
++++ b/packages/validator/src/services/block.ts
+@@ -216,7 +216,7 @@ export class BlockProposingService {
+ 
+     const isPostIzar = isForkPostIzar(this.config.getForkName(slot));
+     const randaoReveal = isPostIzar
+-      ? ssz.izar.VRFProof.serialize(this.validatorStore.getVrfProof(pubkey, slot))
++      ? ssz.izar.VRFProof.serialize(await this.validatorStore.getVrfProof(pubkey, slot))
+       : await this.validatorStore.signRandao(pubkey, slot);
+     const graffiti = this.validatorStore.getGraffiti(pubkeyHex);
+     const feeRecipient = this.validatorStore.getFeeRecipient(pubkeyHex);
+diff --git a/packages/validator/src/services/validatorStore.ts b/packages/validator/src/services/validatorStore.ts
+index bbf36aa..34f118b 100644
+--- a/packages/validator/src/services/validatorStore.ts
++++ b/packages/validator/src/services/validatorStore.ts
+@@ -801,9 +801,16 @@ export class ValidatorStore {
+   }
+ 
+   /** The RANDAO reveal from Izar on: the VRF proof of the proposer for `slot` */
+-  getVrfProof(pubkey: BLSPubkeyMaybeHex, slot: Slot): izar.VRFProof {
++  async getVrfProof(pubkey: BLSPubkeyMaybeHex, slot: Slot): Promise<izar.VRFProof> {
+     const pubkeyHex = typeof pubkey === "string" ? pubkey : toPubkeyHex(pubkey);
+     const signer = this.validators.get(pubkeyHex)?.signer;
++    // A remote signer has the VRF seed: `{proof}` is the secret of the slot, then its branch, in hex
++    if (signer?.type === SignerType.Remote) {
++      const res = await fetch(`${signer.url}/pq/vrf/${pubkeyHex}/${slot}`, {signal: AbortSignal.timeout(2000)});
++      if (!res.ok) throw Error(`No VRF proof from the remote signer: ${res.status} ${await res.text()}`);
++      const {proof} = (await res.json()) as {proof: string[]};
++      return proof.map((node) => fromHex(node));
++    }
+     if (signer?.type !== SignerType.LocalXmss) {
+       throw Error(`Validator pubkey ${pubkeyHex} has no VRF tree`);
+     }
+@@ -1247,9 +1254,19 @@ export class ValidatorStore {
+       throw Error(`Validator pubkey ${pubkeyHex} not known`);
+     }
+ 
+-    if (signer.type === SignerType.LocalXmss || isForkPostIzar(this.config.getForkName(signingSlot))) {
++    const isPostIzar = isForkPostIzar(this.config.getForkName(signingSlot));
++    if (signer.type === SignerType.LocalXmss || (isPostIzar && signer.type !== SignerType.Remote)) {
+       return this.getXmssSignature(pubkeyHex, signer, signingRoot, signingSlot, signableMessage.type);
+     }
++    // From Izar on a remote signer signs with its leanXMSS key, and keeps the leaves itself. It has no request type for
++    // the header of an aggregate (`signPqAggregateHeader`).
++    if (
++      isPostIzar &&
++      (!XMSS_SIGNABLE_MESSAGE_TYPES.has(signableMessage.type) ||
++        signableMessage.type === SignableMessageType.AGGREGATE_AND_PROOF_V2)
++    ) {
++      throw Error(`${signableMessage.type} is not signed by a remote signer from Izar on`);
++    }
+ 
+     switch (signer.type) {
+       case SignerType.Local: {

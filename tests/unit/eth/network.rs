@@ -103,8 +103,8 @@ fn fork(previous: u32, current: u32, epoch: u64) -> Fork {
 fn the_pinned_schedules() {
     for network in [Network::MAINNET, Network::HOODI] {
         assert_eq!(network.validate(), Ok(()));
-        // Every fork this build knows but Gloas, which neither schedules yet.
-        assert_eq!(network.forks.len(), ForkName::ALL.len() - 1);
+        // Neither schedules Gloas yet.
+        assert_eq!(network.forks.last().unwrap().name, ForkName::Fulu);
         assert_eq!(network.gloas_epoch(), None);
     }
     let schedule = |network: &Network| {
@@ -490,6 +490,36 @@ fn a_custom_schedule_is_complete() {
         ..Network::MAINNET
     };
     assert!(minimal.validate().is_err());
+}
+
+/// The post-quantum fork of a devnet that starts at it, as Lodestar's `pq-devnet-5` has it: only a
+/// build with `pq` knows it, and a Gloas duty is under its version.
+#[test]
+fn a_devnet_at_the_post_quantum_fork() {
+    let schedule = Network::parse_schedule(
+        "phase0=0x10000038@0,altair=0x20000038@0,bellatrix=0x30000038@0,capella=0x40000038@0,\
+         deneb=0x50000038@0,electra=0x60000038@0,fulu=0x70000038@0,gloas=0x80000038@0,\
+         heze=0x90000038@0,izar=0xa0000038@0",
+    );
+    assert_eq!(schedule.is_ok(), cfg!(feature = "pq"));
+    let Ok(forks) = schedule else { return };
+    let network = Network {
+        forks: Vec::leak(forks),
+        ..gloas_devnet()
+    };
+    assert_eq!(network.validate(), Ok(()));
+    assert_eq!(network.version_at(0), version(0xa000_0038));
+    let izar = fork(0x9000_0038, 0xa000_0038, 0);
+    assert_eq!(
+        network.check(&request(&network, ptc_vote(40), izar)),
+        Ok(())
+    );
+    let gloas = fork(0x7000_0038, 0x8000_0038, 0);
+    assert!(
+        network
+            .check(&request(&network, ptc_vote(40), gloas))
+            .is_err()
+    );
 }
 
 /// A devnet whose Gloas starts at epoch 10.

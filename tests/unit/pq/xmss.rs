@@ -3,8 +3,7 @@
 
 use super::*;
 
-/// The known-answer test of the consensus-specs `pq` branch for `py-lean-pq 0.24.0b1`
-/// (`tests/fixtures/pq/reference.py`): public key, message and signature, one hex line each.
+/// A signature of `py-lean-pq 0.25.0` (`tests/fixtures/pq/reference.py make`): public key, message and signature, one hex line each.
 fn reference() -> (PublicKey, Message, Signature) {
     let mut lines = include_str!("../../fixtures/pq/lean_xmss.hex")
         .lines()

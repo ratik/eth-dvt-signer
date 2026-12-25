@@ -5,6 +5,8 @@ pub mod duty;
 pub mod gloas;
 pub mod horizon;
 pub mod interchange;
+#[cfg(feature = "pq")]
+pub mod izar;
 pub mod network;
 pub mod progressive;
 pub mod registration;

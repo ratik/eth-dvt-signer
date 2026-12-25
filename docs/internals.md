@@ -548,7 +548,7 @@ plus the node index). The plain HTTP API binds to `127.0.0.1` only. The mTLS lis
 | `POST /validators/activate`, `POST /validators/activate/batch`, `GET /admin`, `GET`/`POST /eth/registration-policy` | protected operations ([administration.md](administration.md)) |
 | `POST /keys/import`, `POST /keys/import/batch`, `POST /keys/import/share`, `GET /keys/import/{id}`, `POST /slashing-protection/import`, `GET /slashing-protection/export/{public_key}` | key import and EIP-3076 ([key-import.md](key-import.md)) |
 | `POST /validators/reshare`, `POST /validators/reshare/activate`, `POST /validators/reshare/abort`, `GET /validators/reshare/{id}` | resharing ([resharing.md](resharing.md)) |
-| `POST /pq/start`, `/pq/sign`, `/pq/skip`, `/pq/register`; `GET /pq/status/{id}`, `/pq/signature/{id}/{root}`, `/pq/registration/{id}/{chain_id}/{key}`, `/pq/vrf/{id}/{slot}` | leanXMSS keys (`pq` only; [administration.md](administration.md#leanxmss-keys-research-pq)) |
+| `POST /pq/start`, `/pq/sign`, `/pq/skip`, `/pq/register`; `GET /pq/status/{id}`, `/pq/signature/{id}/{root}`, `/pq/registration/{id}/{chain_id}/{key}`, `/pq/vrf/{id or key}/{slot}` | leanXMSS keys (`pq` only; [administration.md](administration.md#leanxmss-keys-research-pq)) |
 | `GET /consensus`, `POST /consensus/reconfigure`, `POST /consensus/sync` | consensus epochs ([reconfiguration.md](reconfiguration.md)) |
 | `GET /identity`, `GET /attestation` | node keys and attestation ([tee.md](tee.md)) |
 
@@ -719,6 +719,7 @@ storage. It needs the `test-hooks` feature.
 | `admin.rs`, `exits.rs`, `forks.rs`, `horizon.rs`, `registrations.rs`, `gloas.rs` | approvers, exits and deposits, the fork schedule, the time horizon, builder registrations, Gloas ([administration.md](administration.md), [ethereum-signing.md](ethereum-signing.md)) |
 | `floor.rs`, `anchor.rs` | the restart floor; the WORM anchor `an_1` to `an_6`, and with `pq` the leanXMSS leaves `an_7` to `an_9` ([anchor.md](anchor.md#tests)) |
 | `clock.rs` | the trusted clock (`--roughtime`) against fake Roughtime servers |
+| `lodestar.rs` (`--features test-hooks,pq`, ignored: needs Docker) | a leanXMSS key behind Lodestar's validator client on a devnet ([integration/lodestar](../integration/lodestar/README.md)) |
 | `pq.rs` (`--features test-hooks,pq`) | a leanXMSS dealer ceremony started by the approvers; `gloas.rs`' `gl_6` and `gl_7` are leanXMSS duties too |
 | `tee.rs`, `gateway.rs` | TEE-1 to TEE-6 and GW-1 to GW-4, against a fake of Google's attestation, STS and KMS ([tee.md](tee.md#tests), [gateway.md](gateway.md#tests)) |
 | `bench.rs` | the latency benchmarks (ignored by default, [below](#benchmarks)) |

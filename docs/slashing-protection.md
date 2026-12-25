@@ -82,8 +82,8 @@ Before these rules, in this order:
 A builder registration, Gloas proposer preferences or an envelope that the registration policy in
 force refuses is refused before any of these (`registration_policy`). A leanXMSS key (research
 feature `pq`) is refused, also before these, a duty its scheme does not have
-(`not_a_lean_xmss_duty`: it signs block proposals, attestations, PTC votes and proposer
-preferences) and any duty once its leaves are used (`no_leaf_left`); a duty these rules accept
+(`not_a_lean_xmss_duty`: it signs block proposals, attestations, PTC votes, envelopes
+and proposer preferences) and any duty once its leaves are used (`no_leaf_left`); a duty these rules accept
 takes the key's next leaf in the same commit. Every refusal not given a
 status above answers `412`.
 

@@ -176,8 +176,8 @@ is a validator key of its own, beside the BLS keys:
 
 - **Identifier.** Its 48-byte form: eight zero bytes, then the 40-byte key (no compressed G1 key
   starts so). `GET /api/v1/eth2/publicKeys` lists it in this form once it is activated.
-- **Duties.** `BLOCK_V2`, `ATTESTATION`, `PAYLOAD_ATTESTATION_MESSAGE` and
-  `PROPOSER_PREFERENCES` only; any other type is refused (`412`, `not_a_lean_xmss_duty`).
+- **Duties.** `BLOCK_V2`, `ATTESTATION`, `PAYLOAD_ATTESTATION_MESSAGE`,
+  `EXECUTION_PAYLOAD_ENVELOPE` and `PROPOSER_PREFERENCES` only; any other type is refused (`412`, `not_a_lean_xmss_duty`).
 - **Same checks.** Activation, fork schedule, time horizon, registration policy, consensus and
   slashing protection, in one slashing database with the BLS keys.
 - **Leaves.** The block that authorizes a duty also gives its message (the signing root and
@@ -185,9 +185,17 @@ is a validator key of its own, beside the BLS keys:
   (`no_leaf_left`).
 - **Signature.** 2,264 bytes, made by the key's keyholders in a leanXMSS session ([Flow](#flow)).
   If they do not make it in time, or the node has no leanXMSS signing, `503`.
-- **RANDAO reveal.** `GET /pq/vrf/{ceremony_id}/{slot}`, a VRF proof that a node makes alone.
+- **RANDAO reveal.** `GET /pq/vrf/{validator}/{slot}`, a VRF proof that a node makes alone. The
+  validator is its 48-byte key, once activated, or its ceremony's id. As a BLS reveal, a proof
+  is given at most 2 epochs ahead of the node's clock (`412`).
 - **Gateway.** `mpc-gateway` checks such a signature only when built with `pq`
   ([gateway.md](gateway.md)).
+- **Forks.** A devnet's `--eth-fork-schedule` may go on after Gloas with `heze` and `izar`
+  (Lodestar's name for the post-quantum fork). `BLOCK_V2`, `PAYLOAD_ATTESTATION_MESSAGE` and
+  `PROPOSER_PREFERENCES` take the versions `HEZE` and `IZAR`; `EXECUTION_PAYLOAD_ENVELOPE` takes
+  `IZAR`, whose envelope has six more lists of execution requests (`eth::izar`).
+- **Validator client.** None asks a remote signer for these signatures yet. Lodestar's
+  `pq-devnet-5` does with a small patch ([integration/lodestar](../integration/lodestar/README.md)).
 
 ## Request
 
@@ -534,7 +542,7 @@ The three accepted forms of a fork:
 So the duty's own epoch selects the fork, never the clock. Just before a fork, the old fork and
 the new one both give the old version. From the new fork's first slot on, only the new fork
 passes. The node refuses a version that the schedule does not have: another network's, a fork this
-build does not know (such as Heze), or Gloas where the schedule has no epoch for it. A new fork is
+build does not know (such as Heze, unless built with `pq`), or Gloas where the schedule has no epoch for it. A new fork is
 signed for only once a release adds it to the schedule. A devnet's `--eth-fork-schedule` may
 schedule Gloas (`gloas=0x<version>@<epoch>`); the pinned mainnet and Hoodi schedules do not yet
 ([Gloas](#gloas)). For an exit after Deneb, the node refuses any fork other than Lighthouse's
@@ -605,7 +613,7 @@ POST /api/v1/eth2/sign/{key} ──> rpc: parse the identifier and the request (
     4. 3 valid partials ──> recover ──> verify against the validator key ──> 200 {"signature"}
 
   a leanXMSS key (research feature `pq`): steps 1 and 2 as above, and the block also gives the
-  duty the key's next leaf (none left ──> 412 no_leaf_left; not one of its four duty kinds ──>
+  duty the key's next leaf (none left ──> 412 no_leaf_left; not one of its five duty kinds ──>
   412 not_a_lean_xmss_duty); then, instead of 3 and 4:
     3'. a leanXMSS session (src/pq/signing.rs) over the key's keyholders: commit, reveal; the
         first t to commit bind the leaf in the anchor and open it
