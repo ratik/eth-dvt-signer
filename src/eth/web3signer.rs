@@ -23,8 +23,18 @@ use serde_json::Value;
 
 /// Block versions signed from their header (`BLOCK_V2` with `block_header`): every fork from
 /// Bellatrix to Gloas. Phase 0 and Altair blocks come whole and are not supported.
-pub const BLOCK_HEADER_VERSIONS: [&str; 6] =
-    ["BELLATRIX", "CAPELLA", "DENEB", "ELECTRA", "FULU", "GLOAS"];
+pub const BLOCK_HEADER_VERSIONS: &[&str] = &[
+    "BELLATRIX",
+    "CAPELLA",
+    "DENEB",
+    "ELECTRA",
+    "FULU",
+    GLOAS,
+    #[cfg(feature = "pq")]
+    "HEZE",
+    #[cfg(feature = "pq")]
+    "IZAR",
+];
 
 /// `AGGREGATE_AND_PROOF_V2` versions with the phase 0 attestation shape.
 const PHASE0_AGGREGATE_VERSIONS: [&str; 5] = ["PHASE0", "ALTAIR", "BELLATRIX", "CAPELLA", "DENEB"];
@@ -33,6 +43,15 @@ const ELECTRA_AGGREGATE_VERSIONS: [&str; 2] = ["ELECTRA", "FULU"];
 /// The version of the Gloas objects (`{"version": "GLOAS", "data": ...}`) and of a Gloas
 /// `AGGREGATE_AND_PROOF_V2` (Electra's shape, rooted progressively).
 const GLOAS: &str = "GLOAS";
+/// The versions of a PTC vote and of proposer preferences, which the later forks leave as Gloas
+/// has them.
+const GLOAS_VERSIONS: &[&str] = &[
+    GLOAS,
+    #[cfg(feature = "pq")]
+    "HEZE",
+    #[cfg(feature = "pq")]
+    "IZAR",
+];
 
 /// Why a request cannot be signed as sent (HTTP 400).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -220,13 +239,22 @@ fn field<T: DeserializeOwned>(body: &Value, name: &str) -> Result<T, ParseError>
     T::deserialize(value).map_err(|err| ParseError::Invalid(format!("`{name}`: {err}")))
 }
 
-/// A Gloas object (`{"version": "GLOAS", "data": ...}`) of request type `kind`.
-fn gloas<T: DeserializeOwned>(body: &Value, kind: &str, name: &str) -> Result<T, ParseError> {
+/// A Gloas object (`{"version": "GLOAS", "data": ...}`) of request type `kind`, in one of
+/// `versions`.
+fn gloas<T: DeserializeOwned>(
+    body: &Value,
+    kind: &str,
+    name: &str,
+    versions: &[&str],
+) -> Result<T, ParseError> {
     let value = body
         .get(name)
         .ok_or_else(|| ParseError::Invalid(format!("missing `{name}`")))?;
     match value.get("version").and_then(Value::as_str) {
-        Some(version) if version.eq_ignore_ascii_case(GLOAS) => {}
+        Some(version)
+            if versions
+                .iter()
+                .any(|known| version.eq_ignore_ascii_case(known)) => {}
         Some(version) => {
             return Err(ParseError::Unsupported(format!("{kind} version {version}")));
         }
@@ -412,6 +440,7 @@ pub fn parse_request(body: &[u8]) -> Result<Request, ParseError> {
             &body,
             "PAYLOAD_ATTESTATION_MESSAGE",
             "payload_attestation_message",
+            GLOAS_VERSIONS,
         )?),
         // The whole payload, hashed here into the summary consensus carries (`eth::gloas`).
         "EXECUTION_PAYLOAD_ENVELOPE" => {
@@ -419,6 +448,7 @@ pub fn parse_request(body: &[u8]) -> Result<Request, ParseError> {
                 &body,
                 "EXECUTION_PAYLOAD_ENVELOPE",
                 "execution_payload_envelope",
+                &[GLOAS],
             )?;
             Duty::ExecutionPayloadEnvelope(Box::new(
                 envelope
@@ -430,6 +460,7 @@ pub fn parse_request(body: &[u8]) -> Result<Request, ParseError> {
             &body,
             "PROPOSER_PREFERENCES",
             "proposer_preferences",
+            GLOAS_VERSIONS,
         )?),
         "EXECUTION_PAYLOAD_BID" => {
             return Err(ParseError::Unsupported(

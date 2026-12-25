@@ -111,7 +111,7 @@ fn unsupported_requests_are_refused() {
             parse(&value)
         );
     };
-    for version in ["PHASE0", "ALTAIR", "HEZE", "FUTURE"] {
+    for version in ["PHASE0", "ALTAIR", "JOVIAN", "FUTURE"] {
         let mut value = fixture("block_v2_electra.json");
         value["beacon_block"]["version"] = json!(version);
         unsupported(value);
@@ -133,7 +133,7 @@ fn unsupported_requests_are_refused() {
     let mut value = fixture("aggregate_and_proof_phase0.json");
     let data = value["aggregate_and_proof"].take();
     value["type"] = json!("AGGREGATE_AND_PROOF_V2");
-    value["aggregate_and_proof"] = json!({ "version": "HEZE", "data": data });
+    value["aggregate_and_proof"] = json!({ "version": "JOVIAN", "data": data });
     unsupported(value);
 }
 
@@ -459,6 +459,24 @@ fn gloas_requests_parse() {
         parse(&ptc).unwrap().duty.kind(),
         DutyKind::PayloadAttestation
     );
+}
+
+/// Lodestar's `pq-devnet-5` names its post-quantum fork `IZAR`: only a build with `pq` reads it,
+/// and never in an envelope, whose container differs there.
+#[test]
+fn the_post_quantum_fork_is_read_with_pq_only() {
+    let mut block = fixture("block_v2_electra.json");
+    block["beacon_block"]["version"] = json!("IZAR");
+    let mut ptc = gloas_fixture("web3signer_payload_attestation_message.json");
+    ptc["payload_attestation_message"]["version"] = json!("IZAR");
+    let mut preferences = gloas_fixture("web3signer_proposer_preferences.json");
+    preferences["proposer_preferences"]["version"] = json!("IZAR");
+    for request in [&block, &ptc, &preferences] {
+        assert_eq!(parse(request).is_ok(), cfg!(feature = "pq"));
+    }
+    let mut envelope = gloas_fixture("web3signer_execution_payload_envelope.json");
+    envelope["execution_payload_envelope"]["version"] = json!("IZAR");
+    assert!(parse(&envelope).is_err());
 }
 
 /// A Gloas object must be exactly `{"version": "GLOAS", "data": ...}`, its data exactly the

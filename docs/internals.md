@@ -719,6 +719,7 @@ storage. It needs the `test-hooks` feature.
 | `admin.rs`, `exits.rs`, `forks.rs`, `horizon.rs`, `registrations.rs`, `gloas.rs` | approvers, exits and deposits, the fork schedule, the time horizon, builder registrations, Gloas ([administration.md](administration.md), [ethereum-signing.md](ethereum-signing.md)) |
 | `floor.rs`, `anchor.rs` | the restart floor; the WORM anchor `an_1` to `an_6`, and with `pq` the leanXMSS leaves `an_7` to `an_9` ([anchor.md](anchor.md#tests)) |
 | `clock.rs` | the trusted clock (`--roughtime`) against fake Roughtime servers |
+| `lodestar.rs` (`--features test-hooks,pq`, ignored: needs Docker) | a leanXMSS key behind Lodestar's validator client on a devnet ([integration/lodestar](../integration/lodestar/README.md)) |
 | `pq.rs` (`--features test-hooks,pq`) | a leanXMSS dealer ceremony started by the approvers; `gloas.rs`' `gl_6` and `gl_7` are leanXMSS duties too |
 | `tee.rs`, `gateway.rs` | TEE-1 to TEE-6 and GW-1 to GW-4, against a fake of Google's attestation, STS and KMS ([tee.md](tee.md#tests), [gateway.md](gateway.md#tests)) |
 | `bench.rs` | the latency benchmarks (ignored by default, [below](#benchmarks)) |

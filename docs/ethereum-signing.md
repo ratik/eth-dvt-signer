@@ -188,6 +188,11 @@ is a validator key of its own, beside the BLS keys:
 - **RANDAO reveal.** `GET /pq/vrf/{ceremony_id}/{slot}`, a VRF proof that a node makes alone.
 - **Gateway.** `mpc-gateway` checks such a signature only when built with `pq`
   ([gateway.md](gateway.md)).
+- **Forks.** A devnet's `--eth-fork-schedule` may go on after Gloas with `heze` and `izar`
+  (Lodestar's name for the post-quantum fork). `BLOCK_V2`, `PAYLOAD_ATTESTATION_MESSAGE` and
+  `PROPOSER_PREFERENCES` take the versions `HEZE` and `IZAR`.
+- **Validator client.** None asks a remote signer for these signatures yet. Lodestar's
+  `pq-devnet-5` does with a small patch ([integration/lodestar](../integration/lodestar/README.md)).
 
 ## Request
 
@@ -534,7 +539,7 @@ The three accepted forms of a fork:
 So the duty's own epoch selects the fork, never the clock. Just before a fork, the old fork and
 the new one both give the old version. From the new fork's first slot on, only the new fork
 passes. The node refuses a version that the schedule does not have: another network's, a fork this
-build does not know (such as Heze), or Gloas where the schedule has no epoch for it. A new fork is
+build does not know (such as Heze, unless built with `pq`), or Gloas where the schedule has no epoch for it. A new fork is
 signed for only once a release adds it to the schedule. A devnet's `--eth-fork-schedule` may
 schedule Gloas (`gloas=0x<version>@<epoch>`); the pinned mainnet and Hoodi schedules do not yet
 ([Gloas](#gloas)). For an exit after Deneb, the node refuses any fork other than Lighthouse's

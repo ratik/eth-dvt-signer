@@ -1,5 +1,5 @@
-//! leanXMSS as the consensus-specs `pq` branch has it (`py-lean-pq 0.24.0b1`, from 2026-12-15;
-//! until then 18-byte hashes): one XMSS tree of
+//! leanXMSS as leanVM has it from 0.25 (2026-12-17; the consensus-specs `pq` branch still pins
+//! `py-lean-pq 0.24.0b1`, with another context, key order and leaf encoding): one XMSS tree of
 //! height 32 over WOTS+C one-time keys, hashed with Keccak-256 truncated to 20 bytes. The public
 //! side only: hashes, the message digest and its codeword, and verification. See
 //! docs/research/pq-validator-signatures.md, §2.3.
@@ -29,7 +29,7 @@ pub const SIGNATURE_LEN: usize = 4 + N + V * N + HEIGHT * N;
 const _: () = assert!(V == 80 && PUBLIC_KEY_LEN == 40 && SIGNATURE_LEN == 2264);
 
 /// FIPS 205's pure framing of the scheme's context: `0 | len | context`.
-const FRAME: [u8; 20] = *b"\x00\x12leanXMSS:h32w4T160";
+const FRAME: [u8; 20] = *b"\x00\x12leanXMSS:160-v1\0\0\0";
 /// Randomizers a signer tries at most.
 const MAX_TRIALS: u64 = 1 << 32;
 
@@ -118,15 +118,16 @@ pub struct PublicKey {
 }
 
 impl PublicKey {
+    /// `P | root`.
     pub fn to_bytes(&self) -> [u8; PUBLIC_KEY_LEN] {
         let mut out = [0; PUBLIC_KEY_LEN];
-        out[..N].copy_from_slice(&self.root);
-        out[N..].copy_from_slice(&self.param);
+        out[..N].copy_from_slice(&self.param);
+        out[N..].copy_from_slice(&self.root);
         out
     }
 
     pub fn from_bytes(bytes: &[u8; PUBLIC_KEY_LEN]) -> Self {
-        let (root, param) = bytes.split_at(N);
+        let (param, root) = bytes.split_at(N);
         Self {
             root: root.try_into().expect("N bytes"),
             param: param.try_into().expect("N bytes"),
@@ -191,10 +192,10 @@ pub struct Signature {
 }
 
 impl Signature {
-    /// `LE32(leaf) | R | chain values | path`.
+    /// `BE32(leaf) | R | chain values | path`.
     pub fn to_bytes(&self) -> [u8; SIGNATURE_LEN] {
         let mut out = [0; SIGNATURE_LEN];
-        out[..4].copy_from_slice(&self.leaf.to_le_bytes());
+        out[..4].copy_from_slice(&self.leaf.to_be_bytes());
         out[4..4 + N].copy_from_slice(&self.randomizer);
         let (chains, path) = out[4 + N..].split_at_mut(V * N);
         chains.copy_from_slice(self.chains.as_flattened());
@@ -205,7 +206,7 @@ impl Signature {
     pub fn from_bytes(bytes: &[u8; SIGNATURE_LEN]) -> Self {
         let digest = |at: usize| -> Digest { bytes[at..at + N].try_into().expect("N bytes") };
         Self {
-            leaf: u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes")),
+            leaf: u32::from_be_bytes(bytes[..4].try_into().expect("4 bytes")),
             randomizer: digest(4),
             chains: core::array::from_fn(|i| digest(4 + N + i * N)),
             path: core::array::from_fn(|i| digest(4 + N + V * N + i * N)),

@@ -130,6 +130,14 @@ test, and `py-lean-pq 0.24.0b1` accepts a threshold signature of ours. The table
 new values. The measurements of §6.3 were taken with the old ones: `cpk` is now 4,800 B per leaf
 (1.26 GB for 2^18 leaves) and each hash step works on values 11% longer; not measured again.
 
+leanVM 0.25 (2026-12-17, leanVM `17e7af99c`) changed the encoding only: the context string is
+`leanXMSS:160-v1` and three zero bytes, the public key is `P`, then the root, and the leaf index
+of a signature is big endian. The scheme verifies the same in 0.26 (2026-12-20). Lodestar's
+`pq-devnet-5` uses 0.25; the `pq` branch still pins `0.24.0b1`, and so does ethlambda's
+`pq-devnet-5` (leanVM `8b49ee6b7`). `src/pq` follows 0.25 since 2026-12-25: a key or a signature
+of one encoding is not valid in the other. A key made before cannot be used after. The reference
+vector is now one of `py-lean-pq 0.25.0`, which also accepts a threshold signature of ours.
+
 From the code and the specification named in Sources, not from Obol.
 
 | | |
@@ -138,9 +146,9 @@ From the code and the specification named in Sources, not from Obol.
 | Hash value | 20 bytes |
 | Hash | `Th(P, A, x)` = first 20 bytes of Keccak-256(`P | A | x`). `P` is a 20-byte public parameter, `A` the 22-byte compressed address of FIPS 205 |
 | One-time key | WOTS+C: 80 chains, positions 0 to 3, target sum 160 |
-| Public key | 40 B: root, then `P` |
+| Public key | 40 B: `P`, then the root |
 | Message | 40 B: the signing root, then 8 zero bytes |
-| Signature | 2,264 B: leaf index (4 B, little endian), randomizer `R` (20 B), 80 chain values, 32 path nodes |
+| Signature | 2,264 B: leaf index (4 B, big endian), randomizer `R` (20 B), 80 chain values, 32 path nodes |
 | Verification | 114 Keccak-256 calls, 126 permutations |
 
 - Chain `i` of leaf `e`: `C[i][m+1] = Th(A(CHAIN, e, i, m), C[i][m])`. The leaf is `Th` over the 80
@@ -621,10 +629,19 @@ four duties of the table.
 
 Not built:
 - `AggregateAndProof` in its new form, the exit and the preregistration.
-- The fork version of the post-quantum fork is in no network of `eth::network`: the tests sign
-  with the versions of today's forks.
-- EIP-3076 import and export for a leanXMSS key are not tried, and neither is a validator
-  client: the requests of the tests are the Web3Signer examples.
+- The post-quantum fork is in neither network of `eth::network`; a devnet's schedule may name it
+  (`heze`, then `izar`, as Lodestar has them; 2026-12-25).
+- The self-built payload's envelope of the post-quantum fork, whose container differs.
+- EIP-3076 import and export for a leanXMSS key are not tried.
+
+A validator client, 2026-12-25 (`integration/lodestar`, `tests/e2e/lodestar.rs`): Lodestar's
+`pq-devnet-5` signs its attestations and PTC votes with a 3-of-4 key of the cluster, on a devnet of
+one beacon node and 64 validators. The chain pays the validator's votes for source, target
+and head in epochs 1 to 3: a block included them with a STARK proof over their signatures. Lodestar
+needed a patch: no validator client asks a remote signer for a leanXMSS signature yet (read in
+Lodestar, Lighthouse, Prysm, Nimbus, Grandine and ethlambda; Teku's plan is to refuse too). Not
+tried: a block proposal, whose RANDAO reveal Lodestar takes from a local VRF key only, and an
+aggregator's header, for which the Web3Signer API has no type.
 
 Tests: the store (`tests/unit/storage.rs`: activation, the rules, the leaves, none left, a
 restart); real processes (`tests/e2e/pq.rs`: the endpoint, the same signature from another
@@ -665,7 +682,8 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
 4. Leaf allocation: done in the state machine, and under the anchor (§4.4).
 5. Done: signing (commit, reveal, open) for messages the approvers approve (§4.4).
 6. PQ duties: done for the block, the attestation, the PTC vote and the proposer's preferences
-   (§4.5). Not done: the aggregate, the exit, the preregistration, a validator client.
+   (§4.5), and a validator client's attestations and PTC votes. Not done: the aggregate, the
+   exit, the preregistration, a validator client's blocks.
    A cluster on two platforms (2026-12-16, decided for the hardware run: two SEV-SNP hosts and
    two GCP Confidential VMs). With threshold 3 of 4 and two nodes on each, a break of one
    platform gives two shares, one fewer than a signature needs. On real processes with the
@@ -676,8 +694,8 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
    after a restart. `mpc-admin attest` with one policy verifies the nodes of its platform and
    names the others: an operator runs it once for each platform. A dealer on SEV-SNP checked
    by `gcp-tdx` nodes needs a real chip: a fake one's report is not signed by a VCEK.
-7. Devnet: a pq-devnet that runs the same `py-lean-pq` version. Tests run on the remote server, as
-   for every run.
+7. Devnet: a local one with Lodestar is done (§4.5). Not done: a public pq-devnet that runs the
+   same leanXMSS version. Tests run on the remote server, as for every run.
 8. Measurements of §6.3 on a GCP confidential VM, after the tests on the remote server. The VM
    exists only during the run.
 

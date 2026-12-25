@@ -1,0 +1,138 @@
+//! A leanXMSS key of the cluster behind a real validator client: Lodestar's `pq-devnet-5` with
+//! `integration/lodestar/lodestar.patch`, on a devnet of one beacon node that forks into Izar
+//! (Lodestar's post-quantum fork) at epoch 1. Needs Docker, Python 3 and about 15 minutes:
+//!
+//! ```sh
+//! integration/lodestar/run.sh tools DIR
+//! LODESTAR_DIR=DIR cargo test --release --features test-hooks,pq --test e2e lodestar -- --ignored --nocapture
+//! ```
+
+use crate::{
+    eth2::activation,
+    harness::{NODES, TestNetwork, http},
+    pq::install,
+};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    process::Command,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const CEREMONY: &str = "approved.lodestar";
+const BEACON: &str = "127.0.0.1:9596";
+/// The validator's index: the last one of the genesis.
+const VALIDATOR: &str = "63";
+/// The BLS key the validator has until the fork, which nobody signs with (epoch 0 has no duty of
+/// the cluster).
+const BLS: &str = "0xaf61f263addfb41c46d66e60ecfb598a5942f648f58718b6b4e4c92019fdb12328efbff98703134bcf28e9c1fab4bb60";
+/// The forks of `integration/lodestar/config.yaml.in`.
+const FORKS: &str = "phase0=0x10000038@0,altair=0x20000038@0,bellatrix=0x30000038@0,\
+     capella=0x40000038@0,deneb=0x50000038@0,electra=0x60000038@0,fulu=0x70000038@0,\
+     gloas=0x80000038@0,heze=0x90000038@0,izar=0xa0000038@1";
+
+fn run(args: &[&str]) -> String {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/integration/lodestar/run.sh");
+    let output = Command::new(script).args(args).output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "run.sh {args:?}: {error}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// Stops the devnet's containers, unless `LODESTAR_KEEP` is set.
+struct Devnet;
+
+impl Drop for Devnet {
+    fn drop(&mut self) {
+        if std::env::var_os("LODESTAR_KEEP").is_none() {
+            run(&["down"]);
+        }
+    }
+}
+
+fn beacon(method: &str, path: &str, body: Option<&str>) -> Option<Value> {
+    let timeout = Duration::from_secs(20);
+    match http::request(BEACON.parse().unwrap(), method, path, body, timeout) {
+        Ok((200, body)) => serde_json::from_str(&body).ok(),
+        _ => None,
+    }
+}
+
+/// What the chain paid the validator for its attestation of `epoch`: only a vote a block
+/// included, with a proof of its signature, is paid.
+fn rewards(epoch: u64) -> Option<Value> {
+    let path = format!("/eth/v1/beacon/rewards/attestations/{epoch}");
+    let body = json!([VALIDATOR]).to_string();
+    let answer = beacon("POST", &path, Some(&body))?;
+    Some(answer["data"]["total_rewards"][0].clone())
+}
+
+#[test]
+#[ignore = "Docker, a Lodestar image and 15 minutes"]
+fn lodestar_attests_with_the_clusters_leanxmss_key() {
+    let dir = PathBuf::from(std::env::var_os("LODESTAR_DIR").expect("LODESTAR_DIR"));
+    let dir = dir.canonicalize().unwrap().display().to_string();
+    let validator = |key: &str, vrf_root: &str| {
+        let address = format!("0x02{}{}", "00".repeat(11), "11".repeat(20));
+        format!("{BLS}:{address}::{key}:{vrf_root}")
+    };
+    // The nodes pin the genesis before the key exists. Its validators root is that of the BLS
+    // keys (the genesis is of Heze), so the leanXMSS key goes into the same genesis later.
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let time = (time.as_secs() + 60).to_string();
+    let genesis = |validator: &str| run(&["genesis", &dir, &time, validator]);
+    let node = |byte: &str| format!("0x{}", byte.repeat(40));
+    let root = genesis(&validator(&node("01"), &node("02")));
+    let root = root.trim();
+    let args = [
+        "--eth-genesis-time",
+        &time,
+        "--eth-seconds-per-slot",
+        "6",
+        "--eth-genesis-validators-root",
+        root,
+        "--eth-fork-schedule",
+        FORKS,
+    ];
+    let args = args.map(str::to_string).to_vec();
+    let network = TestNetwork::start_with_args(NODES, args, |_| Vec::new());
+    network.wait_for_ready(&network.all());
+    let (key, _) = install(&network, CEREMONY, 10);
+    let status = network.get(0, &format!("/pq/status/{CEREMONY}")).1;
+    let field = |name: &str| status[name].as_str().unwrap().to_string();
+    let validator = validator(&field("public_key"), &field("vrf_root"));
+    assert_eq!(genesis(&validator).trim(), root);
+    let body = json!({ "public_key": key, "genesis_validators_root": root });
+    let (code, activated) = network.approved(0, "activate", body);
+    assert_eq!(code, 200, "{activated}");
+    for node in network.all() {
+        network.wait_until("the activation on every node", || {
+            activation(&network, node, &key).is_some()
+        });
+    }
+
+    let _devnet = Devnet;
+    run(&[
+        "up",
+        &dir,
+        &format!("http://{}", network.http_addr(0)),
+        &key,
+    ]);
+    // The rewards of an epoch are known two epochs later. The client finds the validator's new
+    // key after the fork, so epoch 1 may be missed.
+    let start = Instant::now();
+    let paid = loop {
+        if let Some(paid) = rewards(3) {
+            break paid;
+        }
+        assert!(start.elapsed() < Duration::from_secs(25 * 60), "no epoch 3");
+        std::thread::sleep(Duration::from_secs(5));
+    };
+    for epoch in 1..=3 {
+        println!("epoch {epoch}: {:?}", rewards(epoch));
+    }
+    let left = network.get(0, &format!("/pq/status/{CEREMONY}")).1["leaves_remaining"].clone();
+    println!("leaves remaining: {left}");
+    let paid = |vote: &str| paid[vote].as_str().unwrap().parse::<i64>().unwrap();
+    assert!(paid("source") > 0 && paid("target") > 0);
+}
