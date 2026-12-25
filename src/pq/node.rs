@@ -323,7 +323,7 @@ impl<E: Storage + Spawner + Clock> Node<E> {
                     recipient: key.digest(),
                 })
                 .collect();
-            let (threshold, root) = (config.threshold, tree.root());
+            let (threshold, root) = (config.threshold, tree.validator_root());
             let manifest = Manifest::new(id.clone(), threshold, members, &dealt.public, root);
             for (share, recipient) in dealt.shares.iter().zip(recipients) {
                 let sealed = dealing::seal(share, &seed, &manifest, recipient)?;
@@ -369,7 +369,7 @@ impl<E: Storage + Spawner + Clock> Node<E> {
                 Some(bytes) => vrf::Tree::from_bytes(&bytes).ok_or(Error::Share)?,
                 None => self.vrf_tree(&seed, config.vrf_depth).await?,
             };
-            if tree.root() != manifest.vrf_root {
+            if tree.validator_root() != manifest.vrf_root {
                 return Err(Error::Dealer("VRF seed"));
             }
             tracing::info!(ceremony = %id, "leanXMSS ceremony: the VRF tree is the manifest's");
@@ -560,7 +560,7 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         let secrets = self.secrets(id).await.ok()??;
         let seed: &vrf::Seed = secrets.first_chunk()?;
         let tree = vrf::Tree::from_bytes(&self.get(&name(id, "vrf"), None).await?)?;
-        tree.proof(seed, slot)
+        tree.validator_proof(seed, slot)
     }
 
     /// What this node stored of the ceremony `id` in secret: the VRF seed, then its share.

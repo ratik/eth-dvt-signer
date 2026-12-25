@@ -461,8 +461,8 @@ fn gloas_requests_parse() {
     );
 }
 
-/// Lodestar's `pq-devnet-5` names its post-quantum fork `IZAR`: only a build with `pq` reads it,
-/// and never in an envelope, whose container differs there.
+/// Lodestar's `pq-devnet-5` names its post-quantum fork `IZAR`: only a build with `pq` reads it.
+/// An envelope is read in its fork's form, never in the other's.
 #[test]
 fn the_post_quantum_fork_is_read_with_pq_only() {
     let mut block = fixture("block_v2_electra.json");
@@ -476,6 +476,23 @@ fn the_post_quantum_fork_is_read_with_pq_only() {
     }
     let mut envelope = gloas_fixture("web3signer_execution_payload_envelope.json");
     envelope["execution_payload_envelope"]["version"] = json!("IZAR");
+    assert!(parse(&envelope).is_err());
+    let izar: Value =
+        serde_json::from_str(include_str!("fixtures/izar/ExecutionPayloadEnvelope.json")).unwrap();
+    let case = &izar["cases"][1];
+    envelope["execution_payload_envelope"]["data"] = case["value"].clone();
+    let parsed = parse(&envelope).map(|request| match request.duty {
+        Duty::ExecutionPayloadEnvelope(summary) => {
+            assert!(summary.self_built());
+            format!("0x{}", hex::encode(summary.root()))
+        }
+        duty => panic!("an envelope: {duty:?}"),
+    });
+    assert_eq!(parsed.is_ok(), cfg!(feature = "pq"));
+    if let Ok(root) = parsed {
+        assert_eq!(json!(root), case["root"]);
+    }
+    envelope["execution_payload_envelope"]["version"] = json!("GLOAS");
     assert!(parse(&envelope).is_err());
 }
 

@@ -301,6 +301,7 @@ fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
     // Before its activation the key signs nothing.
     let vote = attestation(2, 5, 1);
     assert_eq!(sign(&network, 1, &key, &vote).0, 404);
+    assert_eq!(network.get(1, &format!("/pq/vrf/{key}/700")).0, 404);
     activate_everywhere(&network, 0, &key);
 
     // An attestation, at the first leaf after the check. Another node gives the same signature.
@@ -315,6 +316,13 @@ fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
     // A leanXMSS validator has no RANDAO signature: its reveal is the VRF proof.
     let randao = fixture("randao_reveal.json");
     refused(&network, 2, &key, &randao, "not_a_lean_xmss_duty");
+    // A validator client asks for it by the key it knows; not for a slot far ahead.
+    let reveal =
+        |validator: &str, slot: u64| network.get(2, &format!("/pq/vrf/{validator}/{slot}"));
+    assert_eq!(reveal(&key, 700), reveal(CEREMONY, 700));
+    assert_eq!(reveal(&key, 700).0, 200);
+    assert_eq!(reveal(&key, u64::from(u32::MAX)).0, 412);
+    assert_eq!(reveal(&format!("0x{}", "00".repeat(48)), 700).0, 404);
     // Two leaves went to duties; a refused duty takes none.
     assert_eq!(network.get(2, &status).1["leaves_remaining"], 5);
 

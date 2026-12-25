@@ -9,7 +9,7 @@ use serde_json::Value;
 use ssz::{Decode as _, Encode as _};
 
 /// The cases of one fixture: each value parsed as `T`, with its expected root.
-fn cases<T: DeserializeOwned>(fixture: &str) -> Vec<(String, T, Root)> {
+pub(in crate::eth) fn cases<T: DeserializeOwned>(fixture: &str) -> Vec<(String, T, Root)> {
     let file: Value = serde_json::from_str(fixture).expect("fixture JSON");
     file["cases"]
         .as_array()

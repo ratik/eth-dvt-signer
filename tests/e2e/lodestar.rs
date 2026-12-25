@@ -11,6 +11,7 @@ use crate::{
     eth2::activation,
     harness::{NODES, TestNetwork, http},
     pq::install,
+    registrations::{A, policy, set_policy},
 };
 use serde_json::{Value, json};
 use std::{
@@ -23,6 +24,8 @@ const CEREMONY: &str = "approved.lodestar";
 const BEACON: &str = "127.0.0.1:9596";
 /// The validator's index: the last one of the genesis.
 const VALIDATOR: &str = "63";
+/// Its balance in gwei, 8 times a local validator's: it proposes about every ninth block.
+const BALANCE: &str = "256000000000";
 /// The BLS key the validator has until the fork, which nobody signs with (epoch 0 has no duty of
 /// the cluster).
 const BLS: &str = "0xaf61f263addfb41c46d66e60ecfb598a5942f648f58718b6b4e4c92019fdb12328efbff98703134bcf28e9c1fab4bb60";
@@ -67,14 +70,32 @@ fn rewards(epoch: u64) -> Option<Value> {
     Some(answer["data"]["total_rewards"][0].clone())
 }
 
+/// The validator's blocks up to the slot `last` of the canonical chain, and how many of them have
+/// a child that builds on their payload.
+fn proposals(last: u64) -> (usize, usize) {
+    let block = |slot: u64| {
+        let block = beacon("GET", &format!("/eth/v2/beacon/blocks/{slot}"), None)?;
+        Some(block["data"]["message"].clone())
+    };
+    let bid = |block: &Value, field: &str| {
+        block["body"]["signed_execution_payload_bid"]["message"][field].clone()
+    };
+    let chain: Vec<Value> = (32..=last).filter_map(block).collect();
+    let own = |pair: &&[Value]| pair[0]["proposer_index"] == VALIDATOR;
+    let own: Vec<_> = chain.windows(2).filter(own).collect();
+    let built_on =
+        |pair: &&&[Value]| bid(&pair[1], "parent_block_hash") == bid(&pair[0], "block_hash");
+    (own.len(), own.iter().filter(built_on).count())
+}
+
 #[test]
 #[ignore = "Docker, a Lodestar image and 15 minutes"]
-fn lodestar_attests_with_the_clusters_leanxmss_key() {
+fn lodestar_validates_with_the_clusters_leanxmss_key() {
     let dir = PathBuf::from(std::env::var_os("LODESTAR_DIR").expect("LODESTAR_DIR"));
     let dir = dir.canonicalize().unwrap().display().to_string();
     let validator = |key: &str, vrf_root: &str| {
         let address = format!("0x02{}{}", "00".repeat(11), "11".repeat(20));
-        format!("{BLS}:{address}::{key}:{vrf_root}")
+        format!("{BLS}:{address}:{BALANCE}:{key}:{vrf_root}")
     };
     // The nodes pin the genesis before the key exists. Its validators root is that of the BLS
     // keys (the genesis is of Heze), so the leanXMSS key goes into the same genesis later.
@@ -111,6 +132,9 @@ fn lodestar_attests_with_the_clusters_leanxmss_key() {
         });
     }
 
+    // The preferences and envelopes of its proposals pay the policy's recipient.
+    set_policy(&network, 0, policy(&[A]), &network.all());
+
     let _devnet = Devnet;
     run(&[
         "up",
@@ -133,6 +157,11 @@ fn lodestar_attests_with_the_clusters_leanxmss_key() {
     }
     let left = network.get(0, &format!("/pq/status/{CEREMONY}")).1["leaves_remaining"].clone();
     println!("leaves remaining: {left}");
+    let (blocks, built_on) = proposals(5 * 32 - 1);
+    println!(
+        "blocks of the validator: {blocks}, with a payload the next block builds on: {built_on}"
+    );
+    assert!(blocks > 0 && built_on == blocks);
     let paid = |vote: &str| paid[vote].as_str().unwrap().parse::<i64>().unwrap();
     assert!(paid("source") > 0 && paid("target") > 0);
 }

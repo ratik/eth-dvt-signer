@@ -189,6 +189,27 @@ impl Tree {
     }
 }
 
+impl Tree {
+    /// The levels between this tree's root and [`DEPTH`].
+    fn missing(&self) -> usize {
+        DEPTH as usize + 1 - self.cut as usize - self.levels.len()
+    }
+
+    /// The validator's VRF root: this tree's, or for a test's smaller tree the root of a tree of
+    /// [`DEPTH`] whose first slots are this tree's and whose other nodes are zero, so that a
+    /// devnet's chain takes it.
+    pub fn validator_root(&self) -> Node {
+        (0..self.missing()).fold(self.root(), |node, _| parent(&node, &[0; NODE_LEN]))
+    }
+
+    /// The proof of `slot` under [`Self::validator_root`].
+    pub fn validator_proof(&self, seed: &Seed, slot: u64) -> Option<Vec<Node>> {
+        let mut proof = self.proof(seed, slot)?;
+        proof.extend(std::iter::repeat_n([0; NODE_LEN], self.missing()));
+        Some(proof)
+    }
+}
+
 /// `is_valid_vrf_proof` against `root`, for a tree as deep as the proof's branch.
 pub fn verify(root: &Node, slot: u64, proof: &[Node]) -> bool {
     let Some((secret, branch)) = proof.split_first() else {

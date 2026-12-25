@@ -242,7 +242,7 @@ its BLS key through a system contract.
 fork, beside PQ Gasper (EIP-8530, what the `pq` branch has).
 
 - No proof aggregation and no aggregation committees: validators broadcast single
-  attestations and the proposer groups them. A validator signs the four duties of §4.5 that we
+  attestations and the proposer groups them. A validator signs the duties of §4.5 that we
   have, and no aggregate.
 - Only an attesting set attests in an epoch: a core of the largest validators and an orbit
   sampled from the rest. A validator outside the core attests about once in 98 epochs, so it
@@ -582,6 +582,7 @@ of today with eight zero bytes after it:
 | Attestation | `AttestationData`, sent as a `SingleAttestation` | `DOMAIN_BEACON_ATTESTER` | yes |
 | PTC vote | `PayloadAttestationData` | `DOMAIN_PTC_ATTESTER` | yes |
 | Proposer preferences | `ProposerPreferences` | `DOMAIN_PROPOSER_PREFERENCES` | yes |
+| Payload of a self-built block | `ExecutionPayloadEnvelope` | `DOMAIN_BEACON_BUILDER` | with six more lists of execution requests (Lodestar's `izar`, read 2026-12-25) |
 | Aggregate | `AggregateAndProof`: no selection proof, an `Attestation` without a signature, a STARK `proof` of up to 2^20 bytes | `DOMAIN_AGGREGATE_AND_PROOF` | no: a new container |
 
 - Not signed any more: the RANDAO reveal (a VRF proof), selection proofs (aggregators are
@@ -596,11 +597,13 @@ of today with eight zero bytes after it:
   (`XMSS_DEPOSIT_PREFIX`). A compressed BLS key never starts with a zero byte, so the 48-byte
   form can stand for a leanXMSS validator wherever a validator key stands today.
 
-Built: `GET /pq/vrf/{ceremony_id}/{slot}` gives the RANDAO reveal of a slot, the VRF proof,
-which a node makes alone from its copy of the seed.
+Built: `GET /pq/vrf/{validator}/{slot}` gives the RANDAO reveal of a slot, the VRF proof,
+which a node makes alone from its copy of the seed. Since 2026-12-25 the validator may be its
+48-byte key, which is what a validator client knows, and a slot more than 2 epochs ahead is
+refused: before, whoever reached the API could take every future reveal at once.
 
 Built (2026-12-15, decided the same day: one slashing database for both schemes): the first
-four duties of the table.
+four duties of the table; the envelope since 2026-12-25.
 
 - The key of an installed ceremony is registered as a validator in the slashing database of
   the BLS keys (`slashing::Protection`), under its 48-byte form. Its `round` names the leanXMSS
@@ -631,17 +634,19 @@ Not built:
 - `AggregateAndProof` in its new form, the exit and the preregistration.
 - The post-quantum fork is in neither network of `eth::network`; a devnet's schedule may name it
   (`heze`, then `izar`, as Lodestar has them; 2026-12-25).
-- The self-built payload's envelope of the post-quantum fork, whose container differs.
 - EIP-3076 import and export for a leanXMSS key are not tried.
 
 A validator client, 2026-12-25 (`integration/lodestar`, `tests/e2e/lodestar.rs`): Lodestar's
-`pq-devnet-5` signs its attestations and PTC votes with a 3-of-4 key of the cluster, on a devnet of
-one beacon node and 64 validators. The chain pays the validator's votes for source, target
-and head in epochs 1 to 3: a block included them with a STARK proof over their signatures. Lodestar
-needed a patch: no validator client asks a remote signer for a leanXMSS signature yet (read in
+`pq-devnet-5` signs with a 3-of-4 key of the cluster, on a devnet of
+one beacon node and 64 validators: attestations, PTC votes, proposer preferences, blocks and the
+envelopes of their payloads. The chain pays the validator's votes for source, target
+and head in epochs 1 to 3: a block included them with a STARK proof over their signatures. Its
+blocks are in the chain, each with the VRF proof of a node, and the next block builds on their
+payloads. Lodestar needed a patch: no validator client asks a remote signer for a leanXMSS signature yet (read in
 Lodestar, Lighthouse, Prysm, Nimbus, Grandine and ethlambda; Teku's plan is to refuse too). Not
-tried: a block proposal, whose RANDAO reveal Lodestar takes from a local VRF key only, and an
-aggregator's header, for which the Web3Signer API has no type.
+tried: an aggregator's header, for which the Web3Signer API has no type. The validator's VRF tree
+has 2^10 slots there and is filled up to the depth of 32 with zero nodes (`Tree::validator_root`):
+a whole one takes about 15 minutes of this server for each of the four nodes.
 
 Tests: the store (`tests/unit/storage.rs`: activation, the rules, the leaves, none left, a
 restart); real processes (`tests/e2e/pq.rs`: the endpoint, the same signature from another
@@ -682,8 +687,8 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
 4. Leaf allocation: done in the state machine, and under the anchor (§4.4).
 5. Done: signing (commit, reveal, open) for messages the approvers approve (§4.4).
 6. PQ duties: done for the block, the attestation, the PTC vote and the proposer's preferences
-   (§4.5), and a validator client's attestations and PTC votes. Not done: the aggregate, the
-   exit, the preregistration, a validator client's blocks.
+   and the envelope (§4.5), through a validator client too. Not done: the aggregate, the exit,
+   the preregistration.
    A cluster on two platforms (2026-12-16, decided for the hardware run: two SEV-SNP hosts and
    two GCP Confidential VMs). With threshold 3 of 4 and two nodes on each, a break of one
    platform gives two shares, one fewer than a signature needs. On real processes with the

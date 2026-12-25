@@ -548,7 +548,7 @@ plus the node index). The plain HTTP API binds to `127.0.0.1` only. The mTLS lis
 | `POST /validators/activate`, `POST /validators/activate/batch`, `GET /admin`, `GET`/`POST /eth/registration-policy` | protected operations ([administration.md](administration.md)) |
 | `POST /keys/import`, `POST /keys/import/batch`, `POST /keys/import/share`, `GET /keys/import/{id}`, `POST /slashing-protection/import`, `GET /slashing-protection/export/{public_key}` | key import and EIP-3076 ([key-import.md](key-import.md)) |
 | `POST /validators/reshare`, `POST /validators/reshare/activate`, `POST /validators/reshare/abort`, `GET /validators/reshare/{id}` | resharing ([resharing.md](resharing.md)) |
-| `POST /pq/start`, `/pq/sign`, `/pq/skip`, `/pq/register`; `GET /pq/status/{id}`, `/pq/signature/{id}/{root}`, `/pq/registration/{id}/{chain_id}/{key}`, `/pq/vrf/{id}/{slot}` | leanXMSS keys (`pq` only; [administration.md](administration.md#leanxmss-keys-research-pq)) |
+| `POST /pq/start`, `/pq/sign`, `/pq/skip`, `/pq/register`; `GET /pq/status/{id}`, `/pq/signature/{id}/{root}`, `/pq/registration/{id}/{chain_id}/{key}`, `/pq/vrf/{id or key}/{slot}` | leanXMSS keys (`pq` only; [administration.md](administration.md#leanxmss-keys-research-pq)) |
 | `GET /consensus`, `POST /consensus/reconfigure`, `POST /consensus/sync` | consensus epochs ([reconfiguration.md](reconfiguration.md)) |
 | `GET /identity`, `GET /attestation` | node keys and attestation ([tee.md](tee.md)) |
 

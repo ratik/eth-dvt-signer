@@ -33,7 +33,7 @@ tools() {
 	# The image has the compiled packages only and no compiler: the patch's changes are
 	# made to the compiled files.
 	local file
-	for file in packages/validator/lib/services/validatorStore.js packages/cli/lib/util/format.js; do
+	for file in packages/validator/lib/services/{validatorStore,block}.js packages/cli/lib/util/format.js; do
 		mkdir -p "$1/image/$(dirname "$file")"
 		docker run --rm --entrypoint cat "$BASE" "$file" >"$1/image/$file"
 	done
@@ -75,7 +75,8 @@ up() {
 	local client=(validator --paramsFile /cfg/config.yaml --beaconNodes http://127.0.0.1:9596 --suggestedFeeRecipient "$FEE_RECIPIENT")
 	lodestar pql-local "${client[@]}" --dataDir /tmp/vc --fromMnemonic "$MNEMONIC" --mnemonicIndexes "0..$((LOCAL - 1))" \
 		--pq.mnemonicFile /cfg/mnemonic.txt --pq.accounts "0..$((LOCAL - 1))" --pq.xmssLeaves "$RANGE" --pq.vrfSlots "$RANGE" --pq.initLeafRecords
-	lodestar pql-signer "${client[@]}" --dataDir /tmp/vc --externalSigner.urls "$2" --externalSigner.pubkeys "$3"
+	lodestar pql-signer "${client[@]}" --dataDir /tmp/vc --externalSigner.urls "$2" --externalSigner.pubkeys "$3" \
+		--defaultGasLimit 60000000
 }
 
 down() { docker rm -f pql-bn pql-local pql-signer >/dev/null 2>&1 || true; }
