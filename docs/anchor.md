@@ -203,8 +203,8 @@ So it is bound in the anchor too (`AnchorStore::bind_holder`):
   for each node that ever took a share. Retention must outlast the key, as for leaves: an object
   that the bucket lets go is a binding lost.
 
-Nothing calls it yet: it is a step of the replacement of a leanXMSS keyholder, which is not
-built ([resharing.md](resharing.md#leanxmss-keys-research-pq)).
+It is a step of the replacement of a leanXMSS keyholder ([resharing.md](resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)):
+`pq_replace::a_helper_waits_for_the_anchor_before_it_gives_its_part` runs it on a file anchor.
 
 ## Configuration
 

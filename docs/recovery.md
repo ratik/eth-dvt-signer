@@ -218,7 +218,9 @@ node:
 Never take the secret store, the leanXMSS files or a consensus journal from another node, and never
 take a consensus journal from an old backup. Another node's key share makes this node's partials
 invalid. Another node's `registry-pq` is its leanXMSS share, and its `registry-pq-openings` is its
-record of the leaves it opened, not this node's. Another or
+record of the leaves it opened, not this node's. Which of its own leanXMSS files a node uses,
+after a keyholder of a key was replaced, it finds from the state that was put in place
+([resharing.md](resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)). Another or
 an older journal makes it vote twice in a view, and its peers then block it for an hour (audit
 L-7).
 
@@ -307,6 +309,9 @@ attestation source and target it may sign.
   `ceremony_id` and `leaf`, one above the highest of the nodes' marks (`mpc-admin anchor check`
   shows each node's), then `mpc-admin sign` and `submit` (`anchor::an_7`;
   [research note](research/pq-validator-signatures.md#leaves-under-the-anchor-2026-12-15-per-key-since-2026-12-16)).
+  A replacement of a leanXMSS keyholder that the rollback undid is run again. The node that was
+  replaced has erased its share by then, and holds none until it is
+  ([resharing.md](resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)).
 - A single node rolled back alone is not stopped: it catches up from its peers (`anchor::an_3`).
 
 **Restarting nodes with the floor.** Restart one node at a time where you can: the other three

@@ -32,6 +32,7 @@ tag 15), `src/application.rs` (leaders and voters), `src/epochs.rs` (the termina
 | `pq-sign` (`pq` only) | `POST /pq/sign` | `Pq` (`Sign`) | Gives a message no duty rule checks a leaf of a leanXMSS key: a signature the approvers vouch for. |
 | `pq-skip` (`pq` only) | `POST /pq/skip` | `Pq` (`Skip`) | Passes a leanXMSS key's counter over leaves that no keyholder will open (after a rollback): it spends leaves. |
 | `pq-register` (`pq` only) | `POST /pq/register` | `Pq` (`Register`) | The EIP-8483 registration's proof of possession: a leanXMSS signature that binds the key to a BLS validator on a chain. |
+| `pq-replace` (`pq` only) | `POST /pq/replace` | `Pq` (`Replace`) | Gives the share of a lost keyholder of a leanXMSS key to another node, which then sees it. The lost keyholder's copy is not revoked ([resharing.md](resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)). |
 
 Not protected: starting a DKG ceremony (`POST /dkg/start`), a refresh of the keyholders' shares
 (R1: `POST /validators/reshare` without a membership; it deals to the active generation's
@@ -193,8 +194,12 @@ order, on SEV-SNP: [pq-quickstart.md](pq-quickstart.md).
    proof of possession. Each takes the key's next leaf.
 5. After an acknowledged rollback: `pq-skip` ([recovery.md](recovery.md#7-whole-network-rollback-l-1)).
 
-Keyholders are the committee at `pq-start` and stay so: no reshare or reconfiguration moves a
-leanXMSS key ([resharing.md](resharing.md#leanxmss-keys-research-pq)).
+6. A keyholder is lost for good: `pq-replace` gives its share to another node. Each keyholder
+   that helps needs its operator's line in `--approved-reshares` first
+   ([resharing.md](resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)).
+
+Keyholders are the committee at `pq-start`: no reshare or reconfiguration moves a leanXMSS key,
+and only `pq-replace` changes who holds a share of it.
 
 ## Approvers
 
@@ -402,6 +407,7 @@ What `draft` takes per operation (`--request` takes JSON or `@file`):
 | `pq-sign` | `--request` with `ceremony_id`, `signing_root` |
 | `pq-skip` | `--request` with `ceremony_id`, `leaf` (the first leaf to give) |
 | `pq-register` | `--request` with `ceremony_id`, `chain_id` (a number), `validator_pubkey` (the BLS key, 48 bytes) |
+| `pq-replace` | `--request` with `ceremony_id`, `old` and `new` (identities). A node fills in `number`, the key's next attempt, and `helpers`, every other keyholder; give `helpers` to name fewer. Nothing is drafted that the node's state would refuse (`POST /pq/replace/draft`) |
 | `set-registration-policy` | `--fee-recipient` (repeatable), `--gas-limit-min`, `--gas-limit-max`; optionally `--max-future-seconds` (default 30), `--max-age-seconds` (default 3600) |
 
 For a history import, `show` prints a summary, not the whole interchange:
