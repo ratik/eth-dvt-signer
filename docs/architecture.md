@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="eth-dvt-signer logo" width="120">
+</p>
+
 # Architecture: threshold signer and its test harness
 
 ## Layers

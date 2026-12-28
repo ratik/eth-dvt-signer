@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="eth-dvt-signer logo" width="180">
+</p>
+
 # eth-dvt-signer
 
 A threshold signer for Ethereum validators. Four nodes hold shares of a validator's BLS key, and
