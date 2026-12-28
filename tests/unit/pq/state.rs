@@ -11,7 +11,6 @@ use crate::{
     },
 };
 use commonware_codec::DecodeExt as _;
-use commonware_utils::TryCollect as _;
 use rand::{SeedableRng as _, rngs::StdRng};
 
 /// The committee's signers in the order of their share indices, and a 3-of-4 ceremony of two
@@ -1322,4 +1321,81 @@ fn a_hundred_replacements_keep_the_stored_ceremony_small() {
     // A node reads a ceremony once, at its start, and stores and copies it at each change.
     let limit = std::time::Duration::from_millis(5);
     assert!(store < limit && copy < limit && holders < limit && read < 10 * limit);
+}
+
+#[test]
+fn a_replacement_is_drafted_from_the_state_or_refused_with_the_reason() {
+    let mut key = Key::installed(seven());
+    let (x, y) = (node(1), node(2));
+    let identity = |key: &Key, index: u8| key.identity(index);
+    let text = crate::admin::format_key;
+
+    // Without helpers given: every other holder, and the key's next attempt.
+    let pair = (identity(&key, 5), x.public_key());
+    let draft = key.ceremony().draft_replace(pair.clone(), None, None);
+    let draft = draft.unwrap();
+    assert_eq!(draft, key.replacement(5, &x, &[0, 1, 2, 3, 4, 6]));
+    // What is drafted is the request of the endpoint, and the command the approvers read.
+    let request = draft.request();
+    let command = crate::admin::command("pq-replace", &request).unwrap();
+    let expected = crate::types::Command::Pq(Box::new(Command::Replace(draft.clone())));
+    assert_eq!(command, expected);
+    assert_eq!(crate::admin::endpoint("pq-replace"), Some("/pq/replace"));
+    assert_eq!(crate::admin::describe(&command), draft.describe());
+    for missing in ["ceremony_id", "number", "old", "new", "helpers"] {
+        let mut without = request.clone();
+        without.as_object_mut().unwrap().remove(missing);
+        assert!(crate::admin::command("pq-replace", &without).is_err());
+    }
+
+    // Another number than the next; too few helpers; a helper that is none.
+    let refused = key.ceremony().draft_replace(pair.clone(), None, Some(3));
+    assert!(refused.unwrap_err().ends_with("the next is 0"));
+    let few = [0, 1, 2, 3].map(|index| identity(&key, index));
+    let few = Some(few.into_iter().try_collect().unwrap());
+    let refused = key.ceremony().draft_replace(pair.clone(), few, None);
+    assert!(refused.unwrap_err().ends_with("4 are named, 5 are needed"));
+    let strangers = [0, 1, 2, 3, 4].map(|index| identity(&key, index));
+    let strangers = strangers.into_iter().chain([y.public_key()]);
+    let strangers = Some(strangers.try_collect().unwrap());
+    let refused = key.ceremony().draft_replace(pair, strangers, None);
+    let ends = format!("{} cannot help", text(&y.public_key()));
+    assert!(refused.unwrap_err().ends_with(&ends));
+
+    // F is replaced without G: the two that hold their shares have no mask keys with each
+    // other, and every other holder as the helpers is refused, with the two named.
+    key.replace(5, x.clone(), &[0, 1, 2, 3, 4]).unwrap();
+    let pair = (identity(&key, 0), y.public_key());
+    let refused = key.ceremony().draft_replace(pair, None, None).unwrap_err();
+    let ends = format!(
+        "{} and {}, the holders of the shares 5 and 6: name one of the two",
+        text(&x.public_key()),
+        text(&identity(&key, 6))
+    );
+    assert!(refused.ends_with(&ends), "{refused}");
+    // The replacement of G, with X a helper, is drafted.
+    let pair = (identity(&key, 6), y.public_key());
+    let draft = key.ceremony().draft_replace(pair, None, None).unwrap();
+    assert_eq!(draft.number, 1);
+    assert_eq!(draft.helpers.len(), 6);
+
+    // A node that has had one share, for another; a holder as the new node; a node that
+    // holds nothing as the old one.
+    let helpers = [1, 2, 3, 4, 6].map(|index| identity(&key, index));
+    let helpers = Some(helpers.into_iter().try_collect().unwrap());
+    let pair = (identity(&key, 0), identity(&key, 5));
+    let refused = key.ceremony().draft_replace(pair, helpers, None);
+    assert_eq!(refused.unwrap_err(), Refusal::Holder.to_string());
+    key.replace(5, y.clone(), &[0, 1, 2, 3, 4]).unwrap();
+    let helpers = [1, 2, 3, 4, 5].map(|index| identity(&key, index));
+    let helpers = Some(helpers.into_iter().try_collect().unwrap());
+    let pair = (identity(&key, 0), x.public_key());
+    let refused = key
+        .ceremony()
+        .draft_replace(pair, helpers, None)
+        .unwrap_err();
+    assert!(refused.ends_with("it has had the share 5"), "{refused}");
+    let pair = (x.public_key(), node(3).public_key());
+    let refused = key.ceremony().draft_replace(pair, None, None).unwrap_err();
+    assert_eq!(refused, Refusal::NotHolder.to_string());
 }

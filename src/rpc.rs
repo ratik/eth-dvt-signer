@@ -463,6 +463,8 @@ pub fn router(
         .route("/pq/sign", post(pq_sign))
         .route("/pq/skip", post(pq_skip))
         .route("/pq/register", post(pq_register))
+        .route("/pq/replace", post(pq_replace))
+        .route("/pq/replace/draft", post(pq_replace_draft))
         .route(
             "/pq/registration/{ceremony_id}/{chain_id}/{validator_pubkey}",
             get(pq_registration),
@@ -2461,6 +2463,61 @@ async fn pq_vrf(
         .map(|node| format!("0x{}", hex::encode(node)))
         .collect();
     Ok(Json(serde_json::json!({ "slot": slot, "proof": proof })))
+}
+
+/// `POST /pq/replace`: replace a keyholder of the installed key of `ceremony_id` (protected;
+/// `mpc-admin draft pq-replace`): the node `new` takes the share of `old` from the keyholders
+/// `helpers`, as the key's attempt `number`. The nodes then do it by themselves, each helper
+/// only with its operator's approval (`--approved-reshares`);
+/// `GET /pq/status/{ceremony_id}` shows the attempt.
+#[cfg(feature = "pq")]
+async fn pq_replace(
+    State(api): State<Api>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    pq_protected(api, body, "pq-replace").await
+}
+
+/// What `mpc-admin draft pq-replace` asks a node before anything is signed.
+#[cfg(feature = "pq")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceDraft {
+    ceremony_id: String,
+    old: String,
+    new: String,
+    helpers: Option<Vec<String>>,
+    number: Option<u32>,
+}
+
+/// `POST /pq/replace/draft`: the request of `POST /pq/replace` for the replacement of `old` by
+/// `new` in the key of `ceremony_id`, with the key's next attempt for `number` and, without
+/// `helpers` given, every other holder. `409` with the reason if this node's committed state
+/// would refuse the command. It changes nothing.
+#[cfg(feature = "pq")]
+async fn pq_replace_draft(
+    State(api): State<Api>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let draft: ReplaceDraft = json_body(&body, "request")?;
+    let id = parse_id(draft.ceremony_id)?;
+    let nodes = (
+        parse_identity("old", &draft.old)?,
+        parse_identity("new", &draft.new)?,
+    );
+    let helpers = draft
+        .helpers
+        .map(|helpers| parse_identities("helpers", &helpers));
+    let helpers = helpers
+        .transpose()
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    let ceremony = api.client.pq_ceremony(id.clone()).await;
+    let Some(ceremony) = ceremony.map_err(unavailable)? else {
+        return Err((StatusCode::NOT_FOUND, format!("no leanXMSS ceremony {id}")));
+    };
+    let replace = ceremony.draft_replace(nodes, helpers, draft.number);
+    let replace = replace.map_err(|refused| (StatusCode::CONFLICT, refused))?;
+    Ok(Json(replace.request()))
 }
 
 /// `GET /pq/status/{ceremony_id}`: a leanXMSS dealer ceremony as committed on this node.

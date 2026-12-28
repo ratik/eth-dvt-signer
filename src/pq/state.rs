@@ -55,7 +55,10 @@ use commonware_cryptography::{
     Signer as _, Verifier as _,
     ed25519::{PrivateKey, PublicKey, Signature},
 };
-use commonware_utils::ordered::{Quorum as _, Set};
+use commonware_utils::{
+    TryCollect as _,
+    ordered::{Quorum as _, Set},
+};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
@@ -448,6 +451,18 @@ impl Replace {
             key(&self.new),
             key(&self.old),
         )
+    }
+
+    /// The replacement as the request of `POST /pq/replace`, without its authorization.
+    pub fn request(&self) -> serde_json::Value {
+        let key = crate::admin::format_key;
+        serde_json::json!({
+            "ceremony_id": self.ceremony.to_string(),
+            "number": self.number,
+            "old": key(&self.old),
+            "new": key(&self.new),
+            "helpers": self.helpers.iter().map(key).collect::<Vec<_>>(),
+        })
     }
 
     /// What names an attempt: the ceremony, the replacement and the new keyholder's key for it.
@@ -1271,6 +1286,78 @@ impl Ceremony {
     /// under it again.
     pub fn check_randomizer(&self) -> Option<&xmss::Digest> {
         self.randomizer.as_ref()
+    }
+
+    /// The replacement of the holder `old` by the node `new` as a draft makes it: the key's
+    /// next attempt, unless `number` is given, with `helpers`, or without any given every
+    /// other holder. `Err` says why this state would refuse the command, with what a person
+    /// needs to mend it: nobody signs a command that does nothing.
+    pub fn draft_replace(
+        &self,
+        (old, new): (PublicKey, PublicKey),
+        helpers: Option<Set<PublicKey>>,
+        number: Option<u32>,
+    ) -> Result<Replace, String> {
+        let helpers = match helpers {
+            Some(helpers) => helpers,
+            None => {
+                let holders = self.holders().into_iter();
+                let others = holders.filter(|holder| *holder != old);
+                let others: Result<Set<PublicKey>, _> = others.try_collect();
+                others.map_err(|_| Refusal::Helpers.to_string())?
+            }
+        };
+        let replace = Replace {
+            ceremony: self.config.id.clone(),
+            number: number.unwrap_or(self.attempts),
+            old,
+            new,
+            helpers,
+        };
+        let refusal = match self.clone().replace(&replace) {
+            Ok(_) => return Ok(replace),
+            Err(refusal) => refusal,
+        };
+        let (key, holders) = (crate::admin::format_key, self.holders());
+        let share = |node: &PublicKey| holders.iter().position(|holder| holder == node);
+        let detail = match refusal {
+            Refusal::Attempt => format!("the next is {}", self.attempts),
+            Refusal::Helpers => {
+                let named = replace.helpers.iter();
+                let others = named.filter(|node| share(node).is_none() || **node == replace.old);
+                let others: Vec<String> = others.map(key).collect();
+                match others.is_empty() {
+                    true => format!(
+                        "{} are named, {} are needed",
+                        replace.helpers.len(),
+                        self.config.threshold
+                    ),
+                    false => format!("{} cannot help", others.join(", ")),
+                }
+            }
+            Refusal::Unmasked => {
+                let named: Vec<usize> = replace.helpers.iter().filter_map(share).collect();
+                let pairs = named
+                    .iter()
+                    .flat_map(|a| named.iter().map(move |b| (*a, *b)));
+                let mut pairs = pairs.filter(|(a, b)| a < b);
+                let pair = pairs.find(|(a, b)| !self.has_masks(*a as u8, *b as u8));
+                let Some((a, b)) = pair else {
+                    return Err(refusal.to_string());
+                };
+                format!(
+                    "{} and {}, the holders of the shares {a} and {b}: name one of the two",
+                    key(&holders[a]),
+                    key(&holders[b])
+                )
+            }
+            Refusal::Bound => match self.bound(&replace.new) {
+                Some(index) => format!("it has had the share {index}"),
+                None => return Err(refusal.to_string()),
+            },
+            _ => return Err(refusal.to_string()),
+        };
+        Err(format!("{refusal}: {detail}"))
     }
 
     /// Opens the attempt of `replace`.

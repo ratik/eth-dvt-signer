@@ -434,6 +434,11 @@ pub fn endpoint(kind: &str) -> Option<&'static str> {
     if kind == "pq-skip" {
         return Some("/pq/skip");
     }
+    // Research (`pq`): the replacement of a lost keyholder of a leanXMSS key.
+    #[cfg(feature = "pq")]
+    if kind == "pq-replace" {
+        return Some("/pq/replace");
+    }
     // Research (`pq`): the proof of possession of EIP-8483 for a leanXMSS key.
     #[cfg(feature = "pq")]
     if kind == "pq-register" {
@@ -761,10 +766,25 @@ pub fn command(kind: &str, body: &serde_json::Value) -> Result<Command, String> 
             };
             Ok(Command::Pq(Box::new(register)))
         }
+        #[cfg(feature = "pq")]
+        "pq-replace" => {
+            let number = body["number"].as_u64();
+            let number = number.and_then(|number| u32::try_from(number).ok());
+            let replace = crate::pq::state::Replace {
+                ceremony: CeremonyId::new(field(body, "ceremony_id")?.to_string())
+                    .map_err(|err| err.to_string())?,
+                number: number.ok_or("number: the number of the key's attempt is required")?,
+                old: parse_key(field(body, "old")?)?,
+                new: parse_key(field(body, "new")?)?,
+                helpers: identities(body, "helpers")?,
+            };
+            let replace = crate::pq::state::Command::Replace(replace);
+            Ok(Command::Pq(Box::new(replace)))
+        }
         other => Err(format!(
             "unknown operation {other} (reconfigure, reshare, activate, activate-batch, \
              register-import, register-import-batch, import-history, sign-exit, sign-deposit, set-registration-policy; \
-             with the feature `pq`: pq-start, pq-sign, pq-skip, pq-register)"
+             with the feature `pq`: pq-start, pq-sign, pq-skip, pq-register, pq-replace)"
         )),
     }
 }
