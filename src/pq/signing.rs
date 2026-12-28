@@ -1114,7 +1114,13 @@ where
                     slot,
                     response,
                 } => {
-                    let _ = response.send(self.holder.node.vrf_proof(&ceremony, slot).await);
+                    // Only a node that the state has as a holder of the key gives a proof.
+                    let committed = self.executor.pq_ceremony(ceremony).await.ok().flatten();
+                    let proof = match &committed {
+                        Some(ceremony) => self.holder.node.vrf_proof(ceremony, slot).await,
+                        None => None,
+                    };
+                    let _ = response.send(proof);
                 }
             }
         }

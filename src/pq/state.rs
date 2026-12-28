@@ -1266,6 +1266,13 @@ impl Ceremony {
         self.attempts
     }
 
+    /// The randomizer of the check of the installed key: the first from [`check_base`] that
+    /// gives a codeword for [`check_message`]. The check of a replacement opens the first leaf
+    /// under it again.
+    pub fn check_randomizer(&self) -> Option<&xmss::Digest> {
+        self.randomizer.as_ref()
+    }
+
     /// Opens the attempt of `replace`.
     fn replace(&mut self, replace: &Replace) -> Outcome {
         if self.installed().is_none() {

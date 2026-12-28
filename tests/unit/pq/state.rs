@@ -39,18 +39,23 @@ pub(crate) fn commands(signers: &[PrivateKey], config: &Config) -> Vec<Command> 
 
 /// A key dealt for a ceremony: the ceremony's commands ([`commands`]), and what a replacement
 /// of one of its keyholders needs of it.
-struct Dealt {
-    commands: Vec<Command>,
+pub(crate) struct Dealt {
+    pub(crate) commands: Vec<Command>,
     /// The keyholders' shares, by index.
-    shares: Vec<Share>,
-    manifest: Manifest,
+    pub(crate) shares: Vec<Share>,
+    pub(crate) manifest: Manifest,
     /// The record and the path of the check's leaf.
     first: LeafProof,
     /// The check's randomizer.
-    randomizer: xmss::Digest,
+    pub(crate) randomizer: xmss::Digest,
+    pub(crate) public: threshold::Public,
+    pub(crate) cpk: Vec<u8>,
 }
 
-fn dealt(signers: &[PrivateKey], config: &Config) -> Dealt {
+/// The seed of the VRF tree of a key that [`dealt`] deals.
+pub(crate) const VRF_SEED: vrf::Seed = [9; 32];
+
+pub(crate) fn dealt(signers: &[PrivateKey], config: &Config) -> Dealt {
     let keys: Vec<_> = signers
         .iter()
         .map(|_| RecipientKey::generate().unwrap())
@@ -69,7 +74,8 @@ fn dealt(signers: &[PrivateKey], config: &Config) -> Dealt {
             recipient: key.public().digest(),
         })
         .collect();
-    let root = vrf::Tree::build(&[9; 32], u32::from(config.vrf_depth), 0, 1).root();
+    let depth = u32::from(config.vrf_depth);
+    let root = vrf::Tree::build(&VRF_SEED, depth, 0, 1).validator_root();
     let manifest = Manifest::new(
         config.id.clone(),
         config.threshold,
@@ -104,6 +110,8 @@ fn dealt(signers: &[PrivateKey], config: &Config) -> Dealt {
         manifest,
         first,
         randomizer,
+        public: dealt.public,
+        cpk,
     }
 }
 
@@ -613,7 +621,7 @@ fn a_registration_signs_the_chain_the_validator_and_the_key() {
 // Replacing a keyholder of an installed key.
 
 /// Seven signers in the order of their share indices, and a 5-of-7 ceremony of eight leaves.
-fn seven() -> (Vec<PrivateKey>, Config) {
+pub(crate) fn seven() -> (Vec<PrivateKey>, Config) {
     let mut signers: Vec<_> = (0..7).map(PrivateKey::from_seed).collect();
     signers.sort_by_key(|signer| signer.public_key());
     let config = Config {
@@ -629,20 +637,20 @@ fn seven() -> (Vec<PrivateKey>, Config) {
 }
 
 /// The 3-of-4 ceremony of [`ceremony`], with eight leaves.
-fn four() -> (Vec<PrivateKey>, Config) {
+pub(crate) fn four() -> (Vec<PrivateKey>, Config) {
     let (signers, mut config) = ceremony();
     config.log_leaves = 3;
     (signers, config)
 }
 
 /// A node that is no keyholder of the ceremonies of these tests.
-fn node(number: u64) -> PrivateKey {
+pub(crate) fn node(number: u64) -> PrivateKey {
     PrivateKey::from_seed(1000 + number)
 }
 
 /// An installed key whose keyholders are replaced: the state, and each share with its holder.
-struct Key {
-    state: State,
+pub(crate) struct Key {
+    pub(crate) state: State,
     config: Config,
     holders: Vec<PrivateKey>,
     shares: Vec<Share>,
@@ -653,7 +661,7 @@ struct Key {
 }
 
 impl Key {
-    fn installed((signers, config): (Vec<PrivateKey>, Config)) -> Self {
+    pub(crate) fn installed((signers, config): (Vec<PrivateKey>, Config)) -> Self {
         let dealt = dealt(&signers, &config);
         let mut state = State::default();
         for command in &dealt.commands {
@@ -672,11 +680,11 @@ impl Key {
         }
     }
 
-    fn ceremony(&self) -> &Ceremony {
+    pub(crate) fn ceremony(&self) -> &Ceremony {
         self.state.get(&self.config.id).unwrap()
     }
 
-    fn apply(&mut self, command: &Command) -> Outcome {
+    pub(crate) fn apply(&mut self, command: &Command) -> Outcome {
         self.state.apply(command, &self.config.participants, 9)
     }
 
@@ -691,7 +699,7 @@ impl Key {
     }
 
     /// The key's next replacement: `new` takes the share `index`, the holders `helpers` help.
-    fn replacement(&self, index: u8, new: &PrivateKey, helpers: &[u8]) -> Replace {
+    pub(crate) fn replacement(&self, index: u8, new: &PrivateKey, helpers: &[u8]) -> Replace {
         let helpers = helpers.iter().map(|helper| self.identity(*helper));
         Replace {
             ceremony: self.config.id.clone(),
@@ -712,7 +720,7 @@ impl Key {
     /// What the nodes submit for the attempt of `replace`, in order: the new keyholder's key,
     /// each helper's statement, the new keyholder's. With the share the new keyholder made of
     /// the parts. A helper without mask keys for the share makes them, and holds them at once.
-    fn attempt(&mut self, replace: &Replace, new: &PrivateKey) -> (Vec<Command>, Share) {
+    pub(crate) fn attempt(&mut self, replace: &Replace, new: &PrivateKey) -> (Vec<Command>, Share) {
         let (n, t) = (self.holders.len() as u8, self.config.threshold);
         let position = |node: &PublicKey| {
             self.holders

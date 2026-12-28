@@ -1,6 +1,11 @@
-//! Runs this node's side of every leanXMSS dealer ceremony (`node`): it learns about ceremonies
-//! from the executor (committed state only), submits this node's commands through consensus, and
-//! reads the dealer's files from it, and serves its own, over the leanXMSS p2p channel (`wire`).
+//! Runs this node's side of every leanXMSS dealer ceremony, and of every replacement of a
+//! keyholder of an installed key (`node`): it learns about ceremonies from the executor
+//! (committed state only), submits this node's commands through consensus, and reads other
+//! nodes' files, and serves its own, over the leanXMSS p2p channel (`wire`).
+//!
+//! A ceremony is held until its key is installed, and held again while an attempt of a
+//! replacement is open. At every change of an installed key the node erases the files of the key
+//! that are no longer in use (`Node::tidy`).
 //!
 //! One step runs at a time: a keyholder that fetches a key, and a dealer that makes one, do
 //! nothing else here until it is done. Peers' reads of this node's files do not wait for it: the
@@ -10,10 +15,16 @@
 use super::{
     node::{Error, File, Node, PIECE, Source, Trust},
     signing,
-    state::{Ceremony, Command},
+    state::{Ceremony, Command, Replace},
     wire,
 };
-use crate::{anchor::AnchorStore, attestation::Attester, dkg::CeremonyId, executor, vault::Cipher};
+use crate::{
+    anchor::AnchorStore,
+    attestation::Attester,
+    dkg::{CeremonyId, approval::Approvals},
+    executor,
+    vault::Cipher,
+};
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::{
     Signer as _,
@@ -97,25 +108,25 @@ impl Pending {
     }
 }
 
-/// The files of `peer`, read over the channel.
+/// The files of other nodes, read over the channel.
 struct Remote<'a, C, S> {
     clock: &'a C,
     sender: &'a Mutex<S>,
     pending: &'a Pending,
-    peer: &'a PublicKey,
 }
 
 impl<C: Clock, S: Sender<PublicKey = PublicKey>> Remote<'_, C, S> {
-    /// One read from the peer: `None` if it did not answer in time, `Some(None)` if it answered
+    /// One read from `peer`: `None` if it did not answer in time, `Some(None)` if it answered
     /// that it has no such bytes.
     async fn ask(
         &self,
+        peer: &PublicKey,
         ceremony: &CeremonyId,
         file: File,
         offset: u64,
         len: u32,
     ) -> Option<Option<Vec<u8>>> {
-        let (id, response) = self.pending.register(self.peer.clone());
+        let (id, response) = self.pending.register(peer.clone());
         let request = wire::Message::Request {
             id,
             ceremony: ceremony.clone(),
@@ -124,7 +135,7 @@ impl<C: Clock, S: Sender<PublicKey = PublicKey>> Remote<'_, C, S> {
             len,
         };
         self.sender.lock().expect("not poisoned").send(
-            Recipients::One(self.peer.clone()),
+            Recipients::One(peer.clone()),
             request.encode(),
             false,
         );
@@ -141,12 +152,13 @@ impl<C: Clock, S: Sender<PublicKey = PublicKey>> Remote<'_, C, S> {
 impl<C: Clock, S: Sender<PublicKey = PublicKey>> Source for Remote<'_, C, S> {
     async fn read(
         &self,
+        peer: &PublicKey,
         ceremony: &CeremonyId,
         file: File,
         offset: u64,
         len: u32,
     ) -> Option<Vec<u8>> {
-        self.ask(ceremony, file, offset, len).await.flatten()
+        self.ask(peer, ceremony, file, offset, len).await.flatten()
     }
 }
 
@@ -159,8 +171,13 @@ pub struct Actor<E: Storage + Spawner + Clock, S> {
     view: View,
     /// The last command submitted for a ceremony, and the tick it was submitted at.
     submitted: BTreeMap<CeremonyId, (Command, u64)>,
-    /// Ceremonies this node cannot finish.
-    failed: BTreeSet<CeremonyId>,
+    /// What this node cannot finish: a ceremony (`None`), or the attempt of this replacement of
+    /// a keyholder of its key. The next attempt is another one.
+    failed: BTreeMap<CeremonyId, Option<Replace>>,
+    /// As a helper: why this node gives no part yet, said once and not at every block.
+    waiting: BTreeMap<CeremonyId, String>,
+    /// The installed keys that changed in the state since their files were last tidied.
+    changed: BTreeMap<CeremonyId, Ceremony>,
     /// Whether this node may take part: it has an anchor to bind the key's leaves.
     anchored: bool,
     /// Development: the reads from a peer that were asked for.
@@ -171,7 +188,8 @@ pub struct Actor<E: Storage + Spawner + Clock, S> {
 /// The open ceremonies as the actor read them from its mailbox, and which have a step due.
 #[derive(Default)]
 struct View {
-    /// The ceremonies that have not installed a key, as committed.
+    /// The ceremonies that have not installed a key, and those whose key has an open attempt of
+    /// a replacement, as committed.
     open: BTreeMap<CeremonyId, Ceremony>,
     /// The blocks applied.
     ticks: u64,
@@ -180,7 +198,8 @@ struct View {
 }
 
 impl View {
-    /// Reads `message`; returns the ceremony it closes (installed or failed), if any.
+    /// Reads `message`; returns the ceremony it closes, if any: it failed, or its key is
+    /// installed and has no open attempt.
     fn read(&mut self, message: Message) -> Option<CeremonyId> {
         let ceremony = match message {
             Message::Tick => {
@@ -193,20 +212,32 @@ impl View {
             Message::Read { .. } | Message::Fetch { .. } => return None,
         };
         let id = ceremony.config.id.clone();
-        if !ceremony.failed() && ceremony.installed().is_none() {
+        let replacing = ceremony.attempt().is_some_and(|attempt| !attempt.failed());
+        if !ceremony.failed() && (ceremony.installed().is_none() || replacing) {
             self.open.insert(id.clone(), ceremony);
             self.due.insert(id);
             return None;
         }
         self.due.remove(&id);
-        if self.open.remove(&id).is_some() {
-            match ceremony.installed() {
-                Some((key, _)) => {
+        if let Some(before) = self.open.remove(&id) {
+            match (ceremony.installed(), before.installed().is_some()) {
+                (None, _) => {
+                    warn!(ceremony = %id, "leanXMSS ceremony failed: a quorum's signature does not verify");
+                }
+                (Some((key, _)), false) => {
                     let key = hex::encode(key.to_bytes());
                     info!(ceremony = %id, key, "leanXMSS key installed");
                 }
-                None => {
-                    warn!(ceremony = %id, "leanXMSS ceremony failed: a quorum's signature does not verify");
+                (Some(_), true) if ceremony.attempt().is_some() => {
+                    warn!(ceremony = %id, "leanXMSS replacement failed: a quorum's signature does not verify, the keyholder stays");
+                }
+                (Some(_), true) => {
+                    let holders: Vec<_> = ceremony
+                        .holders()
+                        .iter()
+                        .map(crate::admin::format_key)
+                        .collect();
+                    info!(ceremony = %id, ?holders, "leanXMSS keyholder replaced");
                 }
             }
         }
@@ -229,6 +260,11 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                 for asked in std::mem::take(&mut self.asked) {
                     self.develop(asked, &clock).await;
                 }
+                for (id, ceremony) in std::mem::take(&mut self.changed) {
+                    if let Err(error) = self.node.tidy(&ceremony).await {
+                        warn!(ceremony = %id, %error, "leanXMSS key: its files could not be tidied");
+                    }
+                }
                 let Some(id) = self.view.due.pop_first() else {
                     break;
                 };
@@ -243,19 +279,26 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
             self.asked.push(message);
             return;
         }
+        // A key that had no replacement has nothing to tidy.
+        if let Message::Ceremony(ceremony) = &message
+            && ceremony.attempts() > 0
+        {
+            self.changed
+                .insert(ceremony.config.id.clone(), ceremony.clone());
+        }
         if let Some(closed) = self.view.read(message) {
             self.submitted.remove(&closed);
+            self.waiting.remove(&closed);
         }
     }
 
     /// Development: a read from a peer, asked for through the API.
     #[cfg(feature = "dev-api")]
     async fn develop(&mut self, asked: Message, clock: &impl Clock) {
-        let remote = |peer| Remote {
+        let remote = Remote {
             clock,
             sender: &self.sender,
             pending: &self.pending,
-            peer,
         };
         match asked {
             Message::Read {
@@ -263,7 +306,7 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                 peer,
                 response,
             } => {
-                let answer = remote(&peer).ask(&ceremony, File::Public, 0, 1).await;
+                let answer = remote.ask(&peer, &ceremony, File::Public, 0, 1).await;
                 let _ = response.send(answer.map(|bytes| bytes.is_some()));
             }
             Message::Fetch {
@@ -278,7 +321,7 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                         Err("this node has the key's public file".to_string())
                     }
                     Some(manifest) => {
-                        let fetched = self.node.fetch(manifest, &remote(&peer)).await;
+                        let fetched = self.node.fetch(manifest, &remote, &peer).await;
                         fetched.map_err(|error| error.to_string())
                     }
                 };
@@ -293,21 +336,23 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
         let Some(ceremony) = self.view.open.get(id) else {
             return;
         };
-        if self.failed.contains(id) {
+        // What a failure is of: the ceremony, or the open attempt of a replacement.
+        let open = ceremony.attempt().filter(|attempt| !attempt.failed());
+        let of = open.map(|attempt| attempt.replace.clone());
+        if self.failed.get(id) == Some(&of) {
             return;
         }
         if !self.anchored {
             warn!(ceremony = %id, "leanXMSS ceremony: this node cannot finish it: a leanXMSS key needs the anchor (--anchor)");
-            self.failed.insert(id.clone());
+            self.failed.insert(id.clone(), of);
             return;
         }
-        let dealer = Remote {
+        let peers = Remote {
             clock,
             sender: &self.sender,
             pending: &self.pending,
-            peer: &ceremony.config.dealer,
         };
-        match self.node.advance(ceremony, &dealer, rng).await {
+        match self.node.advance(ceremony, &peers, rng).await {
             Ok(None) => {}
             Ok(Some(command)) => {
                 let waits = self.submitted.get(id).is_some_and(|(last, at)| {
@@ -325,17 +370,27 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
             Err(error @ (Error::Missing(_) | Error::TimedOut(_) | Error::Storage(_))) => {
                 debug!(ceremony = %id, %error, "leanXMSS ceremony: not yet");
             }
+            // The operator may approve yet, and the anchor answer: the next block tries again.
+            Err(error @ (Error::NotApproved(_) | Error::Anchor(_))) => {
+                let error = error.to_string();
+                if self.waiting.get(id) != Some(&error) {
+                    warn!(ceremony = %id, %error, "leanXMSS replacement: this node gives no part yet");
+                    self.waiting.insert(id.clone(), error);
+                }
+            }
             Err(error) => {
                 warn!(ceremony = %id, %error, "leanXMSS ceremony: this node cannot finish it");
-                self.failed.insert(id.clone());
+                self.failed.insert(id.clone(), of);
             }
         }
     }
 }
 
 /// Starts this node's leanXMSS actor on `channel`, the `(sender, receiver)` of [`CHANNEL`]: it
-/// keeps its files in the partition `<prefix>-pq`. `attestation` is the node's attester, for the
-/// manifests it deals, and its policy for other dealers (`Node::attested`).
+/// keeps its files in the partition `<prefix>-pq`. `local` is the node's attester, for the
+/// manifests it deals, its policy for other dealers (`Node::attested`), and its operator's
+/// approvals of new keyholders: without one this node gives no part of a share
+/// (`Node::guarded`).
 ///
 /// With it starts the node's signing actor (`signing`), which reads the same files; the client
 /// asks it for signatures. `keyholder` is the node's BLS keyholder actor, which writes its
@@ -346,7 +401,7 @@ pub fn start<E, S, R>(
     prefix: &str,
     signer: PrivateKey,
     cipher: Option<Cipher>,
-    attestation: (Option<Arc<Attester>>, Option<Trust>),
+    local: (Option<Arc<Attester>>, Option<Trust>, Approvals),
     (executor, keyholder, anchor): (
         executor::Client,
         Option<crate::dkg::actor::Client>,
@@ -385,7 +440,9 @@ where
     let _ = executor.watch_pq(actor.clone());
     #[cfg(feature = "dev-api")]
     let ceremonies = actor.clone();
-    let node = files(context.child("files")).attested(attestation.0, attestation.1);
+    let node = files(context.child("files"))
+        .attested(local.0, local.1)
+        .guarded(local.2, anchor.clone());
     let actor_handle = context.child("actor").spawn({
         let actor = Actor {
             node,
@@ -395,7 +452,9 @@ where
             pending: pending.clone(),
             view: View::default(),
             submitted: BTreeMap::new(),
-            failed: BTreeSet::new(),
+            failed: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            changed: BTreeMap::new(),
             anchored: anchor.is_some() || crate::hooks::pq_without_anchor(),
             #[cfg(feature = "dev-api")]
             asked: Vec::new(),
@@ -418,7 +477,7 @@ where
                     len,
                 }) => {
                     let bytes = files_served
-                        .read(&ceremony, file, offset, len.min(PIECE))
+                        .read(&from, &ceremony, file, offset, len.min(PIECE))
                         .await;
                     let response = wire::Message::Response { id, bytes };
                     responses.send(Recipients::One(from), response.encode(), false);
@@ -449,7 +508,7 @@ mod tests {
     use super::*;
     use crate::pq::state::{
         State,
-        tests::{ceremony, commands},
+        tests::{Key, ceremony, commands, four, node},
     };
 
     /// Fifty blocks and two changes queued while a step ran: the next steps each ceremony once,
@@ -484,5 +543,38 @@ mod tests {
         assert!(view.open.is_empty() && view.due.is_empty());
         view.read(Message::Tick);
         assert!(view.due.is_empty());
+    }
+
+    /// An installed key is held again while an attempt of a replacement is open, and let go
+    /// when the attempt ends.
+    #[test]
+    fn an_open_attempt_holds_an_installed_key_again() {
+        let mut key = Key::installed(four());
+        let id = key.ceremony().config.id.clone();
+        let mut view = View::default();
+        let read =
+            |view: &mut View, key: &Key| view.read(Message::Ceremony(key.ceremony().clone()));
+        assert_eq!(read(&mut view, &key), Some(id.clone()));
+        assert!(view.open.is_empty());
+
+        let new = node(1);
+        let replace = key.replacement(3, &new, &[0, 1, 2]);
+        key.apply(&Command::Replace(replace.clone())).unwrap();
+        assert_eq!(read(&mut view, &key), None);
+        assert_eq!(view.due.iter().collect::<Vec<_>>(), [&id]);
+        view.due.clear();
+        view.read(Message::Tick);
+        assert_eq!(view.due.iter().collect::<Vec<_>>(), [&id]);
+
+        let (commands, _) = key.attempt(&replace, &new);
+        let (last, before) = commands.split_last().unwrap();
+        for command in before {
+            key.apply(command).unwrap();
+            assert_eq!(read(&mut view, &key), None);
+        }
+        key.apply(last).unwrap();
+        assert_eq!(key.ceremony().holds(&new.public_key()), Some(3));
+        assert_eq!(read(&mut view, &key), Some(id));
+        assert!(view.open.is_empty() && view.due.is_empty());
     }
 }
