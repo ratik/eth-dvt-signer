@@ -1142,6 +1142,7 @@ pub fn describe(command: &Command) -> String {
                 "pass over the leaves below {leaf} of the leanXMSS key of the ceremony \
                  {ceremony}: they sign nothing, ever"
             ),
+            crate::pq::state::Command::Replace(replace) => replace.describe(),
             other => format!("{other:?}"),
         },
         Command::Reconfigure(change) => format!(
