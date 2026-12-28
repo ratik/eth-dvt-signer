@@ -47,6 +47,22 @@ pub enum Message {
     Ceremony(Ceremony),
     /// A block was applied.
     Tick,
+    /// Development: whether `peer` answers a read of the ceremony's public file on the channel,
+    /// and whether it has the file.
+    #[cfg(feature = "dev-api")]
+    Read {
+        ceremony: CeremonyId,
+        peer: PublicKey,
+        response: oneshot::Sender<Option<bool>>,
+    },
+    /// Development: fetch the public file and `cpk` of `ceremony` from `peer`, check them
+    /// against its manifest and store them. For a node that has neither.
+    #[cfg(feature = "dev-api")]
+    Fetch {
+        ceremony: Ceremony,
+        peer: PublicKey,
+        response: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// The reads that wait for a response: `(the peer asked, where its answer goes)` by request id.
@@ -89,14 +105,16 @@ struct Remote<'a, C, S> {
     peer: &'a PublicKey,
 }
 
-impl<C: Clock, S: Sender<PublicKey = PublicKey>> Source for Remote<'_, C, S> {
-    async fn read(
+impl<C: Clock, S: Sender<PublicKey = PublicKey>> Remote<'_, C, S> {
+    /// One read from the peer: `None` if it did not answer in time, `Some(None)` if it answered
+    /// that it has no such bytes.
+    async fn ask(
         &self,
         ceremony: &CeremonyId,
         file: File,
         offset: u64,
         len: u32,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Option<Vec<u8>>> {
         let (id, response) = self.pending.register(self.peer.clone());
         let request = wire::Message::Request {
             id,
@@ -111,12 +129,24 @@ impl<C: Clock, S: Sender<PublicKey = PublicKey>> Source for Remote<'_, C, S> {
             false,
         );
         select! {
-            response = response => response.ok().flatten(),
+            response = response => response.ok(),
             _ = self.clock.sleep(READ_TIMEOUT) => {
                 self.pending.forget(id);
                 None
             },
         }
+    }
+}
+
+impl<C: Clock, S: Sender<PublicKey = PublicKey>> Source for Remote<'_, C, S> {
+    async fn read(
+        &self,
+        ceremony: &CeremonyId,
+        file: File,
+        offset: u64,
+        len: u32,
+    ) -> Option<Vec<u8>> {
+        self.ask(ceremony, file, offset, len).await.flatten()
     }
 }
 
@@ -133,6 +163,9 @@ pub struct Actor<E: Storage + Spawner + Clock, S> {
     failed: BTreeSet<CeremonyId>,
     /// Whether this node may take part: it has an anchor to bind the key's leaves.
     anchored: bool,
+    /// Development: the reads from a peer that were asked for.
+    #[cfg(feature = "dev-api")]
+    asked: Vec<Message>,
 }
 
 /// The open ceremonies as the actor read them from its mailbox, and which have a step due.
@@ -156,6 +189,8 @@ impl View {
                 return None;
             }
             Message::Ceremony(ceremony) => ceremony,
+            #[cfg(feature = "dev-api")]
+            Message::Read { .. } | Message::Fetch { .. } => return None,
         };
         let id = ceremony.config.id.clone();
         if !ceremony.failed() && ceremony.installed().is_none() {
@@ -190,6 +225,10 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                 while let Ok(message) = self.mailbox.try_recv() {
                     self.read(message);
                 }
+                #[cfg(feature = "dev-api")]
+                for asked in std::mem::take(&mut self.asked) {
+                    self.develop(asked, &clock).await;
+                }
                 let Some(id) = self.view.due.pop_first() else {
                     break;
                 };
@@ -199,8 +238,53 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
     }
 
     fn read(&mut self, message: Message) {
+        #[cfg(feature = "dev-api")]
+        if matches!(message, Message::Read { .. } | Message::Fetch { .. }) {
+            self.asked.push(message);
+            return;
+        }
         if let Some(closed) = self.view.read(message) {
             self.submitted.remove(&closed);
+        }
+    }
+
+    /// Development: a read from a peer, asked for through the API.
+    #[cfg(feature = "dev-api")]
+    async fn develop(&mut self, asked: Message, clock: &impl Clock) {
+        let remote = |peer| Remote {
+            clock,
+            sender: &self.sender,
+            pending: &self.pending,
+            peer,
+        };
+        match asked {
+            Message::Read {
+                ceremony,
+                peer,
+                response,
+            } => {
+                let answer = remote(&peer).ask(&ceremony, File::Public, 0, 1).await;
+                let _ = response.send(answer.map(|bytes| bytes.is_some()));
+            }
+            Message::Fetch {
+                ceremony,
+                peer,
+                response,
+            } => {
+                let id = &ceremony.config.id;
+                let fetched = match ceremony.manifest() {
+                    None => Err("the ceremony has no manifest".to_string()),
+                    Some(_) if self.node.public_file(id).await.is_some() => {
+                        Err("this node has the key's public file".to_string())
+                    }
+                    Some(manifest) => {
+                        let fetched = self.node.fetch(manifest, &remote(&peer)).await;
+                        fetched.map_err(|error| error.to_string())
+                    }
+                };
+                let _ = response.send(fetched);
+            }
+            Message::Ceremony(_) | Message::Tick => {}
         }
     }
 
@@ -299,6 +383,8 @@ where
     let pending = Pending::default();
     // The executor sends every ceremony of the state now, and each change after.
     let _ = executor.watch_pq(actor.clone());
+    #[cfg(feature = "dev-api")]
+    let ceremonies = actor.clone();
     let node = files(context.child("files")).attested(attestation.0, attestation.1);
     let actor_handle = context.child("actor").spawn({
         let actor = Actor {
@@ -311,6 +397,8 @@ where
             submitted: BTreeMap::new(),
             failed: BTreeSet::new(),
             anchored: anchor.is_some() || crate::hooks::pq_without_anchor(),
+            #[cfg(feature = "dev-api")]
+            asked: Vec::new(),
         };
         move |context| {
             let clock = context.child("clock");
@@ -350,7 +438,10 @@ where
         }
     });
     let handles = vec![actor_handle, receiver_handle, signing_handle];
-    (handles, signing::Client::new(signing))
+    let client = signing::Client::new(signing);
+    #[cfg(feature = "dev-api")]
+    let client = client.with_ceremonies(ceremonies);
+    (handles, client)
 }
 
 #[cfg(test)]

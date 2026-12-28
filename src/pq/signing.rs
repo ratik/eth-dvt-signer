@@ -940,7 +940,12 @@ pub enum Message {
 
 /// Asks this node to coordinate signatures.
 #[derive(Clone, Debug)]
-pub struct Client(mpsc::UnboundedSender<Message>);
+pub struct Client(
+    mpsc::UnboundedSender<Message>,
+    /// Development: the node's ceremony actor, which reads from peers.
+    #[cfg(feature = "dev-api")]
+    Option<mpsc::UnboundedSender<super::actor::Message>>,
+);
 
 impl Client {
     /// The signature of `message` by the installed key of `ceremony`, at the leaf consensus gave
@@ -1312,7 +1317,47 @@ where
 
 impl Client {
     pub fn new(mailbox: mpsc::UnboundedSender<Message>) -> Self {
-        Self(mailbox)
+        Self(
+            mailbox,
+            #[cfg(feature = "dev-api")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "dev-api")]
+    pub fn with_ceremonies(mut self, actor: mpsc::UnboundedSender<super::actor::Message>) -> Self {
+        self.1 = Some(actor);
+        self
+    }
+
+    /// Development: whether `peer` answers a read on the leanXMSS channel (`None` if not), and
+    /// whether it has the public file of `ceremony`.
+    #[cfg(feature = "dev-api")]
+    pub async fn read_from(&self, ceremony: CeremonyId, peer: PublicKey) -> Option<bool> {
+        let (response, receiver) = oneshot::channel();
+        let read = super::actor::Message::Read {
+            ceremony,
+            peer,
+            response,
+        };
+        self.1.as_ref()?.send(read).ok()?;
+        receiver.await.ok()?
+    }
+
+    /// Development: this node fetches the public file and `cpk` of `ceremony` from `peer`,
+    /// checks them against the manifest and stores them.
+    #[cfg(feature = "dev-api")]
+    pub async fn fetch_from(&self, ceremony: Ceremony, peer: PublicKey) -> Result<(), String> {
+        let (response, receiver) = oneshot::channel();
+        let fetch = super::actor::Message::Fetch {
+            ceremony,
+            peer,
+            response,
+        };
+        let stopped = || "the node is stopping".to_string();
+        let actor = self.1.as_ref().ok_or_else(stopped)?;
+        actor.send(fetch).map_err(|_| stopped())?;
+        receiver.await.map_err(|_| stopped())?
     }
 }
 

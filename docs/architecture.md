@@ -201,7 +201,7 @@ and cannot replace a beacon node or a validator client in signing tests.
    generation they use.
 7. **Replacing a lost keyholder (R2)**
    ([resharing.md](resharing.md#r2-replacing-a-lost-keyholder)). A node outside the committee runs
-   as a non-voting follower (a commonware secondary peer with a verifier-only consensus scheme) and
+   as a non-voting follower (a peer of every node, with a verifier-only consensus scheme) and
    keeps its own replicated state. The remaining keyholders reshare the key to it with an explicit
    dealer and player set, which their operators approved locally. R2 does not reconfigure the
    consensus committee: with one voter lost, consensus has no fault tolerance left until R3.

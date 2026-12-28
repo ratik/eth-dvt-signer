@@ -6,7 +6,9 @@
 
 use crate::{
     eth2::{block, refused, signed},
-    follower::{FOLLOWER, max_height, network_with_follower},
+    follower::{
+        FOLLOWER, SECOND_FOLLOWER, max_height, network_with_follower, network_with_two_followers,
+    },
     harness::{TestNetwork, approver_keys, approvers, peer::FakePeer},
     replace::replacement,
     reshare::crash_at,
@@ -644,5 +646,73 @@ fn r3_9_closing_an_epoch() {
     wait_above(&network, &[0, 1, 2], close + 3);
     for node in [0, 1, 2] {
         assert_eq!(epoch(&network, node), Some(0));
+    }
+}
+
+/// R3-10: an epoch changes in a network with two followers. E replaces D as a voter; F, the other
+/// follower, stops with the others at the end of epoch 0 and, restarted, follows epoch 1. With
+/// `pq`: after the change every node is still a peer of every other on the leanXMSS channel, and
+/// E, a voter now that holds no file of a key of epoch 0, fetches them from the follower F.
+#[test]
+fn r3_10_one_of_two_followers_becomes_a_voter() {
+    const F: usize = SECOND_FOLLOWER;
+    let network = network_with_two_followers();
+    network.wait_for_ready(&network.all());
+    network.wait_until("some history", || {
+        network.height(F).is_some_and(|height| height >= 3)
+    });
+    // A leanXMSS key of epoch 0's committee. F takes its public files from a voter.
+    #[cfg(feature = "pq")]
+    const CEREMONY: &str = "approved.r3-10";
+    #[cfg(feature = "pq")]
+    {
+        crate::follower::leanxmss_key(&network, CEREMONY);
+        let (code, body) = crate::follower::fetch(&network, F, 1, CEREMONY);
+        assert_eq!(code, 200, "{body}");
+    }
+    network.stop_node(D);
+    let height = max_height(&network, &[0, 1, 2]);
+    wait_above(&network, &[0, 1, 2], height + 1);
+
+    let (status, answer) = reconfigure(&network, 0, D, E);
+    assert_eq!(status, 202, "{answer}");
+    let nodes = [0, 1, 2, E, F];
+    for node in nodes {
+        restart_after(&network, node, engine::EXIT_RECONFIGURED);
+    }
+    // `switched` checks each node's committee, its boundary, and that only the committee votes.
+    let boundary = switched(&network, &nodes);
+    wait_above(&network, &nodes, boundary + 3);
+    assert_eq!(consensus(&network, E)["voting"], true);
+    assert_eq!(consensus(&network, F)["voting"], false);
+    let (_, me) = network.get(F, "/identity");
+    assert!(me["participant_index"].is_null(), "{me}");
+    network.wait_until("E to lead a view of epoch 1", || {
+        network.log(E).contains("proposing a block")
+    });
+    assert_eq!(network.count(F, "proposing a block"), 0);
+
+    // F restarts in epoch 1 and catches up from the new committee.
+    network.stop_node(F);
+    let missed = max_height(&network, &NEW_COMMITTEE);
+    wait_above(&network, &NEW_COMMITTEE, missed + 5);
+    network.start_node(F);
+    network.wait_for_ready(&[F]);
+    let tip = max_height(&network, &NEW_COMMITTEE);
+    wait_above(&network, &[F], tip);
+
+    #[cfg(feature = "pq")]
+    {
+        // E was no keyholder of that key: it has no file of it, and A and F have.
+        for from in [0, E, F] {
+            for to in [0, E, F].into_iter().filter(|to| *to != from) {
+                let has = crate::follower::reads(&network, from, to, CEREMONY);
+                assert_eq!(has, to != E, "node {from} read from node {to}");
+            }
+        }
+        // A voter fetches from a follower, in several reads.
+        let (code, body) = crate::follower::fetch(&network, E, F, CEREMONY);
+        assert_eq!(code, 200, "{body}");
+        assert!(crate::follower::reads(&network, 0, E, CEREMONY));
     }
 }

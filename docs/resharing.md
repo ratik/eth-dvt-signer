@@ -386,14 +386,15 @@ The two roles are separate:
 
 E runs the same binary as a **follower**, started with `--followers 1` (node `participants + j`).
 Every node of the network uses the same `--participants` and `--followers`. The table below was
-checked against the commonware 2026.9.0 sources (the pin is 2026.10.0 now):
+checked against the commonware 2026.9.0 sources, and its two rows on peers against 2026.10.0, the
+pin:
 
 | Need | How (commonware) |
 | --- | --- |
-| Connectivity without joining the committee | p2p `lookup` tracks the committee as **primary** peers and followers as **secondary** peers (`AddressableTrackedPeers`). Secondary peers are accepted when they dial in, and receive `Recipients::All` traffic on their connections; nobody dials them. E dials the voters. |
+| Connectivity without joining the committee | Every node tracks every node, voter or follower, as a **primary** peer of p2p `lookup` (`AddressableTrackedPeers::primary`), and every node tracks the same set. Each dials each, so E is connected to the voters and to every other follower. A primary peer is one that is dialed and whose broadcast blocks are cached. Who votes is decided by the epoch's committee, not by the peer set. Until 2026-12-28 followers were secondary peers, which nobody dials, and two followers had no connection. |
 | Every channel registered | A message on an unregistered channel makes `lookup` drop the connection. So E runs the full engine and registers every channel. |
 | Finalized blocks, verified against A, B, C, D | E's simplex engine uses `ed25519::Scheme::verifier(committee)`: it verifies votes and certificates but cannot sign. `sign` returns nothing without a key, simplex skips voting when `me()` is `None`, and the round-robin leaders are committee members only. Voters broadcast votes and certificates with `Recipients::All`, so E receives them. |
-| Blocks and backfill | Blocks are broadcast to all peers (`Recipients::All`) and cached from primary peers. Resolvers fetch from primary peers only and serve any connected peer, so E backfills from A, B, C. |
+| Blocks and backfill | Blocks are broadcast to all peers (`Recipients::All`). Resolvers fetch from any peer of the set and serve any connected peer, so E backfills from A, B, C, and from another follower that has the block. |
 | Applying blocks | Marshal (with the verifier scheme) delivers finalized blocks to E's executor. It applies them to E's own replicated state, with the same state machine as the voters'. |
 | Restart | E's journals and archives recover as a voter's do. It resumes above its durable finalized floor and catches up by backfill. |
 | Submitting transactions | E gossips its transactions (`ShareReady`) to the voters' mempools. It never proposes, so it gossips each one again every 4 applied blocks until a block contains it. |
@@ -570,6 +571,7 @@ signs only duties its own executor applied. It parks requests it has not applied
 | What | Tests |
 | --- | --- |
 | A follower joins without voting, applies the same state, restarts and catches up, submits a transaction (its first gossip dropped), and cannot vote, propose or count toward a quorum | `tests/e2e/follower.rs`, FOL-1 to FOL-5 |
+| Two followers: the leanXMSS channel carries reads between a voter and each follower and between the two followers, both ways, and a follower fetches a key's public file and `cpk` from the other (`pq`); a follower that fell behind catches up while the other follows, and both catch up when both fell behind | `tests/e2e/follower.rs`, FOL-6 and FOL-7 |
 | R2-CRYPTO-1 to 5 and 8, over 8 seeds: dealers A, B, C, players A, B, C, E; all three dealers required; D neither a dealer nor a player; the key unchanged byte for byte; any 3 new shares sign, 2 cannot, A, B, E sign without C; old and new partials never combine | `dkg::ceremony::tests::reshare::replace::replacing_a_lost_keyholder_keeps_the_key` |
 | Membership rules: dealers outside the generation, too few dealers, wrong player counts, a stale generation, idempotent and conflicting starts; D's log and an R1 log refused; the codec, with R1's encoding still read | `replace::replacement_membership_rules`, `types::tests::reshare_start_encodings` |
 | R2-CRYPTO-6: E refuses a dealing of another share, a value meant for another player, and a DKG dealing | `replace::invalid_replacement_dealings_are_refused` |

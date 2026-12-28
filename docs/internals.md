@@ -714,7 +714,7 @@ storage. It needs the `test-hooks` feature.
 | `readiness.rs` | recovery scenarios R1 and R6 ([recovery.md](recovery.md#9-tests)) |
 | `import.rs` | E2E-IMP-1 to E2E-IMP-3: the whole key import, and a batch registration ([key-import.md](key-import.md)) |
 | `reshare.rs` | E2E-RSH-1 to E2E-RSH-5, and 10 crash points ([resharing.md](resharing.md)) |
-| `follower.rs`, `replace.rs` | FOL-1 to FOL-5 and R2-E2E-1 to R2-E2E-6, with E restarted at four points ([resharing.md](resharing.md#tests)) |
+| `follower.rs`, `replace.rs` | FOL-1 to FOL-7 and R2-E2E-1 to R2-E2E-6, with E restarted at four points ([resharing.md](resharing.md#tests)) |
 | `reconfigure.rs` | R3-1 to R3-9 ([reconfiguration.md](reconfiguration.md#tests)) |
 | `admin.rs`, `exits.rs`, `forks.rs`, `horizon.rs`, `registrations.rs`, `gloas.rs` | approvers, exits and deposits, the fork schedule, the time horizon, builder registrations, Gloas ([administration.md](administration.md), [ethereum-signing.md](ethereum-signing.md)) |
 | `floor.rs`, `anchor.rs` | the restart floor; the WORM anchor `an_1` to `an_6`, and with `pq` the leanXMSS leaves `an_7` to `an_9` ([anchor.md](anchor.md#tests)) |

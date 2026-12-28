@@ -855,17 +855,12 @@ fn main() {
         let epoch = opened.epoch().clone();
         info!(epoch = epoch.epoch, committee = ?epoch.committee, "consensus epoch");
 
-        // The epoch's voters are primary peers (dialed); every other node is a secondary peer:
-        // accepted when it dials in and sent `Recipients::All` traffic, never dialed.
-        let (voters, others): (Vec<_>, Vec<_>) = everyone
-            .iter_pairs()
-            .map(|(key, address)| (key.clone(), address.clone()))
-            .partition(|(key, _)| epoch.committee.position(key).is_some());
-        let voters: Map<PublicKey, Address> =
-            voters.into_iter().try_collect().expect("unique keys");
-        let others: Map<PublicKey, Address> =
-            others.into_iter().try_collect().expect("unique keys");
-        oracle.track(epoch.epoch, AddressableTrackedPeers::new(voters, others));
+        // Every node, voter or follower, is a primary peer of every other: each dials each, so
+        // two followers are connected too (docs/resharing.md). In commonware 2026.10.0 a
+        // primary peer is one that is dialed and whose broadcasts are cached; consensus takes
+        // its voters from the epoch's committee, not from this set. Every node tracks the same
+        // set.
+        oracle.track(epoch.epoch, AddressableTrackedPeers::primary(everyone));
 
         let quota = Quota::per_second(NZU32!(1_000));
         let [votes, certificates, resolver] = engine::consensus_channels(epoch.epoch);

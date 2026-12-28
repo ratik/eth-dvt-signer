@@ -417,7 +417,11 @@ impl<E: Storage + Spawner + Clock> Node<E> {
 
     /// Fetches the public file and `cpk` from `source`, checks them against `manifest` and
     /// stores them.
-    async fn fetch(&self, manifest: &Manifest, source: &impl Source) -> Result<(), Error> {
+    pub(super) async fn fetch(
+        &self,
+        manifest: &Manifest,
+        source: &impl Source,
+    ) -> Result<(), Error> {
         let id = &manifest.ceremony;
         let len = Public::encoded_len(manifest.log_leaves);
         let mut bytes = Vec::with_capacity(len);
