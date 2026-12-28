@@ -1,6 +1,7 @@
 //! A leanXMSS dealer ceremony on real processes (research, `pq`): the approvers start it through
 //! the API, and the nodes run it over consensus and the leanXMSS p2p channel until every node
-//! has the key installed. Run with `--features test-hooks,pq`.
+//! has the key installed. Run with `--release --features test-hooks,pq`: in a debug build a
+//! signature now and then takes longer than a coordinator waits (docs/internals.md).
 //!
 //! Elsewhere: the ceremony's rules in `tests/unit/pq/state.rs`, a node's steps in
 //! `tests/unit/pq/node.rs`, and a signature by the installed key in `tests/pq.rs`.
