@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 1254" width="1254" height="1254" role="img" aria-labelledby="title">
+  <title id="title">eth-dvt-signer</title>
+  <defs>
+    <linearGradient id="nib">
+      <stop offset="50%" stop-color="#787EFC"/>
+      <stop offset="50%" stop-color="#4A37FD"/>
+    </linearGradient>
+  </defs>
+  <path fill="#DAC1FB" d="M614 105 229 697 613 546Z"/>
+  <path fill="#7275FB" fill-rule="evenodd" d="M640 105 1025 697 641 546Z M675 217 948 633 675 528Z"/>
+  <path fill="url(#nib)" d="M627 580 998 718 C781 774 649 991 642 1162 Q642 1170 630 1169 L633 854.672 A55 55 0 1 0 621 854.672 L624 1169 Q612 1170 612 1162 C605 991 473 774 256 718Z"/>
+</svg>
