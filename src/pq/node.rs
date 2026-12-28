@@ -1073,6 +1073,16 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         Ok(())
     }
 
+    pub fn identity(&self) -> PublicKey {
+        self.signer.public_key()
+    }
+
+    /// This node's share of the key of `ceremony`, as the state has it now. `None` if it holds
+    /// none.
+    pub async fn share(&self, ceremony: &Ceremony) -> Result<Option<Share>, Error> {
+        Ok(self.secrets(ceremony).await?.map(|(_, share)| share))
+    }
+
     /// This node as a keyholder of the installed key of `ceremony`. `None` if the key is not
     /// installed or this node holds no share of it now.
     pub async fn keyholder(

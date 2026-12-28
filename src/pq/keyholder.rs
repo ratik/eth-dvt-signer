@@ -99,6 +99,13 @@ impl<B: Blob> Keyholder<B> {
         self.share.index()
     }
 
+    /// Puts `share` in the place of this keyholder's: its share as it is after another
+    /// keyholder of the key was replaced, with the mask keys of that pair. The record of
+    /// openings stays open: it is never opened a second time beside a keyholder.
+    pub fn set_share(&mut self, share: Share) {
+        self.share = share;
+    }
+
     /// This keyholder's opening of `message` under `randomizer` for every quorum it is in, in
     /// the order of `tprf::quorums`.
     fn openings(&self, leaf: u32, randomizer: &Digest, message: &Message) -> Vec<Opening> {

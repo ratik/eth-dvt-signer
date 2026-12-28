@@ -7,6 +7,11 @@ use commonware_runtime::{Runner as _, deterministic};
 use rand::{SeedableRng as _, rngs::StdRng};
 
 impl<B: Blob> Keyholder<B> {
+    /// The bytes of the record of openings.
+    pub(crate) fn record_len(&self) -> u64 {
+        self.len
+    }
+
     /// The record of openings as an older copy of the storage has it: `leaf` is free.
     pub(crate) async fn put_back(&mut self, leaf: u32) {
         let at = u64::from(leaf) * RECORD_LEN as u64;

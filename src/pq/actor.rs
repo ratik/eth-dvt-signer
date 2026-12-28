@@ -178,6 +178,8 @@ pub struct Actor<E: Storage + Spawner + Clock, S> {
     waiting: BTreeMap<CeremonyId, String>,
     /// The installed keys that changed in the state since their files were last tidied.
     changed: BTreeMap<CeremonyId, Ceremony>,
+    /// The node's signing actor, which holds its shares in memory.
+    signing: mpsc::UnboundedSender<signing::Message>,
     /// Whether this node may take part: it has an anchor to bind the key's leaves.
     anchored: bool,
     /// Development: the reads from a peer that were asked for.
@@ -261,6 +263,16 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                     self.develop(asked, &clock).await;
                 }
                 for (id, ceremony) in std::mem::take(&mut self.changed) {
+                    // The keyholder in memory first: a node that holds the share no more ends
+                    // its sessions and drops it. Then its files go.
+                    let (done, seen) = oneshot::channel();
+                    let changed = signing::Message::Changed {
+                        ceremony: Box::new(ceremony.clone()),
+                        done,
+                    };
+                    if self.signing.send(changed).is_ok() {
+                        let _ = seen.await;
+                    }
                     if let Err(error) = self.node.tidy(&ceremony).await {
                         warn!(ceremony = %id, %error, "leanXMSS key: its files could not be tidied");
                     }
@@ -455,6 +467,7 @@ where
             failed: BTreeMap::new(),
             waiting: BTreeMap::new(),
             changed: BTreeMap::new(),
+            signing: signing.clone(),
             anchored: anchor.is_some() || crate::hooks::pq_without_anchor(),
             #[cfg(feature = "dev-api")]
             asked: Vec::new(),
