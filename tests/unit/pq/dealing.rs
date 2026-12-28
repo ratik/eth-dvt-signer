@@ -181,3 +181,93 @@ fn a_malformed_share_is_refused() {
     shape[..3].copy_from_slice(&[0, 4, 1]);
     assert!(Share::decode(Copying(&shape)).is_err());
 }
+
+/// The three other keyholders each seal their part of the fourth's share to a new node's key,
+/// and the share that node makes of the parts signs in the lost one's place.
+#[test]
+fn the_parts_of_a_lost_share_open_for_the_new_keyholder_and_make_it() {
+    let package = package("pq-1");
+    let (manifest, attempt) = (package.manifest.digest(), [7; 32]);
+    let new = RecipientKey::generate().unwrap();
+    let shares = &package.dealt.shares;
+    let mut parts = Vec::new();
+    for giver in &shares[..3] {
+        let part = giver.part(3).unwrap();
+        let sealed = seal_part(&part, &SEED, &manifest, &attempt, new.public()).unwrap();
+        let sealed = Sealed::decode(sealed.encode()).unwrap();
+        let (opened, seed) = open_part(&sealed, &manifest, &attempt, giver.index(), &new).unwrap();
+        assert_eq!((opened.encode(), *seed), (part.encode(), SEED));
+        parts.push(opened);
+    }
+    let rebuilt = Share::assemble(3, 4, 3, &parts).unwrap();
+
+    let key = package.dealt.public.key;
+    let randomizer = key.grind(100, &[9; xmss::N], &MESSAGE).unwrap().0;
+    let quorum = [&shares[1], &shares[2], &rebuilt];
+    let openings: Vec<_> = quorum
+        .into_iter()
+        .map(|share| threshold::open(share, &key, 0b1110, 100, &randomizer, &MESSAGE).unwrap())
+        .collect();
+    let record = package.cpk[100 * RECORD_LEN..][..RECORD_LEN]
+        .try_into()
+        .unwrap();
+    let public = &package.dealt.public;
+    assert!(threshold::combine(public, record, 100, &randomizer, &MESSAGE, &openings).is_some());
+}
+
+#[test]
+fn a_part_opens_with_the_key_of_its_attempt_as_its_givers_only() {
+    let package = package("pq-1");
+    let (manifest, attempt) = (package.manifest.digest(), [7; 32]);
+    let new = RecipientKey::generate().unwrap();
+    let part = package.dealt.shares[1].part(3).unwrap();
+    let sealed = seal_part(&part, &SEED, &manifest, &attempt, new.public()).unwrap();
+    assert!(open_part(&sealed, &manifest, &attempt, 1, &new).is_ok());
+    let fails = |opened: Result<(Part, Zeroizing<vrf::Seed>), Error>| opened.unwrap_err();
+
+    // Another key, another attempt, another manifest, as another keyholder's part.
+    let other = RecipientKey::generate().unwrap();
+    let opened = open_part(&sealed, &manifest, &attempt, 1, &other);
+    assert_eq!(fails(opened), Error::Decrypt);
+    let opened = open_part(&sealed, &manifest, &[8; 32], 1, &new);
+    assert_eq!(fails(opened), Error::Decrypt);
+    let opened = open_part(&sealed, &[0; 32], &attempt, 1, &new);
+    assert_eq!(fails(opened), Error::Decrypt);
+    let opened = open_part(&sealed, &manifest, &attempt, 2, &new);
+    assert_eq!(fails(opened), Error::Decrypt);
+
+    // A part is no dealt share, and a dealt share no part, with one key for both.
+    let keyholder = &package.keys[1];
+    let as_part = seal_part(&part, &SEED, &manifest, &attempt, keyholder.public()).unwrap();
+    assert_eq!(
+        open(&as_part, &package.manifest, 1, keyholder).unwrap_err(),
+        Error::Decrypt
+    );
+    let share = &package.dealt.shares[1];
+    let dealt = seal(share, &SEED, &package.manifest, keyholder.public()).unwrap();
+    let opened = open_part(&dealt, &manifest, &attempt, 1, keyholder);
+    assert_eq!(fails(opened), Error::Decrypt);
+
+    // Any changed part of it.
+    let changed: [fn(&mut Sealed); 3] = [
+        |sealed| sealed.kem_ciphertext[0] ^= 1,
+        |sealed| sealed.encapsulated[0] ^= 1,
+        |sealed| sealed.ciphertext[0] ^= 1,
+    ];
+    for change in changed {
+        let mut sealed = sealed.clone();
+        change(&mut sealed);
+        let opened = open_part(&sealed, &manifest, &attempt, 1, &new);
+        assert_eq!(fails(opened), Error::Decrypt);
+    }
+
+    // A keyholder that seals another's part as its own: with it would come mask keys of a pair
+    // it is not of.
+    let anothers = package.dealt.shares[2].part(3).unwrap();
+    let plaintext = [&SEED[..], &anothers.encode()].concat();
+    let to = new.public().digest();
+    let bound = [PART_DOMAIN, &manifest[..], &attempt[..], &to[..], &[1]];
+    let forged = seal_to(new.public(), &bound, &plaintext).unwrap();
+    let opened = open_part(&forged, &manifest, &attempt, 1, &new);
+    assert_eq!(fails(opened), Error::Share);
+}
