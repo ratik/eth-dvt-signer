@@ -251,6 +251,11 @@ async fn exercise(store: &AnchorStore) {
     assert!(store.bind_leaf(&[7; 40], 3, &[1; 61]).await.unwrap());
     assert!(store.bind_leaf(&[7; 40], 3, &[1; 61]).await.unwrap());
     assert!(!store.bind_leaf(&[7; 40], 3, &[2; 61]).await.unwrap());
+    // A node bound to a share of a leanXMSS key: the same, create-only.
+    let node = writer.public_key();
+    assert!(store.bind_holder(&[7; 40], &node, 3).await.unwrap());
+    assert!(store.bind_holder(&[7; 40], &node, 3).await.unwrap());
+    assert!(!store.bind_holder(&[7; 40], &node, 2).await.unwrap());
     assert_eq!(store.nodes().await.unwrap(), vec![writer.public_key()]);
 }
 
@@ -373,5 +378,9 @@ fn a_real_bucket_binds_a_leaf_once() {
         assert!(store.bind_leaf(&key, 1, &[1; 61]).await.unwrap());
         assert!(store.bind_leaf(&key, 1, &[1; 61]).await.unwrap());
         assert!(!store.bind_leaf(&key, 1, &[2; 61]).await.unwrap());
+        let node = PrivateKey::from_seed(7).public_key();
+        assert!(store.bind_holder(&key, &node, 1).await.unwrap());
+        assert!(store.bind_holder(&key, &node, 1).await.unwrap());
+        assert!(!store.bind_holder(&key, &node, 2).await.unwrap());
     });
 }

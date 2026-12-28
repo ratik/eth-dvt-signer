@@ -157,6 +157,43 @@ fn a_leaf_is_bound_to_one_pair_for_good() {
     });
 }
 
+/// A node is bound to one share of a leanXMSS key: the first share stays, the same share binds
+/// again (another keyholder, a retry, an answer that was lost, a later attempt), and another
+/// share does not. Each key and each node has a place of its own, apart from the leaves' and the
+/// nodes' records.
+#[test]
+fn a_node_is_bound_to_one_share_of_a_key_for_good() {
+    block_on(async {
+        let store = AnchorStore::in_memory(&cluster());
+        let (key, other_key) = ([7u8; 40], [8u8; 40]);
+        let (node, other) = (self::key(1).public_key(), self::key(2).public_key());
+        assert!(store.bind_holder(&key, &node, 3).await.unwrap());
+        assert!(store.bind_holder(&key, &node, 3).await.unwrap());
+        assert!(!store.bind_holder(&key, &node, 2).await.unwrap());
+        assert!(!store.bind_holder(&key, &node, 0).await.unwrap());
+        // Another node takes the same share later, and this node a share of another key.
+        assert!(store.bind_holder(&key, &other, 3).await.unwrap());
+        assert!(store.bind_holder(&other_key, &node, 2).await.unwrap());
+        assert!(store.bind_leaf(&key, 3, &[1; 61]).await.unwrap());
+        assert_eq!(store.nodes().await.unwrap(), Vec::new());
+
+        // Several keyholders at once: with one share all bind, with two only one share stays.
+        let third = self::key(3).public_key();
+        let binds = (0..5).map(|_| store.bind_holder(&key, &third, 1));
+        let bound = futures::future::join_all(binds).await;
+        assert!(bound.into_iter().all(|bound| bound.unwrap()));
+        let fourth = self::key(4).public_key();
+        let binds = (0..6u8).map(|index| store.bind_holder(&key, &fourth, index % 2));
+        let bound: Vec<bool> = futures::future::join_all(binds)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(bound.iter().filter(|bound| **bound).count(), 3);
+        assert!(bound[0] == bound[2] && bound[2] == bound[4] && bound[0] != bound[1]);
+    });
+}
+
 /// The search for a node's latest record ends whatever is in that node's place, a record at
 /// `u64::MAX` included: doubling saturates there, so a faulty writer that fills it must not make
 /// the search ask for that one place for ever. One such node would otherwise stop every honest

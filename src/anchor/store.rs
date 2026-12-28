@@ -24,6 +24,10 @@ const ACKNOWLEDGMENTS: &str = "acknowledgments";
 /// Where the leaves of leanXMSS keys are bound, one object per leaf: `leaves/<key>/<leaf>`.
 const LEAVES: &str = "leaves";
 
+/// Where the nodes that took a share of a leanXMSS key from its keyholders are bound to that
+/// share, one object per key and node: `holders/<key>/<node>`.
+const HOLDERS: &str = "holders";
+
 /// Largest acknowledgment document read: at most [crate::types::MAX_APPROVALS] approvals take a
 /// few KiB, so a larger object is a faulty writer's.
 pub const MAX_ACKNOWLEDGMENT_BYTES: u64 = 64 * 1024;
@@ -249,31 +253,60 @@ impl AnchorStore {
     /// The object is not signed: whoever can write to the anchor can bind a leaf first, which
     /// costs the leaf and opens nothing. Retention keeps a binding from being undone.
     pub async fn bind_leaf(&self, key: &[u8], leaf: u32, pair: &[u8]) -> Result<bool, AnchorError> {
+        self.bind(&self.leaf_path(key, leaf), pair).await
+    }
+
+    /// Binds the node `node` to the share `index` of the leanXMSS key `key`, unless the node is
+    /// bound for that key already. `Ok(true)`: it is bound to that share, by this call or an
+    /// earlier one (another keyholder, a retry, an earlier attempt for the same share).
+    /// `Ok(false)`: to another share.
+    ///
+    /// A keyholder calls this before it gives the node its part of the share: a node that had
+    /// key material of one share takes no other, whatever the replicated state remembers of it
+    /// after a rollback. The object is not signed, as a leaf's is not: whoever can write to the
+    /// anchor can bind a node first, which costs the node for this key and gives no key.
+    pub async fn bind_holder(
+        &self,
+        key: &[u8],
+        node: &PublicKey,
+        index: u8,
+    ) -> Result<bool, AnchorError> {
+        let path = self
+            .root
+            .clone()
+            .join(HOLDERS)
+            .join(hex::encode(key).as_str())
+            .join(hex::encode(node.encode()).as_str());
+        self.bind(&path, &[index]).await
+    }
+
+    /// Writes `bytes` at `path` unless an object is there. `Ok(true)`: `bytes` are there, by
+    /// this write or an earlier one. `Ok(false)`: something else is.
+    async fn bind(&self, path: &Path, bytes: &[u8]) -> Result<bool, AnchorError> {
         if crate::hooks::anchor_unreachable() {
             return Err(AnchorError::Unreachable);
         }
-        let path = self.leaf_path(key, leaf);
         let options = PutOptions {
             mode: PutMode::Create,
             ..Default::default()
         };
         let put = self
             .store
-            .put_opts(&path, PutPayload::from(pair.to_vec()), options)
+            .put_opts(path, PutPayload::from(bytes.to_vec()), options)
             .await;
         let Err(put) = put else {
             return Ok(true);
         };
         // Taken (or, on S3, a create racing another: 409): what is there decides.
-        let there = match self.store.get(&path).await {
+        let there = match self.store.get(path).await {
             Ok(there) => there,
             Err(object_store::Error::NotFound { .. }) => return Err(put.into()),
             Err(err) => return Err(err.into()),
         };
-        if there.meta.size != pair.len() as u64 {
+        if there.meta.size != bytes.len() as u64 {
             return Ok(false);
         }
-        Ok(there.bytes().await?.as_ref() == pair)
+        Ok(there.bytes().await?.as_ref() == bytes)
     }
 
     /// Every acknowledgment document in the anchor, by name, unverified (a faulty writer's
