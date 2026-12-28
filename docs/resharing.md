@@ -791,8 +791,7 @@ that agree on a wrong key pass, and it shows at the next replacement's check.
 
 **Not built:** a refresh of the PRF keys or a change of the key's shape; new mask keys for two
 holders without replacing one; an abort command or a deadline; a migration of stored state (a
-`pq` cluster is started anew); the node's reason for waiting in the API (it is in its log); a
-run on TEE hardware.
+`pq` cluster is started anew); a run on TEE hardware.
 
 ### Procedure
 
@@ -806,7 +805,10 @@ run on TEE hardware.
    down: a helper that is named and does not help stops the attempt.
 4. The approvers read it, sign it, and it is submitted (`mpc-admin sign`, `submit`).
 5. `GET /pq/status/{ceremony_id}`: `attempt` shows who entered and who helped; then `holders`
-   has E, with its first leaf in `since`.
+   has E, with its first leaf in `since`. `this_node` is the asked node's alone: why its own
+   step waits (`waiting`: no approval yet, the anchor does not answer, a part is not there
+   yet) or cannot go on (`stopped`: the new keyholder is not attested, its key is lost, the
+   anchor has the node for another share). `null` if nothing stops it.
 6. D's machine, if it ever starts again, erases its share by itself.
 
 ### Tests
@@ -817,7 +819,7 @@ run on TEE hardware.
 | `pq::state::tests` | the attempt's life, every refusal, a wrong opening, the order of commands at the change, a hundred replacements, the draft and its reasons |
 | `pq::node::tests` | the gates; a wrong seed and a wrong share; every restart; chains in 3 of 4 and 5 of 7 with the files each node has; a state not reached; D → E → D; a branch rolled back |
 | `pq::signing::tests` | a leaf before and after the change; a replaced node at each step of a session; the mask keys a helper made |
-| `tests/e2e/pq_replace.rs` (`--release --features test-hooks,pq`) | real processes: a follower takes the share and signs with one helper silent; restarts; D back; the tool's draft and an R3 after; the anchor not answering; a state from a healthy node's copy; 5 of 7 with two lost |
+| `tests/e2e/pq_replace.rs` (`--release --features test-hooks,pq`) | real processes: a follower takes the share and signs with one helper silent; what each helper's status says while it waits; restarts; D back; the tool's draft and an R3 after; the anchor not answering; helpers with a policy and a node that is not attested; a state from a healthy node's copy; 5 of 7 with two lost |
 | `anchor::tests`, `tests/anchor_protocol.rs` | the anchor's object |
 
 ## Performance

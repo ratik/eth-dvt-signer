@@ -1029,12 +1029,14 @@ pub enum Message {
 
 /// Asks this node to coordinate signatures.
 #[derive(Clone, Debug)]
-pub struct Client(
-    mpsc::UnboundedSender<Message>,
+pub struct Client {
+    mailbox: mpsc::UnboundedSender<Message>,
+    /// What stopped the node's ceremony actor at its last step of each ceremony.
+    notes: super::actor::Notes,
     /// Development: the node's ceremony actor, which reads from peers.
     #[cfg(feature = "dev-api")]
-    Option<mpsc::UnboundedSender<super::actor::Message>>,
-);
+    ceremonies: Option<mpsc::UnboundedSender<super::actor::Message>>,
+}
 
 impl Client {
     /// The signature of `message` by the installed key of `ceremony`, at the leaf consensus gave
@@ -1050,7 +1052,7 @@ impl Client {
             message,
             response,
         };
-        self.0.send(sign).map_err(|_| SignError::Stopped)?;
+        self.mailbox.send(sign).map_err(|_| SignError::Stopped)?;
         receiver.await.map_err(|_| SignError::Stopped)?
     }
 
@@ -1064,8 +1066,15 @@ impl Client {
             slot,
             response,
         };
-        self.0.send(vrf).ok()?;
+        self.mailbox.send(vrf).ok()?;
         receiver.await.ok()?
+    }
+
+    /// What stopped this node at its last step of `ceremony`, or of the open attempt of a
+    /// replacement of one of its keyholders: whether it tries again, and why. `None` if
+    /// nothing did.
+    pub fn note(&self, ceremony: &CeremonyId) -> Option<(bool, String)> {
+        self.notes.of(ceremony)
     }
 }
 
@@ -1409,17 +1418,18 @@ where
 }
 
 impl Client {
-    pub fn new(mailbox: mpsc::UnboundedSender<Message>) -> Self {
-        Self(
+    pub fn new(mailbox: mpsc::UnboundedSender<Message>, notes: super::actor::Notes) -> Self {
+        Self {
             mailbox,
+            notes,
             #[cfg(feature = "dev-api")]
-            None,
-        )
+            ceremonies: None,
+        }
     }
 
     #[cfg(feature = "dev-api")]
     pub fn with_ceremonies(mut self, actor: mpsc::UnboundedSender<super::actor::Message>) -> Self {
-        self.1 = Some(actor);
+        self.ceremonies = Some(actor);
         self
     }
 
@@ -1433,7 +1443,7 @@ impl Client {
             peer,
             response,
         };
-        self.1.as_ref()?.send(read).ok()?;
+        self.ceremonies.as_ref()?.send(read).ok()?;
         receiver.await.ok()?
     }
 
@@ -1448,7 +1458,7 @@ impl Client {
             response,
         };
         let stopped = || "the node is stopping".to_string();
-        let actor = self.1.as_ref().ok_or_else(stopped)?;
+        let actor = self.ceremonies.as_ref().ok_or_else(stopped)?;
         actor.send(fetch).map_err(|_| stopped())?;
         receiver.await.map_err(|_| stopped())?
     }

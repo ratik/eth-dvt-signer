@@ -2520,7 +2520,9 @@ async fn pq_replace_draft(
     Ok(Json(replace.request()))
 }
 
-/// `GET /pq/status/{ceremony_id}`: a leanXMSS dealer ceremony as committed on this node.
+/// `GET /pq/status/{ceremony_id}`: a leanXMSS dealer ceremony as committed on this node. And
+/// `this_node`, which is this node's alone: `null`, or why its own step of the ceremony, or of a
+/// replacement of a keyholder, waits (`waiting`: it tries again) or cannot go on (`stopped`).
 #[cfg(feature = "pq")]
 async fn pq_status(
     State(api): State<Api>,
@@ -2528,10 +2530,20 @@ async fn pq_status(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = parse_id(ceremony_id)?;
     let ceremony = api.client.pq_ceremony(id.clone()).await;
-    match ceremony.map_err(unavailable)? {
-        Some(ceremony) => Ok(Json(ceremony.status())),
-        None => Err((StatusCode::NOT_FOUND, format!("no leanXMSS ceremony {id}"))),
-    }
+    let Some(ceremony) = ceremony.map_err(unavailable)? else {
+        return Err((StatusCode::NOT_FOUND, format!("no leanXMSS ceremony {id}")));
+    };
+    let mut status = ceremony.status();
+    // Beside the committed state, which every node has: what stops this node, if anything.
+    let note = api.options.pq.as_ref().and_then(|signer| signer.note(&id));
+    status["this_node"] = match note {
+        Some((again, reason)) => {
+            let state = if again { "waiting" } else { "stopped" };
+            serde_json::json!({ "state": state, "reason": reason })
+        }
+        None => serde_json::Value::Null,
+    };
+    Ok(Json(status))
 }
 
 /// `GET /dev/pq/read/{peer}/{ceremony_id}` (development).

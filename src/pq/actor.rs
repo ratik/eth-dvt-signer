@@ -76,6 +76,32 @@ pub enum Message {
     },
 }
 
+/// What stopped this node at its last step of a ceremony, or of an attempt of a replacement of
+/// one of its keyholders: whether it tries again at a later block, and why. For the API
+/// (`GET /pq/status`), which says it beside the committed state. A step that met nothing leaves
+/// no note.
+#[derive(Clone, Debug, Default)]
+pub struct Notes(Arc<Mutex<BTreeMap<CeremonyId, (bool, String)>>>);
+
+impl Notes {
+    pub fn of(&self, id: &CeremonyId) -> Option<(bool, String)> {
+        self.0.lock().expect("not poisoned").get(id).cloned()
+    }
+
+    /// Keeps the note of the ceremony `id`. Whether it is another than the one before.
+    fn keep(&self, id: &CeremonyId, again: bool, why: String) -> bool {
+        let note = (again, why);
+        let mut notes = self.0.lock().expect("not poisoned");
+        let new = notes.get(id) != Some(&note);
+        notes.insert(id.clone(), note);
+        new
+    }
+
+    fn clear(&self, id: &CeremonyId) {
+        self.0.lock().expect("not poisoned").remove(id);
+    }
+}
+
 /// The reads that wait for a response: `(the peer asked, where its answer goes)` by request id.
 type Waiting = HashMap<u64, (PublicKey, oneshot::Sender<Option<Vec<u8>>>)>;
 
@@ -174,8 +200,9 @@ pub struct Actor<E: Storage + Spawner + Clock, S> {
     /// What this node cannot finish: a ceremony (`None`), or the attempt of this replacement of
     /// a keyholder of its key. The next attempt is another one.
     failed: BTreeMap<CeremonyId, Option<Replace>>,
-    /// As a helper: why this node gives no part yet, said once and not at every block.
-    waiting: BTreeMap<CeremonyId, String>,
+    /// What stopped this node at its last step of each ceremony: the API shows it, and a
+    /// helper's wait is logged once, not at every block.
+    notes: Notes,
     /// The installed keys that changed in the state since their files were last tidied.
     changed: BTreeMap<CeremonyId, Ceremony>,
     /// The node's signing actor, which holds its shares in memory.
@@ -300,7 +327,7 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
         }
         if let Some(closed) = self.view.read(message) {
             self.submitted.remove(&closed);
-            self.waiting.remove(&closed);
+            self.notes.clear(&closed);
         }
     }
 
@@ -357,6 +384,8 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
         if !self.anchored {
             warn!(ceremony = %id, "leanXMSS ceremony: this node cannot finish it: a leanXMSS key needs the anchor (--anchor)");
             self.failed.insert(id.clone(), of);
+            let why = "a leanXMSS key needs the anchor (--anchor)";
+            self.notes.keep(id, false, why.into());
             return;
         }
         let peers = Remote {
@@ -365,8 +394,9 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
             pending: &self.pending,
         };
         match self.node.advance(ceremony, &peers, rng).await {
-            Ok(None) => {}
+            Ok(None) => self.notes.clear(id),
             Ok(Some(command)) => {
+                self.notes.clear(id);
                 let waits = self.submitted.get(id).is_some_and(|(last, at)| {
                     *last == command && self.view.ticks - at < RESUBMIT_BLOCKS
                 });
@@ -381,18 +411,19 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
             // The dealer may still be making the key: the next block tries again.
             Err(error @ (Error::Missing(_) | Error::TimedOut(_) | Error::Storage(_))) => {
                 debug!(ceremony = %id, %error, "leanXMSS ceremony: not yet");
+                self.notes.keep(id, true, error.to_string());
             }
             // The operator may approve yet, and the anchor answer: the next block tries again.
             Err(error @ (Error::NotApproved(_) | Error::Anchor(_))) => {
                 let error = error.to_string();
-                if self.waiting.get(id) != Some(&error) {
+                if self.notes.keep(id, true, error.clone()) {
                     warn!(ceremony = %id, %error, "leanXMSS replacement: this node gives no part yet");
-                    self.waiting.insert(id.clone(), error);
                 }
             }
             Err(error) => {
                 warn!(ceremony = %id, %error, "leanXMSS ceremony: this node cannot finish it");
                 self.failed.insert(id.clone(), of);
+                self.notes.keep(id, false, error.to_string());
             }
         }
     }
@@ -448,6 +479,7 @@ where
     let steps = signing.clone();
     let (actor, mailbox) = mpsc::unbounded_channel();
     let pending = Pending::default();
+    let notes = Notes::default();
     // The executor sends every ceremony of the state now, and each change after.
     let _ = executor.watch_pq(actor.clone());
     #[cfg(feature = "dev-api")]
@@ -465,7 +497,7 @@ where
             view: View::default(),
             submitted: BTreeMap::new(),
             failed: BTreeMap::new(),
-            waiting: BTreeMap::new(),
+            notes: notes.clone(),
             changed: BTreeMap::new(),
             signing: signing.clone(),
             anchored: anchor.is_some() || crate::hooks::pq_without_anchor(),
@@ -510,7 +542,7 @@ where
         }
     });
     let handles = vec![actor_handle, receiver_handle, signing_handle];
-    let client = signing::Client::new(signing);
+    let client = signing::Client::new(signing, notes);
     #[cfg(feature = "dev-api")]
     let client = client.with_ceremonies(ceremonies);
     (handles, client)
@@ -589,5 +621,22 @@ mod tests {
         assert_eq!(key.ceremony().holds(&new.public_key()), Some(3));
         assert_eq!(read(&mut view, &key), Some(id));
         assert!(view.open.is_empty() && view.due.is_empty());
+    }
+
+    /// A note is kept for the API, and says whether it is new: a helper's wait is logged once.
+    #[test]
+    fn a_note_is_kept_until_the_step_goes_through() {
+        let (_, config) = ceremony();
+        let (notes, id) = (Notes::default(), &config.id);
+        assert_eq!(notes.of(id), None);
+        assert!(notes.keep(id, true, "not approved".into()));
+        assert!(!notes.keep(id, true, "not approved".into()));
+        assert_eq!(notes.of(id), Some((true, "not approved".into())));
+        // Another reason, or the same one as final, is another note.
+        assert!(notes.keep(id, true, "the anchor".into()));
+        assert!(notes.keep(id, false, "the anchor".into()));
+        assert_eq!(notes.of(id), Some((false, "the anchor".into())));
+        notes.clear(id);
+        assert_eq!(notes.of(id), None);
     }
 }

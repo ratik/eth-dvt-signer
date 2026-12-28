@@ -147,6 +147,14 @@ impl Cluster {
         at.unwrap()
     }
 
+    /// What stops the node at its own step, as its status says it: its state (`waiting` or
+    /// `stopped`) and the reason. `None` if nothing does.
+    fn stopped(&self, node: usize) -> Option<(String, String)> {
+        let note = self.status(node)["this_node"].clone();
+        let text = |field: &str| note[field].as_str().map(str::to_string);
+        Some((text("state")?, text("reason")?))
+    }
+
     /// The validator's key as an approval file names it: 48 bytes.
     fn validator(&self) -> String {
         format!("0x{}{}", "00".repeat(8), hex::encode(self.key.to_bytes()))
@@ -298,6 +306,10 @@ fn a_follower_takes_the_share_of_a_lost_keyholder_and_signs() {
         (&attempt["entrant"], &attempt["helped"]),
         (&json!(true), &json!([]))
     );
+    // Each helper's status says what it waits for.
+    let (state, reason) = cluster.stopped(0).unwrap();
+    assert_eq!(state, "waiting");
+    assert!(reason.contains("not approved here"), "{reason}");
     let share = cluster.share(D);
     assert_eq!(
         cluster.status(0)["holders"][share],
@@ -320,14 +332,25 @@ fn a_follower_takes_the_share_of_a_lost_keyholder_and_signs() {
     let (code, why) = draft(E, 5);
     assert!(code == 409 && why.contains("the next is 1"), "{why}");
 
-    // The operators approve, without a restart: the share changes hands.
-    cluster.approve(&[0, 1, C], &[0, 1, C, E]);
+    // One operator approves, without a restart: its node gives its part and waits no more,
+    // while the attempt is open and the other two wait still.
+    cluster.approve(&[0], &[0, 1, C, E]);
+    network.wait_until("the first helper to give its part", || {
+        cluster.status(1)["attempt"]["helped"] == json!([cluster.share(0)])
+    });
+    network.wait_until("the first helper to wait no more", || {
+        cluster.stopped(0).is_none()
+    });
+    assert_eq!(cluster.stopped(1).unwrap().0, "waiting");
+    // The other two approve: the share changes hands.
+    cluster.approve(&[1, C], &[0, 1, C, E]);
     cluster.wait_holder(&[0, 1, C, E], D, E);
     let status = cluster.status(0);
     assert_eq!(status["since"][share], 2, "{status}");
     assert_eq!(status["vrf_root"], root);
     assert_eq!(status["installed_attempts"].as_array().unwrap().len(), 1);
     assert_eq!(status["attempt"], Value::Null);
+    assert_eq!(cluster.stopped(0), None);
 
     // C answers no signing step: the signature is A's, B's and E's.
     std::fs::write(silence(&cluster.dir), b"").unwrap();
@@ -447,6 +470,9 @@ fn a_helper_waits_for_the_anchor_before_it_gives_its_part() {
         (&attempt["entrant"], &attempt["helped"]),
         (&json!(true), &json!([]))
     );
+    let (state, reason) = cluster.stopped(1).unwrap();
+    assert_eq!(state, "waiting");
+    assert!(reason.contains("the anchor does not bind"), "{reason}");
 
     std::fs::remove_file(&unreachable).unwrap();
     cluster.wait_holder(&[0, 1, C, E], D, E);
@@ -555,4 +581,71 @@ fn two_lost_keyholders_of_seven_are_replaced_one_after_the_other() {
     assert_eq!(cluster.sign(0, 0x11), 1);
     assert!(cluster.proves(X) && cluster.proves(Y));
     std::fs::remove_file(silence(&cluster.dir)).unwrap();
+}
+
+/// A helper that has a policy gives its part only to a node that attests the attempt, on an
+/// image the policy allows. E here is no sealed node: no helper seals anything, each says why
+/// in its status, and D stays the holder.
+#[test]
+fn a_helper_with_a_policy_gives_nothing_to_a_node_that_is_not_attested() {
+    use eth_dvt_signer::attestation::testing::{Issuer, Vm};
+    let cluster = Cluster::start("approved.pq-r2-policy", |_| Vec::new());
+    let network = &cluster.network;
+    // The helpers get the policy after the key is made: its dealer was no sealed node either.
+    let (issuer, vm) = (Issuer::new("test"), Vm::new("node"));
+    let policy = json!({
+        "issuer": issuer.issuer,
+        "audience": "eth-mpc-signer",
+        "hwmodel": vm.hwmodel,
+        "dbgstat": vm.dbgstat,
+        "rtmr1": [vm.rtmr1],
+        "rtmr2": [vm.rtmr2],
+        "max_age_seconds": 300,
+    });
+    let file = |name: &str, contents: String| {
+        let path = cluster.dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.display().to_string()
+    };
+    let flags = [
+        "--pq-dealer-policy".to_string(),
+        file("policy.json", policy.to_string()),
+        "--pq-dealer-jwks".to_string(),
+        file("jwks.json", serde_json::to_string(&issuer.jwks()).unwrap()),
+    ];
+    for node in [0, 1, C] {
+        network.restart_node_with_more_args(node, &flags);
+    }
+    network.wait_for_ready(&[0, 1, C]);
+    network.stop_node(D);
+    cluster.approve(&[0, 1, C], &[0, 1, C, E]);
+    cluster.replace(0, D, E);
+
+    network.wait_until("the helpers to refuse a node that is not attested", || {
+        let refused = |node: &usize| {
+            cluster
+                .stopped(*node)
+                .is_some_and(|(state, _)| state == "stopped")
+        };
+        [0, 1, C].iter().all(refused)
+    });
+    for node in [0, 1, C] {
+        let (_, reason) = cluster.stopped(node).unwrap();
+        assert!(
+            reason.contains("the new keyholder is not a sealed node"),
+            "{reason}"
+        );
+        assert_eq!(network.count(node, "this node's part is sealed"), 0);
+    }
+    let status = cluster.status(0);
+    let attempt = &status["attempt"];
+    assert_eq!(
+        (&attempt["entrant"], &attempt["helped"]),
+        (&json!(true), &json!([]))
+    );
+    assert_eq!(
+        status["holders"][cluster.share(D)],
+        json!(cluster.identities[D])
+    );
+    assert!(!cluster.proves(E));
 }
