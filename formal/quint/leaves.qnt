@@ -381,3 +381,120 @@ module closeForgets {
     FINISH_CHECKS_MEMORY = true, CLOSE_KEEPS_ASKED = false,
   ).*
 }
+
+// A share changes hands (research, `pq`; docs/formal.md): D held it, a replacement gives it to
+// E, and E has D's keys but not D's record of openings. Two sessions of one leaf give two
+// randomizers, so the two must open no leaf in common. What keeps that, when consensus is safe
+// and the state is not rolled back, is the order of commands alone:
+// - `since` is the key's next leaf when the command that ends the replacement is applied;
+// - E opens only leaves at or above `since`;
+// - D begins a session only for a leaf its state has a message for, and only while its state
+//   has D as the holder.
+//
+// The log of commands is some leaves' messages, the end of the replacement (once), and more
+// leaves' messages. D and E each have a prefix of it, which grows by any number of commands at
+// once: a node reads its state between blocks, and a block has any number of commands, so the
+// end of a replacement and a leaf's message are next to each other in both orders. A session
+// of D that has begun may open its leaf at any later time: the model does not need D's
+// sessions to end when D sees itself replaced.
+//
+// Leaf 0, the check's, is not here: both open the one pair the manifest fixes.
+module handover {
+  const MAX_LEAF: int
+  // E refuses a leaf below `since`.
+  const SINCE: bool
+  // D begins no session once its state has the end of the replacement.
+  const D_STOPS: bool
+
+  pure val NONE = -1
+  // The leaves that have a message, 1 to `assigned`, and the key's next leaf when the
+  // replacement ended: that command is the `since`-th of the log.
+  var assigned: int
+  var since: int
+  // How many commands of the log each node has applied.
+  var seen: str -> int
+  // The leaves D has begun a session for, and what each node opened.
+  var sessions: Set[int]
+  var opened: Set[{ node: str, leaf: int }]
+
+  val decided = if (since == NONE) assigned else assigned + 1
+  // Whether a prefix of `count` commands has the end of the replacement, and the leaves that
+  // have a message in it.
+  def replaced(count: int): bool = since != NONE and count >= since
+  def given(count: int): int = if (replaced(count)) count - 1 else count
+
+  action init = all {
+    assigned' = 0, since' = NONE, seen' = Set("D", "E").mapBy(_ => 0),
+    sessions' = Set(), opened' = Set(),
+  }
+
+  // Consensus gives the next leaf a message, or ends the replacement.
+  action give = all {
+    assigned < MAX_LEAF,
+    assigned' = assigned + 1,
+    since' = since, seen' = seen, sessions' = sessions, opened' = opened,
+  }
+  action hand = all {
+    since == NONE,
+    since' = assigned + 1,
+    assigned' = assigned, seen' = seen, sessions' = sessions, opened' = opened,
+  }
+
+  // A node applies blocks: its prefix grows.
+  action apply(node: str, count: int): bool = all {
+    seen.get(node) < count, count <= decided,
+    seen' = seen.set(node, count),
+    assigned' = assigned, since' = since, sessions' = sessions, opened' = opened,
+  }
+
+  // `Holder::commit` on D: a new session, for a leaf its state has a message for.
+  action begin(leaf: int): bool = all {
+    leaf <= given(seen.get("D")),
+    D_STOPS implies not(replaced(seen.get("D"))),
+    sessions' = sessions.union(Set(leaf)),
+    assigned' = assigned, since' = since, seen' = seen, opened' = opened,
+  }
+  // A session of D opens its leaf, whenever.
+  action openD(leaf: int): bool = all {
+    sessions.contains(leaf),
+    opened' = opened.union(Set({ node: "D", leaf: leaf })),
+    assigned' = assigned, since' = since, seen' = seen, sessions' = sessions,
+  }
+  // E, once its state has it as the holder: a leaf its state has a message for, from `since`.
+  action openE(leaf: int): bool = all {
+    replaced(seen.get("E")),
+    leaf <= given(seen.get("E")),
+    SINCE implies leaf >= since,
+    opened' = opened.union(Set({ node: "E", leaf: leaf })),
+    assigned' = assigned, since' = since, seen' = seen, sessions' = sessions,
+  }
+
+  action step = any {
+    give,
+    hand,
+    { nondet node = Set("D", "E").oneOf()
+      nondet count = 1.to(MAX_LEAF + 1).oneOf()
+      apply(node, count) },
+    { nondet leaf = 1.to(MAX_LEAF).oneOf()
+      any { begin(leaf), openD(leaf), openE(leaf) } },
+  }
+
+  // No leaf is opened by both.
+  val oneHolderPerLeaf = opened.forall(a => opened.forall(b => a.leaf == b.leaf implies a.node == b.node))
+}
+
+// As built.
+module handoverAsBuilt {
+  import handover(MAX_LEAF = 3, SINCE = true, D_STOPS = true).*
+}
+
+// E opens whatever its state has a message for: a leaf that D opened before the replacement.
+module handoverNoSince {
+  import handover(MAX_LEAF = 3, SINCE = false, D_STOPS = true).*
+}
+
+// D goes on after its state has it replaced: a leaf at or above `since`, which E opens.
+module handoverNoStop {
+  import handover(MAX_LEAF = 3, SINCE = true, D_STOPS = false).*
+}
+
