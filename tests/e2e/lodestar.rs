@@ -113,22 +113,35 @@ fn rewards(epoch: u64) -> Option<Value> {
     Some(answer["data"]["total_rewards"][0].clone())
 }
 
-/// What the execution client answers to `method`.
-fn execution(method: &str, params: Value) -> Option<Value> {
+/// What the execution client answers to `method`, or why it has no result.
+fn execution(method: &str, params: Value) -> Result<Value, String> {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let (address, timeout) = (EXECUTION.parse().unwrap(), Duration::from_secs(20));
     let answer = http::request(address, "POST", "/", Some(&body.to_string()), timeout);
-    let answer: Value = serde_json::from_str(&answer.ok()?.1).ok()?;
-    answer.get("result").cloned()
+    let (_, answer) = answer.map_err(|error| error.to_string())?;
+    let answer: Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+    answer.get("result").cloned().ok_or(answer.to_string())
 }
 
 /// The validator's blocks up to the slot `last` of the canonical chain: the hashes of their
 /// payloads, how many of them have a child (every one but the chain's last block), and how many
 /// of those children build on their payload.
 fn proposals(last: u64) -> (Vec<Value>, usize, usize) {
+    // A slot without a block answers 404. A request that fails otherwise would leave a block
+    // out of every check below without a word.
     let block = |slot: u64| {
-        let block = beacon("GET", &format!("/eth/v2/beacon/blocks/{slot}"), None)?;
-        Some(block["data"]["message"].clone())
+        let (path, timeout) = (
+            format!("/eth/v2/beacon/blocks/{slot}"),
+            Duration::from_secs(20),
+        );
+        match http::request(BEACON.parse().unwrap(), "GET", &path, None, timeout) {
+            Ok((200, body)) => {
+                let block: Value = serde_json::from_str(&body).unwrap();
+                Some(block["data"]["message"].clone())
+            }
+            Ok((404, _)) => None,
+            other => panic!("the block of slot {slot}: {other:?}"),
+        }
     };
     let bid = |block: &Value, field: &str| {
         block["body"]["signed_execution_payload_bid"]["message"][field].clone()
@@ -243,7 +256,7 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         "blocks of the validator: {blocks}, with a block after them: {followed}, which builds on \
          their payload: {built_on}"
     );
-    assert!(blocks > 0 && built_on == followed);
+    assert!(followed > 0 && built_on == followed);
     // With a real execution client each of those payloads is a block of its chain, and pays
     // the recipient of the registration policy, which the cluster signed the preferences for.
     if geth {
@@ -251,8 +264,8 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         println!("the execution chain's head: {head}");
         for hash in &payloads {
             let block = execution("eth_getBlockByHash", json!([hash, false]));
-            let block = block.filter(|block| !block.is_null());
-            let block = block.unwrap_or_else(|| panic!("no execution block {hash}"));
+            let block = block.expect("the execution client");
+            assert!(!block.is_null(), "no execution block {hash}");
             assert_eq!(block["miner"], A, "{block}");
         }
     }
