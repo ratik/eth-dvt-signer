@@ -21,6 +21,20 @@ Lodestar and the nodes. It passes when:
  `LODESTAR_KEEP=1` leaves the containers (`pql-bn`, `pql-local`, `pql-signer`) running
 after the test; `run.sh down` removes them. Ports 9000, 9100 and 9596 must be free.
 
+`LODESTAR_VRF_DEPTH=full` gives the key the validator's whole VRF tree, 2^32 slots, in place of
+the test's 2^10 (a start without `vrf_depth`). Every node builds the tree, so the genesis comes
+later: `LODESTAR_GENESIS_DELAY` seconds after the test's start, 5400 by default then. Run on
+2026-12-29, four nodes on one machine of 12 threads (`56ffec7`):
+
+- the key was installed on every node 62.5 minutes after the start: the dealer's tree took 15
+  minutes, and the three other nodes built theirs at the same time in 47 minutes. On machines
+  of their own each takes about 15;
+- the devnet then passed as with the small tree: the chain paid the validator for its
+  attestations of epochs 2 and 3, and it has 14 blocks of the validator, each with a payload
+  that the next block builds on. So Lodestar takes the root of a whole tree and its proofs,
+  which have no zero nodes above the tree;
+- the whole test took 1 hour 46 minutes, 27 of them waiting for the genesis.
+
 - `lodestar.patch`: what Lodestar needs, on `df260d7`. Stock Lodestar signs with local leanXMSS
   keys only. With the patch a remote signer signs from Izar on and gives the VRF proof of a
   block (`GET /pq/vrf/{key}/{slot}`), and `--externalSigner.pubkeys` takes the 48-byte form of a
@@ -32,6 +46,6 @@ The same network against sealed nodes on SEV-SNP, by hand:
 [docs/pq-quickstart.md](../../docs/pq-quickstart.md).
 
 Not covered: an aggregator's header, which the Web3Signer API has no type for, so the validator
-does not aggregate; a VRF tree of the full depth (the ceremony's has 2^10 slots, filled up with
-zero nodes); a real execution client. The genesis generator is of a later specification than this
+does not aggregate; a real execution client. Without `LODESTAR_VRF_DEPTH=full` the VRF tree has
+2^10 slots, filled up with zero nodes. The genesis generator is of a later specification than this
 Lodestar, whose Izar state has one more field: hence the start at Heze.

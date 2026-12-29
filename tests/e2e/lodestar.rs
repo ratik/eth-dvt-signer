@@ -7,11 +7,15 @@
 //! integration/lodestar/run.sh tools DIR
 //! LODESTAR_DIR=DIR cargo test --release --features test-hooks,pq --test e2e lodestar -- --ignored --nocapture
 //! ```
+//!
+//! `LODESTAR_VRF_DEPTH=full` gives the key the validator's whole VRF tree, 2^32 slots, in place
+//! of the test's 2^10. Every node builds it, for tens of minutes, and the genesis must come
+//! after: `LODESTAR_GENESIS_DELAY` seconds from the start (default 5400 then, 60 otherwise).
 
 use crate::{
     eth2::activation,
     harness::{NODES, TestNetwork, http},
-    pq::install,
+    pq::install_within,
     registrations::{A, policy, set_policy},
 };
 use serde_json::{Value, json};
@@ -133,8 +137,14 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     };
     // The nodes pin the genesis before the key exists. Its validators root is that of the BLS
     // keys (the genesis is of Heze), so the leanXMSS key goes into the same genesis later.
+    let whole = std::env::var("LODESTAR_VRF_DEPTH").is_ok_and(|depth| depth == "full");
+    let delay = std::env::var("LODESTAR_GENESIS_DELAY").ok();
+    let delay: u64 = delay.map_or(if whole { 5400 } else { 60 }, |delay| {
+        delay.parse().unwrap()
+    });
     let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let time = (time.as_secs() + 60).to_string();
+    let genesis_at = time.as_secs() + delay;
+    let time = genesis_at.to_string();
     let genesis = |validator: &str| run(&["genesis", &dir, &time, validator]);
     let node = |byte: &str| format!("0x{}", byte.repeat(40));
     let root = genesis(&validator(&node("01"), &node("02")));
@@ -152,7 +162,11 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     let args = args.map(str::to_string).to_vec();
     let network = TestNetwork::start_with_args(NODES, args.clone(), |_| Vec::new());
     network.wait_for_ready(&network.all());
-    let (key, _) = install(&network, CEREMONY, 10);
+    // The key must be there before the genesis, which has it.
+    let (started, limit) = (Instant::now(), Duration::from_secs(delay.max(120) - 30));
+    let depth = (!whole).then_some(10);
+    let (key, _) = install_within(&network, CEREMONY, (1, 10, depth), limit);
+    println!("the key is installed after {:?}", started.elapsed());
     let status = network.get(0, &format!("/pq/status/{CEREMONY}")).1;
     let field = |name: &str| status[name].as_str().unwrap().to_string();
     let validator = validator(&field("public_key"), &field("vrf_root"));
@@ -176,12 +190,16 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     run(&["up", &dir, &format!("http://{GATEWAY}"), &key]);
     // The rewards of an epoch are known two epochs later. The client finds the validator's new
     // key after the fork, so epoch 1 may be missed.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let until_genesis = Duration::from_secs(genesis_at.saturating_sub(now.as_secs()));
+    println!("the devnet is up {until_genesis:?} before its genesis");
     let start = Instant::now();
     let paid = loop {
         if let Some(paid) = rewards(3) {
             break paid;
         }
-        assert!(start.elapsed() < Duration::from_secs(25 * 60), "no epoch 3");
+        let limit = until_genesis + Duration::from_secs(25 * 60);
+        assert!(start.elapsed() < limit, "no epoch 3");
         std::thread::sleep(Duration::from_secs(5));
     };
     for epoch in 1..=3 {
