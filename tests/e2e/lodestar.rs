@@ -11,6 +11,9 @@
 //! `LODESTAR_VRF_DEPTH=full` gives the key the validator's whole VRF tree, 2^32 slots, in place
 //! of the test's 2^10. Every node builds it, for tens of minutes, and the genesis must come
 //! after: `LODESTAR_GENESIS_DELAY` seconds from the start (default 5400 then, 60 otherwise).
+//!
+//! `LODESTAR_EL=geth` runs go-ethereum as the execution client, in place of Lodestar's mock:
+//! the validator's payloads must then be blocks of its chain, which pay the policy's recipient.
 
 use crate::{
     eth2::activation,
@@ -28,6 +31,8 @@ use std::{
 const CEREMONY: &str = "approved.lodestar";
 const BEACON: &str = "127.0.0.1:9596";
 const GATEWAY: &str = "127.0.0.1:9100";
+/// The JSON-RPC of the execution client, with `LODESTAR_EL=geth`.
+const EXECUTION: &str = "127.0.0.1:8545";
 /// The validator's index: the last one of the genesis.
 const VALIDATOR: &str = "63";
 /// Its balance in gwei, 8 times a local validator's: it proposes about every ninth block.
@@ -108,9 +113,18 @@ fn rewards(epoch: u64) -> Option<Value> {
     Some(answer["data"]["total_rewards"][0].clone())
 }
 
-/// The validator's blocks up to the slot `last` of the canonical chain, and how many of them have
-/// a child that builds on their payload.
-fn proposals(last: u64) -> (usize, usize) {
+/// What the execution client answers to `method`.
+fn execution(method: &str, params: Value) -> Option<Value> {
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let (address, timeout) = (EXECUTION.parse().unwrap(), Duration::from_secs(20));
+    let answer = http::request(address, "POST", "/", Some(&body.to_string()), timeout);
+    let answer: Value = serde_json::from_str(&answer.ok()?.1).ok()?;
+    answer.get("result").cloned()
+}
+
+/// The validator's blocks up to the slot `last` of the canonical chain: the hashes of their
+/// payloads, and how many of them have a child that builds on their payload.
+fn proposals(last: u64) -> (Vec<Value>, usize) {
     let block = |slot: u64| {
         let block = beacon("GET", &format!("/eth/v2/beacon/blocks/{slot}"), None)?;
         Some(block["data"]["message"].clone())
@@ -123,7 +137,8 @@ fn proposals(last: u64) -> (usize, usize) {
     let own: Vec<_> = chain.windows(2).filter(own).collect();
     let built_on =
         |pair: &&&[Value]| bid(&pair[1], "parent_block_hash") == bid(&pair[0], "block_hash");
-    (own.len(), own.iter().filter(built_on).count())
+    let payloads = own.iter().map(|pair| bid(&pair[0], "block_hash"));
+    (payloads.collect(), own.iter().filter(built_on).count())
 }
 
 #[test]
@@ -187,7 +202,11 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     let nodes: Vec<_> = network.all().into_iter().map(url).collect();
     let _gateway = Gateway::start(&nodes, &args);
     let _devnet = Devnet;
-    run(&["up", &dir, &format!("http://{GATEWAY}"), &key]);
+    let execution_client = std::env::var("LODESTAR_EL").ok();
+    let gateway = format!("http://{GATEWAY}");
+    let mut up = vec!["up", &dir, &gateway, &key];
+    up.extend(execution_client.as_deref());
+    run(&up);
     // The rewards of an epoch are known two epochs later. The client finds the validator's new
     // key after the fork, so epoch 1 may be missed.
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -207,11 +226,24 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     }
     let left = network.get(0, &format!("/pq/status/{CEREMONY}")).1["leaves_remaining"].clone();
     println!("leaves remaining: {left}");
-    let (blocks, built_on) = proposals(5 * 32 - 1);
+    let (payloads, built_on) = proposals(5 * 32 - 1);
+    let blocks = payloads.len();
     println!(
         "blocks of the validator: {blocks}, with a payload the next block builds on: {built_on}"
     );
     assert!(blocks > 0 && built_on == blocks);
+    // With a real execution client each of those payloads is a block of its chain, and pays
+    // the recipient of the registration policy, which the cluster signed the preferences for.
+    if execution_client.is_some() {
+        let head = execution("eth_blockNumber", json!([])).expect("the execution client");
+        println!("the execution chain's head: {head}");
+        for hash in &payloads {
+            let block = execution("eth_getBlockByHash", json!([hash, false]));
+            let block = block.filter(|block| !block.is_null());
+            let block = block.unwrap_or_else(|| panic!("no execution block {hash}"));
+            assert_eq!(block["miner"], A, "{block}");
+        }
+    }
     let paid = |vote: &str| paid[vote].as_str().unwrap().parse::<i64>().unwrap();
     assert!(paid("source") > 0 && paid("target") > 0);
 }
