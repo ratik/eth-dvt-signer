@@ -19,7 +19,8 @@ integration/ethereum/scripts/env.sh tee-qemu        # 4 sealed VMs and 5 control
 TEE_REPRO=0 integration/ethereum/scripts/env.sh tee-qemu   # skip the second build
 TEE_GOTPM=0 integration/ethereum/scripts/env.sh tee-qemu   # no gotpm: no GitHub or Go proxy; no GCE token
 TEE_IMAGE_VERSION=2 integration/ethereum/scripts/env.sh tee-qemu   # images of version 2 (below)
-TEE_FEATURES=pq integration/ethereum/scripts/env.sh tee-qemu   # a research image with `pq` (never deployed)
+TEE_FEATURES=pq integration/ethereum/scripts/env.sh tee-qemu   # a research image with `pq` (never deployed);
+                                                               # then 5 more VMs replace a lost keyholder
 ```
 
 `tee-qemu [NODES]` takes the number of sealed VMs (default 4).

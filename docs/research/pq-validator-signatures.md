@@ -738,13 +738,15 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
      mock (§4.5).
 
    Not done:
-   - leanXMSS commands on sealed nodes under QEMU: the harness runs none there. On hardware
-     `gcp.sh pq` and `snp/pq-load.sh` run them.
+   - leanXMSS commands on sealed nodes under QEMU: on 2026-12-29 the harness got one scenario,
+     the replacement of a lost keyholder (item 10). The ceremony alone and the load are on
+     hardware only (`gcp.sh pq`, `snp/pq-load.sh`).
    - Transactions on the devnet: its execution blocks are empty.
    - An execution client other than go-ethereum.
    - The whole VRF tree and go-ethereum in one run.
-10. Done on 2026-12-28: replacing a lost keyholder of a key (§4.6). Not done: a run of it on TEE
-    hardware.
+10. Done on 2026-12-28: replacing a lost keyholder of a key (§4.6). On 2026-12-29 on the closed
+    image under QEMU, five sealed VMs and no test hook ([tee.md](../tee.md#results)). Not
+    done: a run of it on TEE hardware.
 
 ### 5.1 The dealer ceremony, in steps
 

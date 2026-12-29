@@ -800,7 +800,10 @@ holders without replacing one; an abort command or a deadline; a migration of st
 1. D is lost. E runs as a follower ([Follower nodes](#follower-nodes)), with the anchor.
 2. Each helper's operator adds the approval line to its `--approved-reshares` file: the key in
    its 48-byte form (eight zero bytes, then `public_key` of `GET /pq/status/{ceremony_id}`),
-   and the identities of the holders after the replacement.
+   and the identities of the holders after the replacement. On a sealed node the file is one
+   of the node's configuration ([tee.md](tee.md)), read at boot: the approval is a new
+   configuration, and the node boots with it. In 3 of 4 with D lost, consensus makes no block
+   while a helper is down for that: one helper at a time, each back before the next.
 3. `mpc-admin draft pq-replace --request '{"ceremony_id": .., "old": .., "new": ..}'`. A node
    fills in the key's next attempt and every other holder as the helpers, and refuses what its
    state would refuse, with the reason. Name the helpers (`"helpers": [..]`) when a holder is
@@ -823,6 +826,7 @@ holders without replacing one; an abort command or a deadline; a migration of st
 | `pq::signing::tests` | a leaf before and after the change; a replaced node at each step of a session; the mask keys a helper made |
 | `tests/e2e/pq_replace.rs` (`--release --features test-hooks,pq`) | real processes: a follower takes the share and signs with one helper silent; what each helper's status says while it waits; restarts; D back; the tool's draft and an R3 after; the anchor not answering; helpers with a policy and a node that is not attested; sealed nodes with a policy and a sealed follower, which attests the attempt and takes the share; a state from a healthy node's copy; 5 of 7 with two lost |
 | `anchor::tests`, `tests/anchor_protocol.rs` | the anchor's object |
+| `integration/tee/qemu-pq.sh` (`TEE_FEATURES=pq env.sh tee-qemu`) | the closed image under QEMU, no test hook in the nodes: five sealed VMs, D powered down for good, each helper booted again with its operator's approval, the replacement by `mpc-admin`, E's attestation checked by every helper, E's VRF proof, and a signature while a helper is down, which only a quorum with E makes |
 
 ## Performance
 
