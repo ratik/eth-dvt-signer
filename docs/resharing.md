@@ -782,8 +782,10 @@ that agree on a wrong key pass, and it shows at the next replacement's check.
 - One share for a node rests on the state and, after a rollback, on the anchor's object, which
   is not signed. After an acknowledged rollback a `Replace` of a node for another share, if the
   approvers sign one, leaves that node with no share of the key it can take.
-- A replaced node erased its secrets: after a rollback of the state to before the replacement
-  it is a holder without a share, and the replacement is run again.
+- A replaced node that read the replacement erased its secrets: after a rollback of the state
+  to before the replacement it is a holder without a share, and the replacement is run again.
+  A replaced node that was down then erased nothing, and after such a rollback holds its share
+  again.
 - Signatures of leaves that D took part in cannot be made again by a quorum with E.
 - Fresh mask keys for a pair that has none are ours: the paper of the threshold PRF has no
   replacement of a party. The argument (a pair's mask keys are independent of every other key,
@@ -817,7 +819,7 @@ holders without replacing one; an abort command or a deadline; a migration of st
 | --- | --- |
 | `pq::tprf::tests`, `pq::dealing::tests` | a share from parts in both shapes, pairs without mask keys, chains of replacements; a part opens only with E's key, for its attempt and giver |
 | `pq::state::tests` | the attempt's life, every refusal, a wrong opening, the order of commands at the change, a hundred replacements, the draft and its reasons |
-| `pq::node::tests` | the gates; a wrong seed and a wrong share; every restart; chains in 3 of 4 and 5 of 7 with the files each node has; a state not reached; D → E → D; a branch rolled back |
+| `pq::node::tests` | the gates; a wrong seed and a wrong share; every restart; chains in 3 of 4 and 5 of 7 with the files each node has; a state not reached; D → E → D; a branch rolled back; a file that was not written whole; a node that cannot list its files |
 | `pq::signing::tests` | a leaf before and after the change; a replaced node at each step of a session; the mask keys a helper made |
 | `tests/e2e/pq_replace.rs` (`--release --features test-hooks,pq`) | real processes: a follower takes the share and signs with one helper silent; what each helper's status says while it waits; restarts; D back; the tool's draft and an R3 after; the anchor not answering; helpers with a policy and a node that is not attested; a state from a healthy node's copy; 5 of 7 with two lost |
 | `anchor::tests`, `tests/anchor_protocol.rs` | the anchor's object |

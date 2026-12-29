@@ -309,8 +309,10 @@ attestation source and target it may sign.
   `ceremony_id` and `leaf`, one above the highest of the nodes' marks (`mpc-admin anchor check`
   shows each node's), then `mpc-admin sign` and `submit` (`anchor::an_7`;
   [research note](research/pq-validator-signatures.md#leaves-under-the-anchor-2026-12-15-per-key-since-2026-12-16)).
-  A replacement of a leanXMSS keyholder that the rollback undid is run again. The node that was
-  replaced has erased its share by then, and holds none until it is
+  A replacement of a leanXMSS keyholder that the rollback undid is run again. The replaced node
+  erased its share only if it was up and read the replacement: then it holds none until the
+  replacement is run again. A node that was down then has its share still, and under the
+  rolled-back state it is the holder again
   ([resharing.md](resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)).
 - A single node rolled back alone is not stopped: it catches up from its peers (`anchor::an_3`).
 
