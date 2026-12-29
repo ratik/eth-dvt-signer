@@ -24,6 +24,9 @@
 #                                 time, while both are admitted; then OLD retired and refused
 #   gcp.sh pq IMAGE [MPC-ADMIN]   research (cargo feature `pq`): a leanXMSS dealer ceremony on four
 #                                 sealed nodes of IMAGE, with duties signed all the while (pq.sh)
+#   gcp.sh pq-replace IMAGE [MPC-ADMIN]
+#                                 research (`pq`): a lost keyholder of a leanXMSS key replaced by a
+#                                 follower, on five sealed nodes (pq-replace.sh)
 #   gcp.sh pq-load IMAGE [MPC-ADMIN]
 #                                 research (`pq`): bursts of leanXMSS attestations by many
 #                                 validators on four sealed nodes (pq-load.sh)
@@ -48,6 +51,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$here/gcp.env"
 PY=/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin/python3
 NODES=4
+# A KMS key per node: a cluster's four, and the follower of `pq-replace`.
+KEYS=5
 KEYS_LOCATION="$REGION"
 PROVIDER_PATH="projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/$POOL/providers/$PROVIDER"
 TOKEN_SOCKET=/run/eth-mpc-signer/token.sock
@@ -129,7 +134,7 @@ setup() {
 	gcloud kms keyrings describe "$KEYRING" --location="$KEYS_LOCATION" >/dev/null 2>&1 ||
 		gcloud kms keyrings create "$KEYRING" --location="$KEYS_LOCATION"
 	local i
-	for ((i = 0; i < NODES; i++)); do
+	for ((i = 0; i < KEYS; i++)); do
 		gcloud kms keys describe "node-$i" --keyring="$KEYRING" --location="$KEYS_LOCATION" \
 			>/dev/null 2>&1 ||
 			gcloud kms keys create "node-$i" --keyring="$KEYRING" --location="$KEYS_LOCATION" \
@@ -150,12 +155,12 @@ setup() {
 	fi
 	# Each key: released to nobody until a run binds it to its node's VM (the instance ID, which
 	# GCE assigns when it creates the VM; `run`).
-	for ((i = 0; i < NODES; i++)); do bind_key "$i"; done
+	for ((i = 0; i < KEYS; i++)); do bind_key "$i"; done
 	gcloud compute firewall-rules describe mpc-tee-api >/dev/null 2>&1 ||
 		gcloud compute firewall-rules create mpc-tee-api --network=default --direction=INGRESS \
 			--allow=tcp:8443 --source-ranges="$SERVER_IP/32" --target-tags="$TAG" \
 			--description="eth-dvt-signer sealed nodes: the mTLS API, from the test server only"
-	log "setup done: bucket $BUCKET, key ring $KEYRING ($NODES keys), pool $POOL/$PROVIDER, firewall mpc-tee-api"
+	log "setup done: bucket $BUCKET, key ring $KEYRING ($KEYS keys), pool $POOL/$PROVIDER, firewall mpc-tee-api"
 }
 
 # --- images ------------------------------------------------------------------------------------
@@ -317,7 +322,7 @@ teardown() {
 	local left i
 	left="$(gcloud compute instances list --filter="labels.$RUN_KEY:*" --format='value(name)' 2>/dev/null || true)"
 	[ -z "$left" ] || log "WARNING: still present: $left"
-	for ((i = 0; i < NODES; i++)); do bind_key "$i" || true; done
+	for ((i = 0; i < KEYS; i++)); do bind_key "$i" || true; done
 	rm -f "$CLUSTER_BUSY" "$MEASURE_BUSY"
 }
 
@@ -463,6 +468,13 @@ pq)
 	# shellcheck source=pq.sh
 	source "$here/pq.sh"
 	pq "$2" "${3:-}"
+	;;
+pq-replace)
+	# shellcheck source=cluster.sh
+	source "$here/cluster.sh"
+	# shellcheck source=pq-replace.sh
+	source "$here/pq-replace.sh"
+	pq_replace "$2" "${3:-}"
 	;;
 pq-load)
 	# shellcheck source=cluster.sh

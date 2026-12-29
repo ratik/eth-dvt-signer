@@ -696,7 +696,8 @@ no leaf (gl_7).
   the pair of the two new nodes then gets fresh mask keys, the only new keys. Tested on real
   processes; that no leaf is opened twice across the change is checked in a model
   ([formal.md](../formal.md#leanxmss-leaves-research-pq)). Not built: a refresh, a change of n
-  or t. Not run on TEE hardware.
+  or t. On TEE hardware: GCP Confidential VMs (TDX) on 2026-12-29, with a trial's VRF tree
+  ([tee.md](../tee.md#results)).
 - Import of an existing XMSS key: the dealer path with the key given as input.
 
 ### 4.7 Transport
@@ -745,8 +746,9 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
    - An execution client other than go-ethereum.
    - The whole VRF tree and go-ethereum in one run.
 10. Done on 2026-12-28: replacing a lost keyholder of a key (§4.6). On 2026-12-29 on the closed
-    image under QEMU, five sealed VMs and no test hook ([tee.md](../tee.md#results)). Not
-    done: a run of it on TEE hardware.
+    image under QEMU, and on five GCP Confidential VMs (TDX) with Google's attestation, no test
+    hook in the nodes ([tee.md](../tee.md#results)). Not done: the same with the validator's
+    whole VRF tree, and on SEV-SNP.
 
 ### 5.1 The dealer ceremony, in steps
 

@@ -569,6 +569,11 @@ The commands:
     checking the dealer's attestation, with a BLS attestation signed and timed each epoch
     meanwhile. `PQ_LOG_LEAVES` (default 18), `PQ_DEALER` (default node 2), `PQ_VRF_DEPTH` (a
     shallower VRF tree, for a trial), `PQ_DEADLINE` (seconds, default 18000).
+  - **`pq-replace IMAGE [MPC-ADMIN]`**: a lost keyholder of a leanXMSS key is replaced by a
+    follower, on five sealed nodes: the scenario of `integration/tee/lib/pq_replace.sh`, the
+    same as under QEMU (below). `PQ_LOG_LEAVES` (default 5), `PQ_VRF_DEPTH` (default 10: a
+    trial; 32 is the validator's tree, hours on four cores), `PQ_DEADLINE` (seconds, default
+    600). Needs the fifth node's key (`gcp.sh setup`).
   - **`pq-load IMAGE [MPC-ADMIN]`**: bursts of leanXMSS attestations by many validators.
     `PQ_LOAD_KEYS` (default 150), `PQ_LOAD_LEVELS` (default 25,50,100,150), `PQ_LOAD_REPEATS`
     (default 3), `PQ_LOAD_GLOAS=EPOCH` (each burst with a slot's other duties).
@@ -689,7 +694,27 @@ tee-qemu`, 17 minutes; the scenario is `integration/tee/qemu-pq.sh`, about 90 se
 - The follower gives a VRF proof of the validator, before and after a reboot. With node 2
   powered down the key signs: nodes 0, 1 and the follower are the only quorum left.
 - Not here: Google's real attestation and a real TDX guest (the fake stands for both), and the
-  anchor in a bucket.
+  anchor in a bucket. Those are the run below.
+
+**A lost keyholder of a leanXMSS key replaced, on GCP** (research; 2026-12-29, run
+`pq-replace-20261229T143426Z`, the image of the run above, `ems-pq-20261229t140018z`, measured
+and admitted that day; `gcp.sh pq-replace`, five `c3-standard-4` VMs with TDX in europe-west4-a,
+17 minutes with their creation and deletion):
+- 43 of 43 checks, the same scenario as under QEMU, with no test hook in the node. A key of
+  2^5 leaves and a VRF tree of 2^10 slots: a trial's, not the validator's whole tree.
+- Every node checks a dealer and a new keyholder against the admitted image's policy, with
+  Google's key set, which the node fetches. Nodes 0, 1 and 3 verified the dealer's attestation
+  of the manifest; nodes 0, 1 and 2 the follower's attestation of the attempt, each naming its
+  image, configuration and machine.
+- Each helper's approval was new instance metadata and a stop and start of its VM: it
+  unsealed again through Google's attestation, STS and KMS, and consensus went on at the third
+  voter's return.
+- The anchor is the test bucket: every helper bound the follower to the share there before it
+  sealed its part, and no node's console says that the anchor did not answer.
+- With node 2's VM stopped the key signed at leaf 2: nodes 0, 1 and the follower. The
+  follower's VM was stopped and started, unsealed, proved and signed again.
+- Every VM, disk and address of the run was deleted, and each key released to nobody.
+- Not here: the validator's whole VRF tree, a key of 2^18 leaves, and SEV-SNP.
 
 ## Tests
 

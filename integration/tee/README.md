@@ -21,6 +21,7 @@ TEE_GOTPM=0 integration/ethereum/scripts/env.sh tee-qemu   # no gotpm: no GitHub
 TEE_IMAGE_VERSION=2 integration/ethereum/scripts/env.sh tee-qemu   # images of version 2 (below)
 TEE_FEATURES=pq integration/ethereum/scripts/env.sh tee-qemu   # a research image with `pq` (never deployed);
                                                                # then 5 more VMs replace a lost keyholder
+                                                               # (lib/pq_replace.sh; on GCP: gcp.sh pq-replace)
 ```
 
 `tee-qemu [NODES]` takes the number of sealed VMs (default 4).
