@@ -183,7 +183,7 @@ enum Command {
     Draft {
         /// `reconfigure`, `reshare`, `activate`, `activate-batch`, `register-import`,
         /// `register-import-batch`, `import-history`, `sign-exit`, `sign-deposit` or `set-registration-policy`;
-        /// with the feature `pq`, `pq-start`, `pq-sign`, `pq-skip` or `pq-register`.
+        /// with the feature `pq`, `pq-start`, `pq-sign`, `pq-skip`, `pq-register` or `pq-replace`.
         operation: String,
         /// The endpoint's request (JSON, or `@file`), without `authorization`. For
         /// `activate-batch`, `{"genesis_validators_root", "validators": [{"public_key",
@@ -191,7 +191,10 @@ enum Command {
         /// `register-import`, `{"manifest": <manifest.json>}`; for `register-import-batch`,
         /// `{"manifests": [<manifest.json>, ..]}` (up to 128). For `reconfigure`, `epoch`
         /// defaults to the next one. For `import-history`, `--interchange` instead; for
-        /// `sign-exit` and `sign-deposit`, their fields.
+        /// `sign-exit` and `sign-deposit`, their fields. For `pq-replace`, `{"ceremony_id",
+        /// "old", "new"}`: a node gives the key's next attempt and every other keyholder as the
+        /// helpers (`helpers` names them otherwise), and nothing is drafted that its state
+        /// would refuse.
         #[arg(long)]
         request: Option<String>,
         /// For `import-history`: the EIP-3076 interchange file.
@@ -856,6 +859,19 @@ fn draft(
             .max()
             .ok_or("no node answers")?;
         request["epoch"] = json!(epoch + 1);
+    }
+    // A replacement of a leanXMSS keyholder is drafted by a node, from its committed state:
+    // the key's next attempt, the helpers, and a refusal of what the state would refuse.
+    if operation == "pq-replace" {
+        let asked = nodes.iter().find_map(|node| {
+            let answer = node.call("POST", "/pq/replace/draft", Some(&request));
+            answer.ok().map(|answer| (node, answer))
+        });
+        let (node, (code, answer)) = asked.ok_or("no node answers")?;
+        if code != 200 {
+            return Err(format!("{}: not drafted ({code}): {answer}", node.name));
+        }
+        request = answer;
     }
     let (cluster, next) = administration(nodes)?;
     let command = SignedCommand::draft(&cluster, operation, nonce.unwrap_or(next), request)?;

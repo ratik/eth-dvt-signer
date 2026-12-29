@@ -96,7 +96,9 @@ quint() {
 		leaves:oneNode:nodeSafety leaves:oneNodeReserve2:nodeSafety leaves:clones:nodeSafety \
 		leaves:diskBack:nodeSafety leaves:bound:oncePerLeaf \
 		leaves:diskBackBefore:!oncePerNode leaves:unbound:!oncePerLeaf \
-		leaves:noMarks:!oncePerNode leaves:closeForgets:!oncePerNode; do
+		leaves:noMarks:!oncePerNode leaves:closeForgets:!oncePerNode \
+		leaves:handoverAsBuilt:oneHolderPerLeaf leaves:handoverNoSince:!oneHolderPerLeaf \
+		leaves:handoverNoStop:!oneHolderPerLeaf; do
 		IFS=: read -r spec module invariant <<<"$check"
 		[ $# -gt 0 ] && [ "$1" != "$module" ] && [ "$1" != "$spec" ] && continue
 		fails=0

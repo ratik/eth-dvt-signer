@@ -902,7 +902,11 @@ fn main() {
             "registry",
             pq_keys.0,
             pq_keys.1,
-            (Some(attester.clone()), pq_trust),
+            (
+                Some(attester.clone()),
+                pq_trust,
+                eth_dvt_signer::dkg::approval::Approvals::new(args.approved_reshares.clone()),
+            ),
             (
                 node.client.clone(),
                 Some(node.dkg.clone()),

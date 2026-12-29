@@ -5,8 +5,9 @@
 #   run.sh genesis DIR TIME VALIDATOR  a genesis at TIME: 63 local validators, then VALIDATOR
 #                                    (a line of the generator's --additional-validators);
 #                                    prints its validators root
-#   run.sh up DIR SIGNER_URL KEY     a beacon node, the local validators' client, and the client
-#                                    of KEY, which signs at SIGNER_URL
+#   run.sh up DIR SIGNER_URL KEY [geth]  a beacon node, the local validators' client, and the
+#                                    client of KEY, which signs at SIGNER_URL. With `geth`: a real
+#                                    execution client in place of Lodestar's mock
 #   run.sh down
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,6 +16,8 @@ BASE=ethpandaops/lodestar:pq-devnet-5@sha256:c276a6a102ebb73ca5a260d41074e893539
 IMAGE=eth-dvt-signer-lodestar
 GENESIS_COMMIT=8c254b3e6b8280961a7abcc047ebf195ee13c2e2
 GO_IMAGE=golang:1.26.10
+# go-ethereum 1.17.12: it has the Amsterdam fork, whose engine API this Lodestar speaks from Gloas on.
+GETH=ethereum/client-go@sha256:c15b6c167df6219101770e571c464e24d69c13f4922164ef189c1415be1bc709
 LOCAL=63
 # A public test mnemonic, and small ranges, so that the keys take seconds.
 MNEMONIC="giant issue aisle success illegal bike spike question tent bar rely arctic volcano long crawl hungry vocal artwork sniff fantasy very lucky have athlete"
@@ -67,10 +70,25 @@ lodestar() { # lodestar NAME ARGS...
 }
 
 up() {
-	local dir="$1"
+	local dir="$1" engine=(--execution.engineMock)
 	down
+	if [ "${4:-}" = geth ]; then
+		# Its chain starts from the genesis that the beacon state has the hash of, and the
+		# beacon node drives it over the engine API. No peers, so a full sync: with the default,
+		# a snap sync, it waits for a head to sync to and takes no payload. JSON-RPC for the test.
+		rm -rf "$dir/el"
+		mkdir -p "$dir/el"
+		python3 -c 'import secrets; print(secrets.token_hex(32))' >"$dir/cfg/jwt.hex"
+		docker run --rm -u "$(id -u):$(id -g)" -v "$dir:/w" "$GETH" init --datadir /w/el /w/cfg/genesis.json \
+			>"$dir/geth-init.log" 2>&1
+		docker run -d --name pql-el --network host -u "$(id -u):$(id -g)" -v "$dir:/w" "$GETH" \
+			--datadir /w/el --networkid 3151908 --syncmode full --nodiscover --maxpeers 0 --port 30399 \
+			--authrpc.addr 127.0.0.1 --authrpc.port 8551 --authrpc.jwtsecret /w/cfg/jwt.hex \
+			--http --http.addr 127.0.0.1 --http.port 8545 --http.api eth >/dev/null
+		engine=(--execution.urls http://127.0.0.1:8551 --jwtSecret /cfg/jwt.hex)
+	fi
 	lodestar pql-bn beacon --dataDir /tmp/bn --paramsFile /cfg/config.yaml --genesisStateFile /cfg/genesis.ssz \
-		--execution.engineMock --sync.isSingleNode --network.allowPublishToZeroPeers --targetPeers 0 --supernode \
+		"${engine[@]}" --sync.isSingleNode --network.allowPublishToZeroPeers --targetPeers 0 --supernode \
 		--rest --rest.address 127.0.0.1 --rest.namespace '*' --metrics false --listenAddress 127.0.0.1
 	local client=(validator --paramsFile /cfg/config.yaml --beaconNodes http://127.0.0.1:9596 --suggestedFeeRecipient "$FEE_RECIPIENT")
 	lodestar pql-local "${client[@]}" --dataDir /tmp/vc --fromMnemonic "$MNEMONIC" --mnemonicIndexes "0..$((LOCAL - 1))" \
@@ -79,7 +97,7 @@ up() {
 		--defaultGasLimit 60000000
 }
 
-down() { docker rm -f pql-bn pql-local pql-signer >/dev/null 2>&1 || true; }
+down() { docker rm -f pql-bn pql-local pql-signer pql-el >/dev/null 2>&1 || true; }
 
 command="${1:?tools|genesis|up|down}"
 shift

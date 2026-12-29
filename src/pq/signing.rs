@@ -21,6 +21,12 @@
 //! A keyholder that has opened a leaf answers `Commit` with those openings again: a signature
 //! that was made can be made again, from any coordinator.
 //!
+//! A share may change hands (`state::Replace`). The keyholders of a session are the holders the
+//! state has now. A keyholder begins a session only while the state has it as the holder of its
+//! share, and only for a leaf from the first one it holds the share for: the node it took the
+//! share from may have opened the leaves before that one, with another randomizer. A node that
+//! sees itself replaced ends its sessions of the key and drops the share it has in memory.
+//!
 //! Before it opens, the keyholder binds the leaf to `(message, randomizer)` in the anchor, an
 //! object written only if absent (`AnchorStore::bind_leaf`), and opens only what the leaf is
 //! bound to. Its own record holds while at most f keyholders are faulty: f + 1 could open two
@@ -145,9 +151,11 @@ pub enum Refusal {
     Busy = 8,
     #[error("its own checks of the duty, or its anchor, refuse (its log says why)")]
     Checks = 9,
+    #[error("the leaf is from before it held the share")]
+    Before = 10,
 }
 
-const REFUSALS: [Refusal; 10] = [
+const REFUSALS: [Refusal; 11] = [
     Refusal::NotAssigned,
     Refusal::NoShare,
     Refusal::Session,
@@ -158,6 +166,7 @@ const REFUSALS: [Refusal; 10] = [
     Refusal::Storage,
     Refusal::Busy,
     Refusal::Checks,
+    Refusal::Before,
 ];
 
 fn read_count(buf: &mut impl Buf) -> Result<usize, CodecError> {
@@ -349,10 +358,20 @@ impl Session {
     }
 }
 
+/// What a keyholder's share was read under: how many attempts the key has installed, and the
+/// digest of the last. When it changes, the share may have other mask keys.
+type Version = (usize, Option<[u8; 32]>);
+
+fn version(ceremony: &Ceremony) -> Version {
+    let installed = ceremony.installed_attempts();
+    (installed.len(), installed.last().map(|last| last.digest))
+}
+
 /// The keyholder's side: this node's answers to the coordinators' steps.
 pub struct Holder<E: Storage + Spawner + Clock> {
     pub(super) node: Node<E>,
-    keyholders: BTreeMap<CeremonyId, Keyholder<E::Blob>>,
+    /// One keyholder per key, with the one open handle of the key's record of openings.
+    keyholders: BTreeMap<CeremonyId, (Version, Keyholder<E::Blob>)>,
     /// By coordinator and the coordinator's number of the session.
     sessions: HashMap<(PublicKey, u64), Session>,
     /// The reveals given for each leaf that is not opened yet.
@@ -380,6 +399,42 @@ impl<E: Storage + Spawner + Clock> Holder<E> {
         self.sessions.remove(&(from.clone(), id));
     }
 
+    /// This node holds no share of the key of the ceremony `id` any more: its sessions of the
+    /// key end, and the keyholder in memory goes, its share with it.
+    fn leave(&mut self, id: &CeremonyId) {
+        self.sessions.retain(|_, session| session.ceremony != *id);
+        self.revealed.retain(|(ceremony, _), _| ceremony != id);
+        self.keyholders.remove(id);
+    }
+
+    /// The key of `ceremony` changed in the committed state: a node that holds no share of it
+    /// now leaves it. Its sessions were of leaves from before the change, which it might have
+    /// opened; they end here all the same.
+    pub fn changed(&mut self, ceremony: &Ceremony) {
+        if ceremony.holds(&self.node.identity()).is_none() {
+            self.leave(&ceremony.config.id);
+        }
+    }
+
+    /// What goes to the coordinator of the session `at` when this node's checks of the leaf
+    /// end: `answer`, its commitment, if they passed and the session is still held. A session
+    /// that ended meanwhile gets a refusal, not a commitment nothing stands behind.
+    pub fn reserved(
+        &mut self,
+        at: (&PublicKey, u64),
+        answer: Answer,
+        refusal: Option<Refusal>,
+    ) -> Answer {
+        match refusal {
+            Some(refusal) => {
+                self.forget(at);
+                Answer::Refused(refusal)
+            }
+            None if self.sessions.contains_key(&(at.0.clone(), at.1)) => answer,
+            None => Answer::Refused(Refusal::Session),
+        }
+    }
+
     /// Answers `Commit`. `ceremony` and `leaf` are what this node's committed state has for the
     /// step's ceremony and message.
     pub async fn commit(
@@ -403,14 +458,41 @@ impl<E: Storage + Spawner + Clock> Holder<E> {
         let Some((key, _)) = ceremony.installed() else {
             return Answer::Refused(Refusal::NotAssigned);
         };
-        if !self.keyholders.contains_key(&config.id) {
-            match self.node.keyholder(ceremony).await {
-                Ok(Some(keyholder)) => self.keyholders.insert(config.id.clone(), keyholder),
+        // A new session: only the holder of a share as the state has it now, and only from
+        // the first leaf it holds the share for.
+        let Some(index) = ceremony.holds(&self.node.identity()) else {
+            self.leave(&config.id);
+            return Answer::Refused(Refusal::NoShare);
+        };
+        if leaf < ceremony.since(index) {
+            return Answer::Refused(Refusal::Before);
+        }
+        let version = version(ceremony);
+        match self.keyholders.get_mut(&config.id) {
+            Some((read, _)) if *read == version => {}
+            // Another share of the key changed hands: this node's may have other mask keys.
+            // It is read again into the keyholder that has the record open.
+            Some((read, keyholder)) => match self.node.share(ceremony).await {
+                Ok(Some(share)) => {
+                    keyholder.set_share(share);
+                    *read = version;
+                }
+                Ok(None) => {
+                    self.leave(&config.id);
+                    return Answer::Refused(Refusal::NoShare);
+                }
+                Err(_) => return Answer::Refused(Refusal::Storage),
+            },
+            None => match self.node.keyholder(ceremony).await {
+                Ok(Some(keyholder)) => {
+                    let keyholder = (version, keyholder);
+                    self.keyholders.insert(config.id.clone(), keyholder);
+                }
                 Ok(None) => return Answer::Refused(Refusal::NoShare),
                 Err(_) => return Answer::Refused(Refusal::Storage),
-            };
+            },
         }
-        let keyholder = &self.keyholders[&config.id];
+        let (_, keyholder) = &self.keyholders[&config.id];
         match keyholder.opened(leaf, message).await {
             Ok(Some((randomizer, openings))) => {
                 return Answer::Opened {
@@ -542,7 +624,7 @@ impl<E: Storage + Spawner + Clock> Holder<E> {
         let Some(session) = self.sessions.remove(&(from.clone(), id)) else {
             return Answer::Refused(Refusal::Session);
         };
-        let (Some(keyholder), Some(randomizer)) =
+        let (Some((_, keyholder)), Some(randomizer)) =
             (self.keyholders.get_mut(&session.ceremony), randomizer)
         else {
             return Answer::Refused(Refusal::NoShare);
@@ -609,7 +691,7 @@ pub struct Job {
     pub proof: LeafProof,
     pub leaf: u32,
     pub message: xmss::Message,
-    /// The keyholders, by share index.
+    /// The holders of the shares now, by share index.
     pub participants: Vec<PublicKey>,
     pub threshold: u8,
 }
@@ -936,16 +1018,25 @@ pub enum Message {
         slot: u64,
         response: oneshot::Sender<Option<Vec<vrf::Node>>>,
     },
+    /// A key whose share changed hands changed in the committed state (`Holder::changed`).
+    /// `done` is answered once this node's keyholder has seen it: then the node's ceremony
+    /// actor erases the files that are no longer in use.
+    Changed {
+        ceremony: Box<Ceremony>,
+        done: oneshot::Sender<()>,
+    },
 }
 
 /// Asks this node to coordinate signatures.
 #[derive(Clone, Debug)]
-pub struct Client(
-    mpsc::UnboundedSender<Message>,
+pub struct Client {
+    mailbox: mpsc::UnboundedSender<Message>,
+    /// What stopped the node's ceremony actor at its last step of each ceremony.
+    notes: super::actor::Notes,
     /// Development: the node's ceremony actor, which reads from peers.
     #[cfg(feature = "dev-api")]
-    Option<mpsc::UnboundedSender<super::actor::Message>>,
-);
+    ceremonies: Option<mpsc::UnboundedSender<super::actor::Message>>,
+}
 
 impl Client {
     /// The signature of `message` by the installed key of `ceremony`, at the leaf consensus gave
@@ -961,7 +1052,7 @@ impl Client {
             message,
             response,
         };
-        self.0.send(sign).map_err(|_| SignError::Stopped)?;
+        self.mailbox.send(sign).map_err(|_| SignError::Stopped)?;
         receiver.await.map_err(|_| SignError::Stopped)?
     }
 
@@ -975,8 +1066,15 @@ impl Client {
             slot,
             response,
         };
-        self.0.send(vrf).ok()?;
+        self.mailbox.send(vrf).ok()?;
         receiver.await.ok()?
+    }
+
+    /// What stopped this node at its last step of `ceremony`, or of the open attempt of a
+    /// replacement of one of its keyholders: whether it tries again, and why. `None` if
+    /// nothing did.
+    pub fn note(&self, ceremony: &CeremonyId) -> Option<(bool, String)> {
+        self.notes.of(ceremony)
     }
 }
 
@@ -1037,14 +1135,12 @@ where
                     answer,
                     refusal,
                 } => {
-                    let answer = match refusal {
-                        None => answer,
-                        Some(refusal) => {
-                            self.holder.forget((&from, id));
-                            Answer::Refused(refusal)
-                        }
-                    };
+                    let answer = self.holder.reserved((&from, id), answer, refusal);
                     self.reply(from, id, answer);
+                }
+                Message::Changed { ceremony, done } => {
+                    self.holder.changed(&ceremony);
+                    let _ = done.send(());
                 }
                 Message::Found {
                     from,
@@ -1114,7 +1210,13 @@ where
                     slot,
                     response,
                 } => {
-                    let _ = response.send(self.holder.node.vrf_proof(&ceremony, slot).await);
+                    // Only a node that the state has as a holder of the key gives a proof.
+                    let committed = self.executor.pq_ceremony(ceremony).await.ok().flatten();
+                    let proof = match &committed {
+                        Some(ceremony) => self.holder.node.vrf_proof(ceremony, slot).await,
+                        None => None,
+                    };
+                    let _ = response.send(proof);
                 }
             }
         }
@@ -1239,7 +1341,7 @@ where
             proof: proof.ok_or(SignError::Files)?,
             leaf,
             message,
-            participants: ceremony.config.participants.iter().cloned().collect(),
+            participants: ceremony.holders(),
             threshold: ceremony.config.threshold,
         })
     }
@@ -1316,17 +1418,18 @@ where
 }
 
 impl Client {
-    pub fn new(mailbox: mpsc::UnboundedSender<Message>) -> Self {
-        Self(
+    pub fn new(mailbox: mpsc::UnboundedSender<Message>, notes: super::actor::Notes) -> Self {
+        Self {
             mailbox,
+            notes,
             #[cfg(feature = "dev-api")]
-            None,
-        )
+            ceremonies: None,
+        }
     }
 
     #[cfg(feature = "dev-api")]
     pub fn with_ceremonies(mut self, actor: mpsc::UnboundedSender<super::actor::Message>) -> Self {
-        self.1 = Some(actor);
+        self.ceremonies = Some(actor);
         self
     }
 
@@ -1340,7 +1443,7 @@ impl Client {
             peer,
             response,
         };
-        self.1.as_ref()?.send(read).ok()?;
+        self.ceremonies.as_ref()?.send(read).ok()?;
         receiver.await.ok()?
     }
 
@@ -1355,7 +1458,7 @@ impl Client {
             response,
         };
         let stopped = || "the node is stopping".to_string();
-        let actor = self.1.as_ref().ok_or_else(stopped)?;
+        let actor = self.ceremonies.as_ref().ok_or_else(stopped)?;
         actor.send(fetch).map_err(|_| stopped())?;
         receiver.await.map_err(|_| stopped())?
     }

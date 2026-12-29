@@ -164,7 +164,8 @@ Details: [docs/tee.md](docs/tee.md) (GCP), [docs/ethereum-devnet.md](docs/ethere
   attestation with each node's chip pinned, DKG, signing and reboots. An image upgrade on SEV-SNP
   replaces the node (R2).
 - **Post-quantum keys are research.** The cargo feature `pq` adds threshold leanXMSS validator
-  keys, made by an attested dealer, with each leaf bound in the anchor. No deployment enables it;
+  keys, made by an attested dealer, with each leaf bound in the anchor. A lost keyholder of such
+  a key is replaced; its shares are not refreshed. No deployment enables it;
   the design, its limits and the measured load are in
   [docs/research/pq-validator-signatures.md](docs/research/pq-validator-signatures.md) and
   [docs/load-test.md](docs/load-test.md).

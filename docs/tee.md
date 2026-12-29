@@ -656,6 +656,19 @@ The commands:
 - The bucket (retention 1 h, not locked) was deleted after the run.
 - The image's QEMU run passed too (`tee-qemu`, run `20261112T112542Z`).
 
+**The image with `pq`, under QEMU** (research; 2026-12-28, run `20261228T233137Z`, the tree of
+`56ffec7`, which has the replacement of a leanXMSS keyholder;
+`TEE_FEATURES=pq integration/ethereum/scripts/env.sh tee-qemu`, 18 minutes):
+- 81 of 81 checks. The four sealed VMs made their vaults, ran a DKG over mTLS, signed duties,
+  and one of them rebooted, unsealed and signed again; the tampered, debug, measuring and
+  direct-boot VMs behaved as the harness expects.
+- The two release builds were equal in every value compared: the signer, `tee-token`, gotpm,
+  the UKI, GRUB, the verity root hash, the GPT event, the predicted RTMR1 and RTMR2, the
+  SEV-SNP launch measurement, and the disk.
+- The harness runs no leanXMSS command under QEMU: it shows that the `pq` build makes the
+  image, reproducibly, and that its nodes run sealed. The leanXMSS commands on sealed nodes are
+  `gcp.sh pq` and `snp/pq-load.sh`, on hardware.
+
 ## Tests
 
 - **Unit tests:**

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::pq::{
-    node::tests::{nodes, run},
+    node::tests::{Net, nodes, run},
     state::{self, Command, Progress, State},
 };
 use commonware_codec::DecodeExt as _;
@@ -14,6 +14,8 @@ const MESSAGE: xmss::Message = [0x42; xmss::MESSAGE_LEN];
 const OTHER: xmss::Message = [0x43; xmss::MESSAGE_LEN];
 
 /// The keyholders of an installed 3-of-4 key of eight leaves, by share index, and the state.
+/// With a key whose shares change hands ([`Cluster::over`]): every node of the network, by its
+/// position there.
 struct Cluster {
     holders: Vec<Holder<deterministic::Context>>,
     peers: Vec<PublicKey>,
@@ -62,6 +64,48 @@ impl Cluster {
         }
     }
 
+    /// The signing side of every node of `net`, beside the nodes that `net` takes through
+    /// replacements: each over its node's files, as a node's signing actor is. The state is
+    /// here; [`Cluster::replaced`] lends it to the network.
+    fn over(net: &mut Net) -> Self {
+        let nodes = 0..net.signers.len();
+        Self {
+            holders: nodes.clone().map(|at| Holder::new(net.node(at))).collect(),
+            peers: nodes.map(|at| net.node(at).identity()).collect(),
+            state: std::mem::take(&mut net.state),
+            config: net.config.clone(),
+            rng: StdRng::seed_from_u64(5),
+        }
+    }
+
+    /// The nodes of `net` replace the holder of the share `index` by the node `new`. No
+    /// keyholder here has seen it yet.
+    async fn replaced(&mut self, net: &mut Net, index: u8, new: usize, helpers: &[u8]) {
+        std::mem::swap(&mut self.state, &mut net.state);
+        net.replaced(index, new, helpers).await;
+        std::mem::swap(&mut self.state, &mut net.state);
+    }
+
+    /// Every node's keyholder sees the key as the state has it now, as its actor is told at
+    /// each change.
+    fn seen(&mut self) {
+        let ceremony = self.ceremony();
+        for holder in &mut self.holders {
+            holder.changed(&ceremony);
+        }
+    }
+
+    /// The bytes of the node's record of openings of the key. A record has one handle: its
+    /// keyholder's, if the node has the keyholder in memory.
+    async fn record_len(&self, context: &deterministic::Context, node: usize) -> u64 {
+        if let Some((_, keyholder)) = self.holders[node].keyholders.get(&self.config.id) {
+            return keyholder.record_len();
+        }
+        let key = self.ceremony().installed().unwrap().0.to_bytes();
+        let partition = format!("node{node}-pq-openings");
+        context.open(&partition, &key).await.unwrap().1
+    }
+
     fn ceremony(&self) -> Ceremony {
         self.state.get(&self.config.id).unwrap().clone()
     }
@@ -89,7 +133,7 @@ impl Cluster {
             proof: public.proof(leaf, &record).unwrap(),
             leaf,
             message,
-            participants: self.peers.clone(),
+            participants: self.ceremony().holders(),
             threshold: self.config.threshold,
         }
     }
@@ -123,11 +167,12 @@ impl Cluster {
         for member in members {
             let ceremony = self.config.id.clone();
             let commit = Step::Commit { ceremony, message };
+            let index = self.ceremony().holds(&self.peers[*member]).unwrap();
             match self
                 .answer(*member, id, commit, SystemTime::UNIX_EPOCH)
                 .await
             {
-                Answer::Commitment(commitment) => commitments.push((*member as u8, commitment)),
+                Answer::Commitment(commitment) => commitments.push((index, commitment)),
                 other => panic!("{other:?}"),
             }
         }
@@ -137,11 +182,14 @@ impl Cluster {
     /// The values of the keyholders of `commitments` in the session `id`.
     async fn reveals(&mut self, id: u64, commitments: &[(u8, Value)]) -> Vec<Value> {
         let mut values = Vec::new();
-        for (member, _) in commitments {
+        let holders = self.ceremony().holders();
+        for (index, _) in commitments {
             let commitments = commitments.to_vec();
             let reveal = Step::Reveal { commitments };
             let now = SystemTime::UNIX_EPOCH;
-            match self.answer(usize::from(*member), id, reveal, now).await {
+            let holder = &holders[usize::from(*index)];
+            let member = self.peers.iter().position(|peer| peer == holder).unwrap();
+            match self.answer(member, id, reveal, now).await {
                 Answer::Reveal(value) => values.push(value),
                 other => panic!("{other:?}"),
             }
@@ -451,7 +499,7 @@ fn a_keyholder_whose_record_is_put_back_opens_no_second_randomizer() {
         assert!(matches!(opened.await, Answer::Opened { .. }));
 
         let keyholder = cluster.holders[0].keyholders.get_mut(&cluster.config.id);
-        keyholder.unwrap().put_back(leaf).await;
+        keyholder.unwrap().1.put_back(leaf).await;
         let refused = cluster.answer(0, 2, Step::Open { reveals: second }, now);
         assert_eq!(refused.await, Answer::Refused(Refusal::Used));
     });
@@ -491,4 +539,175 @@ fn the_messages_survive_the_wire() {
     for (tag, refusal) in REFUSALS.into_iter().enumerate() {
         assert_eq!(refusal as usize, tag);
     }
+}
+
+// A share that changes hands.
+
+/// The bytes of a leaf in a keyholder's record of openings.
+const OPENED_LEN: u64 = keyholder::RECORD_LEN as u64;
+
+fn pass(_: usize, answer: Answer) -> Option<Answer> {
+    Some(answer)
+}
+
+#[test]
+fn a_new_keyholder_signs_from_its_first_leaf_and_the_old_one_no_more() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut net = Net::new(&context, "since", state::tests::four(), 1).await;
+        let mut cluster = Cluster::over(&mut net);
+        let key = cluster.ceremony().installed().unwrap().0;
+        let now = SystemTime::UNIX_EPOCH;
+        let commit = |message| Step::Commit {
+            ceremony: CeremonyId::new("approved.pq-1").unwrap(),
+            message,
+        };
+
+        // A message has its leaf before E takes the share of D; another one after.
+        assert_eq!(cluster.assign(MESSAGE), 1);
+        cluster.replaced(&mut net, 3, 4, &[0, 1, 2]).await;
+        assert_eq!(cluster.ceremony().since(3), 2);
+        assert_eq!(cluster.assign(OTHER), 2);
+
+        // E refuses the leaf from before it came, and D holds nothing: the others sign it. D
+        // coordinates: it has the public file and `cpk` still.
+        let refused = cluster.answer(4, 1, commit(MESSAGE), now).await;
+        assert_eq!(refused, Answer::Refused(Refusal::Before));
+        let refused = cluster.answer(3, 1, commit(MESSAGE), now).await;
+        assert_eq!(refused, Answer::Refused(Refusal::NoShare));
+        let signature = cluster.sign(&context, 1, MESSAGE, pass).await.unwrap();
+        assert!(xmss::verify(&key, &MESSAGE, &signature));
+        assert_eq!(cluster.record_len(&context, 4).await, OPENED_LEN);
+
+        // The leaf after it: the coordinator asks E, and with C silent E signs.
+        let without_c = |node: usize, answer| (node != 2).then_some(answer);
+        let signature = cluster.sign(&context, 2, OTHER, without_c).await.unwrap();
+        assert!(xmss::verify(&key, &OTHER, &signature));
+        assert_eq!(signature.leaf, 2);
+        assert_eq!(cluster.record_len(&context, 4).await, 3 * OPENED_LEN);
+        // D opened nothing through it all.
+        assert_eq!(cluster.record_len(&context, 3).await, OPENED_LEN);
+    });
+}
+
+/// The node that is replaced sees the change between each two steps of a session it is in. It
+/// plays D at one point, then the node that took its share at the next, and so on.
+#[test]
+fn a_replaced_node_ends_its_sessions_wherever_they_are() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut net = Net::new(&context, "ends", state::tests::four(), 3).await;
+        let mut cluster = Cluster::over(&mut net);
+        let now = SystemTime::UNIX_EPOCH;
+        let coordinator = cluster.peers[3].clone();
+        assert_eq!(cluster.assign(MESSAGE), 1);
+
+        // After its commitment, while its own checks of the leaf run: when they end, the
+        // coordinator gets a refusal, not the commitment. Nothing answers for the session.
+        let commitments = cluster.commitments(1, MESSAGE, &[0, 1, 3]).await;
+        cluster.replaced(&mut net, 3, 4, &[0, 1, 2]).await;
+        cluster.seen();
+        let at = (&coordinator, 1);
+        let commitment = Answer::Commitment(commitments[2].1);
+        let refused = cluster.holders[3].reserved(at, commitment.clone(), None);
+        assert_eq!(refused, Answer::Refused(Refusal::Session));
+        let reveal = Step::Reveal {
+            commitments: commitments.clone(),
+        };
+        let refused = cluster.answer(3, 1, reveal.clone(), now).await;
+        assert_eq!(refused, Answer::Refused(Refusal::Session));
+        assert!(cluster.holders[3].keyholders.is_empty());
+        // A helper's session goes on, and its checks' answer is its commitment.
+        let commitment = Answer::Commitment(commitments[0].1);
+        let kept = cluster.holders[0].reserved(at, commitment.clone(), None);
+        assert_eq!(kept, commitment);
+        assert!(matches!(
+            cluster.answer(0, 1, reveal, now).await,
+            Answer::Reveal(_)
+        ));
+
+        // After its reveal: it does not search, and opens nothing.
+        assert_eq!(cluster.assign(OTHER), 2);
+        let commitments = cluster.commitments(2, OTHER, &[0, 1, 4]).await;
+        let reveals = cluster.reveals(2, &commitments).await;
+        cluster.replaced(&mut net, 3, 5, &[0, 1, 2]).await;
+        cluster.seen();
+        let open = Step::Open {
+            reveals: reveals.clone(),
+        };
+        let refused = cluster.answer(4, 2, open.clone(), now).await;
+        assert_eq!(refused, Answer::Refused(Refusal::Session));
+        assert_eq!(cluster.record_len(&context, 4).await, OPENED_LEN);
+        // The helpers of the session open the leaf: it was theirs before the change.
+        for helper in [0, 1] {
+            let opened = cluster.answer(helper, 2, open.clone(), now).await;
+            assert!(matches!(opened, Answer::Opened { .. }), "{opened:?}");
+        }
+
+        // While its search runs, and while the anchor binds the leaf: what comes back finds no
+        // session, and the leaf's record stays free.
+        let third: xmss::Message = [0x44; xmss::MESSAGE_LEN];
+        assert_eq!(cluster.assign(third), 3);
+        let commitments = cluster.commitments(3, third, &[0, 1, 5]).await;
+        let reveals = cluster.reveals(3, &commitments).await;
+        let at = (&coordinator, 3);
+        let search = cluster.holders[5].prepare(at, &reveals).unwrap();
+        cluster.replaced(&mut net, 3, 6, &[0, 1, 2]).await;
+        cluster.seen();
+        let found = search.run();
+        assert!(cluster.holders[5].binding(at, &found.unwrap()).is_none());
+        let refused = cluster.holders[5].finish(at, found).await;
+        assert_eq!(refused, Answer::Refused(Refusal::Session));
+        assert_eq!(cluster.record_len(&context, 5).await, OPENED_LEN);
+
+        // A node that has not been told yet finds out at the next session it is asked for.
+        let fourth: xmss::Message = [0x45; xmss::MESSAGE_LEN];
+        assert_eq!(cluster.assign(fourth), 4);
+        cluster.commitments(4, fourth, &[6]).await;
+        cluster.replaced(&mut net, 3, 4, &[0, 1, 2]).await;
+        let ceremony = cluster.config.id.clone();
+        let fifth: xmss::Message = [0x46; xmss::MESSAGE_LEN];
+        assert_eq!(cluster.assign(fifth), 5);
+        let commit = Step::Commit {
+            ceremony,
+            message: fifth,
+        };
+        let refused = cluster.answer(6, 5, commit, now).await;
+        assert_eq!(refused, Answer::Refused(Refusal::NoShare));
+        assert!(cluster.holders[6].sessions.is_empty());
+    });
+}
+
+/// 5 of 7, F and G lost. X takes the share of F and signs; then Y takes the share of G with X a
+/// helper, which makes the mask keys of the pair.
+#[test]
+fn a_helper_signs_with_the_mask_keys_it_made_and_its_record_is_whole() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut net = Net::new(&context, "pair", state::tests::seven(), 2).await;
+        net.served.down.extend([5, 6]);
+        let mut cluster = Cluster::over(&mut net);
+        let key = cluster.ceremony().installed().unwrap().0;
+        cluster.replaced(&mut net, 5, 7, &[0, 1, 2, 3, 4]).await;
+        cluster.seen();
+
+        // X signs with four of the first five: its keyholder is in memory, with its record.
+        assert_eq!(cluster.assign(MESSAGE), 1);
+        let silent = |out: [usize; 3]| move |node, answer| (!out.contains(&node)).then_some(answer);
+        let signature = cluster.sign(&context, 1, MESSAGE, silent([4, 5, 6]));
+        assert!(xmss::verify(&key, &MESSAGE, &signature.await.unwrap()));
+        assert_eq!(cluster.record_len(&context, 7).await, 2 * OPENED_LEN);
+
+        // Y comes. X is told nothing: at the next session it reads its share again, with the
+        // new mask keys, into the keyholder it has. The one quorum of those that answer has
+        // both X and Y.
+        cluster.replaced(&mut net, 6, 8, &[0, 1, 2, 3, 4, 5]).await;
+        assert_eq!(cluster.assign(OTHER), 2);
+        let signature = cluster.sign(&context, 2, OTHER, silent([3, 4, 6]));
+        assert!(xmss::verify(&key, &OTHER, &signature.await.unwrap()));
+
+        // The record was not opened a second time and not cut: it has both leaves.
+        assert_eq!(cluster.record_len(&context, 7).await, 3 * OPENED_LEN);
+        let (_, keyholder) = &cluster.holders[7].keyholders[&cluster.config.id];
+        for (leaf, message) in [(1, MESSAGE), (2, OTHER)] {
+            assert!(keyholder.opened(leaf, &message).await.unwrap().is_some());
+        }
+    });
 }

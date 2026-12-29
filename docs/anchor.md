@@ -185,6 +185,27 @@ The marks, the record of openings and the binding are checked in a model:
 
 Why per key and not one mark for all keys: [research note](research/pq-validator-signatures.md#leaves-under-the-anchor-2026-12-15-per-key-since-2026-12-16).
 
+### A node and its share of a leanXMSS key (research, `pq`)
+
+A node that takes the share of a lost keyholder gets key material from the other keyholders. A
+node that had the material of one share must take no other share of the key: it would hold two.
+The replicated state keeps which node had which share, and a rollback of the state forgets it.
+So it is bound in the anchor too (`AnchorStore::bind_holder`):
+
+- The object is `holders/<key>/<node>` under the cluster's root, create-only, holding one byte:
+  the index of the share. A keyholder writes it before it gives the node its part of the share,
+  and gives the part only if the object holds that index, by its write or an earlier one.
+- If the object holds another index, the keyholder gives nothing. If the anchor does not answer,
+  it waits.
+- The object is not signed, as a leaf's is not. Anyone who can write to the anchor can bind a
+  node first: that costs the node for this key and gives no key.
+- **Cost.** One create-only write for each keyholder that helps and each attempt, and one object
+  for each node that ever took a share. Retention must outlast the key, as for leaves: an object
+  that the bucket lets go is a binding lost.
+
+It is a step of the replacement of a leanXMSS keyholder ([resharing.md](resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)):
+`pq_replace::a_helper_waits_for_the_anchor_before_it_gives_its_part` runs it on a file anchor.
+
 ## Configuration
 
 ```sh
@@ -244,8 +265,9 @@ retention is the bucket's default. The examples below use one year.
 
 3. **One role per node:** `s3:PutObject` on `eth-mpc/<cluster>/<its public key>/*`,
    `eth-mpc/<cluster>/acknowledgments/*` and, for leanXMSS (`pq`), `eth-mpc/<cluster>/leaves/*`
-   (every keyholder binds the same leaf); `s3:GetObject` on `eth-mpc/<cluster>/*`; `s3:ListBucket`
-   with the condition that `s3:prefix` starts with `eth-mpc/<cluster>/`.
+   (every keyholder binds the same leaf) and `eth-mpc/<cluster>/holders/*` (every keyholder
+   binds the same node); `s3:GetObject` on `eth-mpc/<cluster>/*`; `s3:ListBucket` with the
+   condition that `s3:prefix` starts with `eth-mpc/<cluster>/`.
 
 **GCS**
 
@@ -259,7 +281,8 @@ retention is the bucket's default. The examples below use one year.
 
 2. **One service account per node:** `roles/storage.objectCreator` with the IAM condition
    `resource.name.startsWith("projects/_/buckets/anchor-bucket/objects/eth-mpc/<cluster>/<its
-   public key>/")` (and the acknowledgments prefix and, for leanXMSS, `leaves/`), and
+   public key>/")` (and the acknowledgments prefix and, for leanXMSS, `leaves/` and
+   `holders/`), and
    `roles/storage.objectViewer` on
    `eth-mpc/<cluster>/`. While an object is retained, nobody can overwrite or delete it.
 
@@ -403,4 +426,5 @@ it, started somewhere. Find it and stop it before you restart this node.
 | Real processes, `file://` anchor, restart floor on | `anchor::an_1` (records, restart of every node), `an_2` (whole-network rollback: nothing signed, exit 77), `an_3` (one node rolled back catches up), `an_4` (a forged record ignored), `an_5` (unreachable at start, then recovered), `an_6` (acknowledged rollback) in `tests/e2e/anchor.rs` |
 | leanXMSS leaf marks: per key, the reserve, a stop in good order | `anchor::tests` (keeper), `anchor::an_7` (a rolled-back network opens no leaf a second time; `pq-skip`), `an_8` (a node stopped in good order passes over no leaf) in `tests/e2e/anchor.rs` |
 | leanXMSS leaves: bound once; refused when bound to another message; no key without an anchor | `anchor::tests::a_leaf_is_bound_to_one_pair_for_good`, `anchor::an_9` in `tests/e2e/anchor.rs`, `pq::a_node_without_an_anchor_makes_no_leanxmss_key` in `tests/e2e/pq.rs` |
+| A node bound to one share of a leanXMSS key: bound once, the same share again, another refused, several keyholders at once | `anchor::tests::a_node_is_bound_to_one_share_of_a_key_for_good`; the create-only write against S3 and GCS in `tests/anchor_protocol.rs` |
 | A real bucket | `integration/anchor/check.sh` |

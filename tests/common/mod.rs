@@ -324,7 +324,7 @@ pub async fn start_network_with(
             &format!("node-{index}"),
             pq_signer,
             None,
-            (None, None),
+            (None, None, Default::default()),
             (
                 node.client.clone(),
                 Some(node.dkg.clone()),

@@ -417,7 +417,7 @@ Every storage partition name starts with `registry`.
 | `registry-finalizations-*`, `registry-blocks-*` | finalized blocks and their certificates (prunable archives) |
 | `registry-marshal-*` | marshal's progress and cache |
 | `registry-diagnostics` | copies that failed their integrity check, saved before opening the store |
-| `registry-pq` (`pq` only) | this node's leanXMSS files: its shares, sealed VRF seeds and each key's `cpk` ([research note](research/pq-validator-signatures.md)) |
+| `registry-pq` (`pq` only) | this node's leanXMSS files: its shares, sealed VRF seeds and each key's `cpk`, and its files of a replacement of a keyholder ([research note](research/pq-validator-signatures.md)) |
 | `registry-pq-openings` (`pq` only) | the keyholder's record of the leaves it opened, one opening per leaf |
 | `vault/` (a directory, not a partition) | the node's identity and other long-lived keys ([tee.md](tee.md)) |
 
@@ -548,7 +548,7 @@ plus the node index). The plain HTTP API binds to `127.0.0.1` only. The mTLS lis
 | `POST /validators/activate`, `POST /validators/activate/batch`, `GET /admin`, `GET`/`POST /eth/registration-policy` | protected operations ([administration.md](administration.md)) |
 | `POST /keys/import`, `POST /keys/import/batch`, `POST /keys/import/share`, `GET /keys/import/{id}`, `POST /slashing-protection/import`, `GET /slashing-protection/export/{public_key}` | key import and EIP-3076 ([key-import.md](key-import.md)) |
 | `POST /validators/reshare`, `POST /validators/reshare/activate`, `POST /validators/reshare/abort`, `GET /validators/reshare/{id}` | resharing ([resharing.md](resharing.md)) |
-| `POST /pq/start`, `/pq/sign`, `/pq/skip`, `/pq/register`; `GET /pq/status/{id}`, `/pq/signature/{id}/{root}`, `/pq/registration/{id}/{chain_id}/{key}`, `/pq/vrf/{id or key}/{slot}` | leanXMSS keys (`pq` only; [administration.md](administration.md#leanxmss-keys-research-pq)) |
+| `POST /pq/start`, `/pq/sign`, `/pq/skip`, `/pq/register`, `/pq/replace`, `/pq/replace/draft`; `GET /pq/status/{id}`, `/pq/signature/{id}/{root}`, `/pq/registration/{id}/{chain_id}/{key}`, `/pq/vrf/{id or key}/{slot}` | leanXMSS keys (`pq` only; [administration.md](administration.md#leanxmss-keys-research-pq)) |
 | `GET /consensus`, `POST /consensus/reconfigure`, `POST /consensus/sync` | consensus epochs ([reconfiguration.md](reconfiguration.md)) |
 | `GET /identity`, `GET /attestation` | node keys and attestation ([tee.md](tee.md)) |
 
@@ -722,6 +722,7 @@ storage. It needs the `test-hooks` feature.
 | `clock.rs` | the trusted clock (`--roughtime`) against fake Roughtime servers |
 | `lodestar.rs` (`--release --features test-hooks,pq`, ignored: needs Docker) | a leanXMSS key behind Lodestar's validator client on a devnet ([integration/lodestar](../integration/lodestar/README.md)) |
 | `pq.rs` (`--release --features test-hooks,pq`) | a leanXMSS dealer ceremony started by the approvers; `gloas.rs`' `gl_6` and `gl_7` are leanXMSS duties too |
+| `pq_replace.rs` (`--release --features test-hooks,pq`) | a follower takes the share of a lost leanXMSS keyholder ([resharing.md](resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)) |
 | `tee.rs`, `gateway.rs` | TEE-1 to TEE-6 and GW-1 to GW-4, against a fake of Google's attestation, STS and KMS ([tee.md](tee.md#tests), [gateway.md](gateway.md#tests)) |
 | `bench.rs` | the latency benchmarks (ignored by default, [below](#benchmarks)) |
 

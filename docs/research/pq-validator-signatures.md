@@ -645,8 +645,23 @@ blocks are in the chain, each with the VRF proof of a node, and the next block b
 payloads. Lodestar needed a patch: no validator client asks a remote signer for a leanXMSS signature yet (read in
 Lodestar, Lighthouse, Prysm, Nimbus, Grandine and ethlambda; Teku's plan is to refuse too). Not
 tried: an aggregator's header, for which the Web3Signer API has no type. The validator's VRF tree
-has 2^10 slots there and is filled up to the depth of 32 with zero nodes (`Tree::validator_root`):
-a whole one takes about 15 minutes of this server for each of the four nodes.
+has 2^10 slots there and is filled up to the depth of 32 with zero nodes (`Tree::validator_root`).
+
+The same devnet, 2026-12-29, in two more runs
+([integration/lodestar](../../integration/lodestar/README.md)):
+- With the validator's whole VRF tree, 2^32 slots (`LODESTAR_VRF_DEPTH=full`, a start without
+  `vrf_depth`). The key was installed on every node 62.5 minutes after the start: the dealer's
+  tree took 15 minutes, and the three other nodes built theirs at the same time, on the one
+  machine of 12 threads, in 47. The chain then paid the validator's votes of epochs 2 and 3 and
+  has 14 of its blocks, each built on by the next. So Lodestar takes the root of a whole tree
+  and its proofs. The run took 1 hour 46 minutes.
+- With go-ethereum 1.17.12 as the execution client in place of Lodestar's mock
+  (`LODESTAR_EL=geth`), driven over the engine API of Amsterdam. The run took 17 minutes and
+  has 20 blocks of the validator; the payload of each is a block of the execution chain, and
+  its fee recipient is the registration policy's. The mock would take any payload.
+
+Not tried: transactions (the execution blocks are empty), another execution client, and the
+whole tree and go-ethereum in one run.
 
 Tests: the store (`tests/unit/storage.rs`: activation, the rules, the leaves, none left, a
 restart); real processes (`tests/e2e/pq.rs`: the endpoint, the same signature from another
@@ -671,6 +686,17 @@ no leaf (gl_7).
   i ∉ S, and each is held by n-t+1 parties; its pairwise mask keys are held by the other party of
   each pair. So the remaining enclaves can give the new node all of node i's keys over attested
   channels. The old node's copy cannot be revoked: the same as R2 without refresh.
+  Built on 2026-12-28
+  ([resharing.md](../resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)):
+  at least t of the other keyholders, named in a command the approvers sign, each seal their
+  copies of the lost node's keys to a key the new node makes. A helper with an attestation
+  policy checks the new node's attestation first. The state checks every quorum of the new node
+  and the helpers at leaf 0, and the new node signs from the key's next leaf. Covered: 3 of 4
+  with one lost, and 5 of 7 with one lost, or with two lost and replaced one after the other:
+  the pair of the two new nodes then gets fresh mask keys, the only new keys. Tested on real
+  processes; that no leaf is opened twice across the change is checked in a model
+  ([formal.md](../formal.md#leanxmss-leaves-research-pq)). Not built: a refresh, a change of n
+  or t. Not run on TEE hardware.
 - Import of an existing XMSS key: the dealer path with the key given as input.
 
 ### 4.7 Transport
@@ -703,6 +729,22 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
    same leanXMSS version. Tests run on the remote server, as for every run.
 8. Measurements of §6.3 on a GCP confidential VM, after the tests on the remote server. The VM
    exists only during the run.
+9. Planned on 2026-12-28, done by 2026-12-29:
+   - The TEE image built from the current code with `pq`, and its nodes run under QEMU
+     (`TEE_FEATURES=pq integration/ethereum/scripts/env.sh tee-qemu`): 81 of 81 checks, and the
+     two release builds are equal ([tee.md](../tee.md#results)).
+   - The Lodestar devnet (`integration/lodestar`) with a VRF tree of the full depth (§4.5).
+   - The Lodestar devnet with a real execution client, go-ethereum, in place of Lodestar's
+     mock (§4.5).
+
+   Not done:
+   - leanXMSS commands on sealed nodes under QEMU: the harness runs none there. On hardware
+     `gcp.sh pq` and `snp/pq-load.sh` run them.
+   - Transactions on the devnet: its execution blocks are empty.
+   - An execution client other than go-ethereum.
+   - The whole VRF tree and go-ethereum in one run.
+10. Done on 2026-12-28: replacing a lost keyholder of a key (§4.6). Not done: a run of it on TEE
+    hardware.
 
 ### 5.1 The dealer ceremony, in steps
 

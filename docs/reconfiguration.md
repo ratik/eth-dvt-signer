@@ -11,10 +11,11 @@ follower. R3 gives E D's vote:
 | Validator key, its generation, slashing records | | unchanged |
 | Fault tolerance | none: A, B and C must all be up | one voter may fail |
 
-A leanXMSS key (research feature `pq`) is not in this table: its keyholders are the committee at
-its `pq-start`, and R3 does not change them. After this R3 a leanXMSS key made before it is still
-held by A, B, C and D, so with D lost, A, B and C must all be up for it; E never holds a share of
-it. A key started after R3 is held by the new committee. The restart of every node also costs each
+A leanXMSS key (research feature `pq`) is not in this table: R3 does not change its keyholders. A
+key made before this R3 is held after it by the nodes that held it before. If those are A, B, C
+and D, then with D lost, A, B and C must all be up for it until E takes the share of D. That is
+an operation of the key's own, run before this R3 or after it
+([resharing.md](resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)). A key started after R3 is held by the new committee. The restart of every node also costs each
 leanXMSS key the leaves a killed node had reserved (at most 64); a node stopped in good order costs
 none ([research note](research/pq-validator-signatures.md#leaves-under-the-anchor-2026-12-15-per-key-since-2026-12-16)).
 

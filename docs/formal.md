@@ -294,6 +294,23 @@ against an arbitrary environment.
 | `closeForgets`: a stop in good order lowers the mark to the one at its start | Fails | A violation |
 | `diskBackBefore`: the code before F-3's fix | Fails | A violation |
 
+**A share that changes hands** (`handover`, in the same file). A replacement gives the share of
+D to E, which has D's keys and not D's record of openings, so the two must open no leaf in
+common. When consensus is safe and the state is not rolled back, the order of commands keeps
+that, and the model is of it alone: a log of leaves' messages with the end of the replacement
+somewhere in it, and D and E each at a prefix of it that grows by any number of commands at
+once. E opens only from `since`, the key's next leaf at that command; D begins a session only
+for a leaf its state has a message for, while its state has D as the holder. A session of D
+that has begun may open at any later time. The other cases (D does not follow the protocol, a
+rollback) rest on the properties above, not on this one
+([resharing.md](resharing.md#what-is-guaranteed-and-what-stays-weak)).
+
+| Configuration | Expected | TLC, every reachable state (2026-12-28) |
+| ------------- | -------- | --- |
+| `handoverAsBuilt`: 3 leaves | `oneHolderPerLeaf`: no leaf is opened by both | Holds: 1,133 distinct states, 1 s |
+| `handoverNoSince`: E opens whatever has a message | Fails: a leaf that D opened before | A violation |
+| `handoverNoStop`: D goes on after its state has it replaced | Fails: a leaf that E opens | A violation |
+
 The Kani proofs run the code (`formal/kani/leaves.rs`, `formal/kani/xmss.rs`):
 
 | Proof | Claim | Result |
@@ -338,6 +355,7 @@ seconds apart, and the anchor's binding, which every keyholder needs, refuses th
 ./formal/run.sh quint rollbackFloor
 ./formal/run.sh quint induction                          # the anchor's proof, about 5 minutes
 ./formal/run.sh quint leaves                             # the leaf model, about 3 minutes
+./formal/run.sh quint handoverAsBuilt                    # a share that changes hands, seconds
 ```
 
 `cargo kani` builds the library with Kani's own nightly (installed once under `FORMAL_HOME`); the

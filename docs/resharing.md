@@ -25,11 +25,12 @@ DKG keys and imported keys are reshared by the same protocol.
 
 ### leanXMSS keys (research, `pq`)
 
-A leanXMSS key is not reshared. Its keyholders' shares are PRF keys that the dealer made for the
-committee at `pq-start`; no protocol here refreshes them or hands them to new keyholders
+A leanXMSS key is not reshared: its keyholders' shares are PRF keys that the dealer made at
+`pq-start`, and no protocol refreshes them or changes how many hold the key
 ([research note](research/pq-validator-signatures.md), §4.6). `POST /validators/reshare` for its
-48-byte key answers `409` (no share generation to reshare). A keyholder lost for good lowers the
-key's fault tolerance for the rest of its leaves; the remedy is a new key. Every node must be built
+48-byte key answers `409` (no share generation to reshare). A keyholder that is lost for good
+is replaced by an operation of its own, which gives its share, as it is, to another node:
+[below](#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq). Every node must be built
 with the same features: a node without `pq` cannot decode a block with command tag 19.
 
 | Term | Meaning |
@@ -579,6 +580,249 @@ signs only duties its own executor applied. It parks requests it has not applied
 | The lifecycle through consensus: D's acknowledgement ignored, E's required, the same history and refusals after activation, a stale start, a restart | `storage::tests::validator::reshare::a_replaced_keyholder_holds_the_new_generation_through_consensus` |
 | Real processes: R2-E2E-1 (loss of D, replacement, the same key), R2-E2E-2 (A, B, E sign with C's partials off; A and B alone cannot), R2-E2E-3 (E restarts), R2-E2E-4 (invalid, stale, unapproved, replayed), R2-E2E-5 (aborted replacement, the old generation signs with A, B, C), R2-E2E-6 (slashing protection of a DKG key and an imported key's floors), E restarted at four points | `tests/e2e/replace.rs` |
 | A live Lighthouse validator: D lost, E joins, the key reshared to A, B, C, E, E's share signing with C's switched off | [ethereum-devnet.md](ethereum-devnet.md#replacing-a-lost-keyholder-run-g) |
+
+## Replacing a lost keyholder of a leanXMSS key (research, `pq`)
+
+D, a keyholder of an installed leanXMSS key, is lost for good. E, a node that holds no share of
+the key, gets D's share from the other keyholders and signs in D's place.
+
+| | Before | After |
+| --- | --- | --- |
+| Keyholders of the key (3 of 4) | A, B, C, D (D lost) | A, B, C, E |
+| The key, its leaf counter, `cpk`, the VRF root | | unchanged |
+| The validator on chain | | unchanged |
+| Fault tolerance of the key | none: A, B and C must all be up | one keyholder may fail |
+| Consensus committee | | unchanged (R3 changes it) |
+
+Both shapes of a key are covered: 3 of 4 with one keyholder lost, and 5 of 7 with one or two
+lost, replaced one after the other. E is a follower (`--followers`) or a committee member, and
+this operation and an R3 go in either order.
+
+It does not refresh the keys that make the signature and does not change how many hold the key
+or how many sign: the threshold PRF allows neither. **D's copy of the share is not revoked.** If
+D was taken and not destroyed, one share of the key stays in other hands for the life of the
+key, and one more share taken leaves the key no margin. The remedy for that is a new key.
+
+What it needs, all at once:
+
+- **Consensus finalizes.** Every command goes through it. In 3 of 4 with D lost that is A, B
+  and C all up, the same three that help.
+- **At least `t` holders are up**, all named as helpers and all helping, and every two of them
+  have mask keys with each other (below).
+- **Each helper** has its operator's approval, and its anchor answers.
+- **E** reaches every helper, and neither the state nor the anchor has it for another share of
+  the key.
+
+### Why the others can rebuild a share
+
+A share (`src/pq/tprf.rs`) is three kinds of 32-byte keys:
+
+| In D's share | What it is for | Where E gets it |
+| --- | --- | --- |
+| a PRF key `k_S` for every set `S` of `t − 1` keyholders without D | the signature itself: these cannot change | the copy of a helper outside `S` |
+| two mask keys for each other keyholder `j` | they hide a keyholder's part of a signature from the others, and cancel in a quorum | helper `j`'s copy of the two. If `j` has none, it makes two fresh ones |
+| the VRF seed | the RANDAO reveal | every helper's copy |
+
+- With at least `t` helpers every set `S` of `t − 1` leaves a helper outside it, so every key of
+  D has a helper that holds it. Nobody learns a PRF key it did not have.
+- In 3 of 4 each PRF key of D has one other holder: all three of A, B and C are needed, and no
+  mask key is ever made.
+- In 5 of 7 with F and G lost: X takes the share of F from A to E, and has no mask keys with
+  G. Then Y takes the share of G from A to E and X, and X makes the two mask keys of the pair,
+  the only fresh keys of the run. A key that two helpers hold is taken only if both copies are
+  the same.
+- **A pair without mask keys**: a keyholder that was not a helper (lost too, or not named) gives
+  E none. The two never sign in one quorum, and are not helpers together in a later replacement.
+  `GET /pq/status` shows such pairs (`unmasked`). The repair is to replace one of the two with
+  the other as a helper.
+
+### The steps
+
+One try is an **attempt**: one approved `Replace`. Its digest is over the ceremony, the command
+and the key that E makes for it, so two attempts never share one.
+
+```text
+ helpers                           E (new keyholder)                    replicated state
+        │                                  │                                   │
+  the approvers: Replace(key, D → E, helpers, number), approved ──────────▶ attempt open
+        │                                  │                                   │
+        │◀─────────────────  fetches the public file and cpk                   │
+        │                    from a helper, checks them against                │
+        │                    the manifest (no secret yet)                      │
+        │                                  │                                   │
+        │                    makes a key for the attempt (X25519 +             │
+        │                    ML-KEM-768, in memory); a sealed node             │
+        │                    attests the attempt                               │
+        │                                  │── Entrant(key), signed ───────▶ E's key; E is in
+        │                                  │                                 the key's history
+  each helper checks:                      │                                   │
+  · its operator approved the holders      │                                   │
+  · with a policy: E's attestation ───────▶│                                   │
+  · the anchor has E for this share only   │                                   │
+  seals its part to E's key: its copies    │                                   │
+  of D's PRF keys, the pair's mask keys,   │                                   │
+  the seed                                 │                                   │
+        │── Helped(its openings at leaf 0), signed ───────────────────────▶ helper done
+        │                                  │                                   │
+        │◀───────────────── reads each helper's part (p2p)                     │
+        │                                  │                                   │
+        │                    opens the parts, makes the share of them,         │
+        │                    stores it; builds the VRF tree of the             │
+        │                    seed: its root must be the manifest's             │
+        │                                  │── Entered(openings, leaf 0) ──▶ the check: every
+        │                                  │                                 quorum of E and
+        │                                  │                                 helpers signs at
+        │                                  │                                 leaf 0
+        │                                  │                                   │
+        │                                  │                        the holder of the share is E
+        │                                  │                        since = the key's next leaf
+```
+
+Nothing made from the key enters a block: a part is sealed as a dealt share is (HPKE in PSK
+mode with an ML-KEM-768 secret) and read over the leanXMSS p2p channel.
+
+**The state** (`src/pq/state.rs`). Only `Replace` is protected.
+
+| Command | Accepted if | Effect |
+| --- | --- | --- |
+| `Replace {ceremony, number, old, new, helpers}`, approved | the key is installed; `number` is the count of attempts the key has started; `old` holds a share; the helpers hold shares, are at least `t`, `old` is not one, and every two have mask keys with each other; `new` holds none, and the key's history has it for this share or not at all | opens the attempt; an unfinished one before it is closed |
+| `Entrant`: E's key for the attempt, signed by E | the attempt is open; the first key stands | E is in the key's history; helpers may seal |
+| `Helped`: a helper's openings of the check message at leaf 0, signed | E's key is in the state; the first stands | |
+| `Entered`: E's openings, and the leaf's record and path, signed | E's key is in the state | with every helper's `Helped`: the check |
+
+- The check is the ceremony's again: every quorum of E and helpers signs the ceremony's check
+  message at leaf 0 under the same randomizer, so no leaf is spent.
+- If all verify, E holds the share from `since`, the key's next leaf at that command. If one
+  does not, the attempt failed and D stays; nothing says which helper was wrong.
+- Every named helper must help. There is no deadline and no abort: the next approved `Replace`
+  closes an attempt that stopped.
+- **One share for a node.** A node that an `Entrant` put in the key's history may take that
+  share again, any number of times (after a restart, after a failed check, or D itself coming
+  back), and no other share of the key.
+
+**A helper** gives its part only if:
+
+1. the attempt is open in its committed state, with E's key;
+2. its operator approved it: `--approved-reshares` has the line `<the key as 48 bytes> <the
+   holders after the replacement>`, the file of the BLS R2
+   ([above](#local-approval-of-new-keyholders)). Read at each try, so no restart;
+3. with `--pq-dealer-policy`: E attests the attempt, on an image and a configuration the policy
+   allows;
+4. the anchor binds E to this share (`holders/<key>/<node>`,
+   [anchor.md](anchor.md#a-node-and-its-share-of-a-leanxmss-key-research-pq)). While the anchor
+   does not answer the helper waits. A node bound to another share gets nothing.
+
+A helper makes its openings from its share and writes nothing; it needs no restart.
+
+**A node's files of a key** (`src/pq/node.rs`). A file of an attempt has the attempt's number
+and digest in its name.
+
+| Kind | Files | Kept |
+| --- | --- | --- |
+| public | the public file, `cpk`, the dealer's attestation | always: a coordinator signs with the public file and `cpk`, and a replaced node that votes still coordinates |
+| the record of openings | | always |
+| secret | the dealt share, the share of an attempt, mask keys a helper made, the VRF tree | while in use |
+| of an attempt in progress | a helper's sealed part, E's attestation | until the attempt is installed, failed or closed |
+
+- **In use**: the share that made the node the holder it is now (the dealt one, or that of the
+  last installed attempt for its share), the mask keys it made as a helper of installed attempts
+  after that, and the VRF tree while it holds a share or is taking one.
+- A node finds that from the state it has, at its start and at every change of the key, and
+  erases the rest. It does not need to have seen the commands: a node whose state was put in
+  place from a healthy node's copy ([recovery.md](recovery.md)) keeps its own leanXMSS files
+  and finds the same.
+- **A state that has not reached an attempt erases nothing of it.**
+- **A node that is replaced** ends its signing sessions of the key, drops the share it has in
+  memory, then erases its secret files of the key.
+
+**Signing** (`src/pq/signing.rs`).
+
+- A coordinator asks the holders the state has now.
+- A keyholder begins a session only while the state has it as the holder of its share, and
+  only for a leaf at or above its `since`. E refuses the leaves from before it came, and the
+  coordinator goes on with the others.
+- A session already begun goes on. Leaves that have a message and no signature when E comes
+  are signed by the helpers, if at all.
+- For a quorum with a keyholder it has no mask keys with, a keyholder's opening is zero bytes,
+  and the coordinator tries the next quorum.
+- The VRF proof (`GET /pq/vrf/{validator}/{slot}`) comes only from a node that the state has as
+  a holder: E from the change, D no more. E's tree was checked against the manifest's root.
+
+**Restarts.**
+
+| The node stops | After its start |
+| --- | --- |
+| E, before its `Entrant` is in the state | it makes a new key and goes on. If the `Entrant` of the process that stopped reaches a block after all, the next row |
+| E, after its `Entrant`, before the share is stored | its key is gone: the attempt cannot finish, and its log says so. The approvers start the next attempt; E may enter again |
+| a helper, after it wrote its files | the same part, and `Helped` again if the state does not have it |
+| E, after the share is stored | it goes on from the file, and reads no part again |
+| any node, after the change | it reads its share, and the mask keys it made, and signs |
+
+### What is guaranteed, and what stays weak
+
+**One pair per leaf for the share.** E has D's keys and not D's record of openings.
+
+| Situation | What holds |
+| --- | --- |
+| Consensus is safe, the state was not rolled back, D follows the protocol | `since`, by the order of commands: E opens only leaves at or above it, and D begins a session only for a leaf its state has a message for while its state has D as the holder. Checked in a model ([formal.md](formal.md#leanxmss-leaves-research-pq)) |
+| D does not follow the protocol (it was taken) | D counts as one faulty keyholder: the honest ones each open one pair per leaf, and the anchor binds the leaf |
+| The state was rolled back | the anchor, as for any leaf: the binding of each leaf and the marks with `pq-skip` ([recovery.md](recovery.md#7-whole-network-rollback-l-1)) |
+
+**The check of the share** shows that every quorum of E and helpers signs. It covers E's mask
+keys and every PRF key whose set is inside the helpers. It does not cover a PRF key that two
+helpers hold and E took because both copies were the same (5 of 7 with two lost): two helpers
+that agree on a wrong key pass, and it shows at the next replacement's check.
+
+**Weak points.**
+
+- D's copy is a whole, working share. Nothing is revoked.
+- E's enclave sees D's PRF keys and the VRF seed.
+- A faulty helper can make the check fail again and again, and nothing names it. It gains no
+  key material by it.
+- One share for a node rests on the state and, after a rollback, on the anchor's object, which
+  is not signed. After an acknowledged rollback a `Replace` of a node for another share, if the
+  approvers sign one, leaves that node with no share of the key it can take.
+- A replaced node that read the replacement erased its secrets: after a rollback of the state
+  to before the replacement it is a holder without a share, and the replacement is run again.
+  A replaced node that was down then erased nothing, and after such a rollback holds its share
+  again.
+- Signatures of leaves that D took part in cannot be made again by a quorum with E.
+- Fresh mask keys for a pair that has none are ours: the paper of the threshold PRF has no
+  replacement of a party. The argument (a pair's mask keys are independent of every other key,
+  and nobody held the old ones) is not reviewed.
+
+**Not built:** a refresh of the PRF keys or a change of the key's shape; new mask keys for two
+holders without replacing one; an abort command or a deadline; a migration of stored state (a
+`pq` cluster is started anew); a run on TEE hardware.
+
+### Procedure
+
+1. D is lost. E runs as a follower ([Follower nodes](#follower-nodes)), with the anchor.
+2. Each helper's operator adds the approval line to its `--approved-reshares` file: the key in
+   its 48-byte form (eight zero bytes, then `public_key` of `GET /pq/status/{ceremony_id}`),
+   and the identities of the holders after the replacement.
+3. `mpc-admin draft pq-replace --request '{"ceremony_id": .., "old": .., "new": ..}'`. A node
+   fills in the key's next attempt and every other holder as the helpers, and refuses what its
+   state would refuse, with the reason. Name the helpers (`"helpers": [..]`) when a holder is
+   down: a helper that is named and does not help stops the attempt.
+4. The approvers read it, sign it, and it is submitted (`mpc-admin sign`, `submit`).
+5. `GET /pq/status/{ceremony_id}`: `attempt` shows who entered and who helped; then `holders`
+   has E, with its first leaf in `since`. `this_node` is the asked node's alone: why its own
+   step waits (`waiting`: no approval yet, the anchor does not answer, a part is not there
+   yet) or cannot go on (`stopped`: the new keyholder is not attested, its key is lost, the
+   anchor has the node for another share). `null` if nothing stops it.
+6. D's machine, if it ever starts again, erases its share by itself.
+
+### Tests
+
+| Test | Covers |
+| --- | --- |
+| `pq::tprf::tests`, `pq::dealing::tests` | a share from parts in both shapes, pairs without mask keys, chains of replacements; a part opens only with E's key, for its attempt and giver |
+| `pq::state::tests` | the attempt's life, every refusal, a wrong opening, the order of commands at the change, a hundred replacements, the draft and its reasons |
+| `pq::node::tests` | the gates; a wrong seed and a wrong share; every restart; chains in 3 of 4 and 5 of 7 with the files each node has; a state not reached; D → E → D; a branch rolled back; a file that was not written whole; a node that cannot list its files |
+| `pq::signing::tests` | a leaf before and after the change; a replaced node at each step of a session; the mask keys a helper made |
+| `tests/e2e/pq_replace.rs` (`--release --features test-hooks,pq`) | real processes: a follower takes the share and signs with one helper silent; what each helper's status says while it waits; restarts; D back; the tool's draft and an R3 after; the anchor not answering; helpers with a policy and a node that is not attested; a state from a healthy node's copy; 5 of 7 with two lost |
+| `anchor::tests`, `tests/anchor_protocol.rs` | the anchor's object |
 
 ## Performance
 

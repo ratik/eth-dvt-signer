@@ -225,7 +225,7 @@ fn d_lost() -> TestNetwork {
 
 /// Submit the replacement of D by E through node `via` and restart A, B, C and E when they stop
 /// at the end of epoch 0; returns the block that ended it.
-fn replace_d(network: &TestNetwork, via: usize) -> u64 {
+pub(crate) fn replace_d(network: &TestNetwork, via: usize) -> u64 {
     let (status, answer) = reconfigure(network, via, D, E);
     assert_eq!(status, 202, "{answer}");
     assert_eq!(answer["epoch"], 1, "{answer}");

@@ -32,6 +32,8 @@ mod limits;
 mod lodestar;
 #[cfg(feature = "pq")]
 mod pq;
+#[cfg(feature = "pq")]
+mod pq_replace;
 mod readiness;
 mod reconfigure;
 mod recovery;

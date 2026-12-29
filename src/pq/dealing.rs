@@ -13,8 +13,15 @@
 //! A keyholder can check that its share is the one the dealer sealed for it under this manifest.
 //! It cannot check that the share fits the key: that is trusted from the attested dealer, and
 //! tested by the first signature.
+//!
+//! A keyholder's part of another's share (`tprf::Part`), for a node that takes the place of a
+//! lost keyholder, is sealed the same way to the key that node made ([`seal_part`]).
 
-use super::{threshold::Public, tprf::Share, vrf, xmss};
+use super::{
+    threshold::Public,
+    tprf::{Part, Share},
+    vrf, xmss,
+};
 use crate::dkg::CeremonyId;
 use aws_lc_rs::kem::{DecapsulationKey, EncapsulationKey, ML_KEM_768};
 use bytes::BufMut;
@@ -35,6 +42,7 @@ pub const MANIFEST_VERSION: u8 = 1;
 
 const DIGEST_DOMAIN: &[u8] = b"eth-dvt-signer/pq/dealer-manifest/v1";
 const INFO_DOMAIN: &[u8] = b"eth-dvt-signer/pq/key-share/v1";
+const PART_DOMAIN: &[u8] = b"eth-dvt-signer/pq/share-part/v1";
 const PSK_ID: &[u8] = b"ML-KEM-768";
 const KEM_PUBLIC_LEN: usize = 1184;
 const KEM_CIPHERTEXT_LEN: usize = 1088;
@@ -285,13 +293,61 @@ impl Read for Sealed {
     }
 }
 
-/// What a sealed share is bound to, as HPKE's `info` and the AEAD's associated data: the
-/// manifest, the keyholder's index and the ML-KEM ciphertext.
-fn binding(manifest: &Manifest, index: u8, kem_ciphertext: &[u8]) -> Vec<u8> {
-    [INFO_DOMAIN, &manifest.digest(), &[index], kem_ciphertext].concat()
+/// Seals `plaintext` to `recipient`. HPKE's `info` and the AEAD's associated data are `bound`,
+/// then the ML-KEM ciphertext: what is sealed opens only under the same.
+fn seal_to(
+    recipient: &RecipientPublic,
+    bound: &[&[u8]],
+    plaintext: &[u8],
+) -> Result<Sealed, Error> {
+    let kem = EncapsulationKey::new(&ML_KEM_768, &recipient.kem).map_err(|_| Error::Recipient)?;
+    let x25519 = <Kem as hpke::Kem>::PublicKey::from_bytes(&recipient.x25519)
+        .map_err(|_| Error::Recipient)?;
+    let (kem_ciphertext, secret) = kem.encapsulate().map_err(|_| Error::Encrypt)?;
+    let binding = [&bound.concat(), kem_ciphertext.as_ref()].concat();
+    let psk = PskBundle::new(secret.as_ref(), PSK_ID).map_err(|_| Error::Encrypt)?;
+    let (encapsulated, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem>(
+        &OpModeS::Psk(psk),
+        &x25519,
+        &binding,
+        plaintext,
+        &binding,
+    )
+    .map_err(|_| Error::Encrypt)?;
+    Ok(Sealed {
+        kem_ciphertext: kem_ciphertext.as_ref().to_vec(),
+        encapsulated: encapsulated.to_bytes().into(),
+        ciphertext,
+    })
+}
+
+/// Opens with `key` what [`seal_to`] sealed under `bound`.
+fn open_with(
+    key: &RecipientKey,
+    bound: &[&[u8]],
+    sealed: &Sealed,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let secret = key
+        .kem
+        .decapsulate(sealed.kem_ciphertext.as_slice().into())
+        .map_err(|_| Error::Decrypt)?;
+    let encapsulated = <Kem as hpke::Kem>::EncappedKey::from_bytes(&sealed.encapsulated)
+        .map_err(|_| Error::Decrypt)?;
+    let binding = [&bound.concat(), &sealed.kem_ciphertext[..]].concat();
+    let psk = PskBundle::new(secret.as_ref(), PSK_ID).map_err(|_| Error::Decrypt)?;
+    let plaintext = hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, Kem>(
+        &OpModeR::Psk(psk),
+        &key.x25519,
+        &encapsulated,
+        &binding,
+        &sealed.ciphertext,
+        &binding,
+    );
+    Ok(Zeroizing::new(plaintext.map_err(|_| Error::Decrypt)?))
 }
 
 /// Seals `share` and the VRF seed to the key of the share's keyholder, which `manifest` names.
+/// The share is bound to the manifest and the keyholder's index.
 pub fn seal(
     share: &Share,
     seed: &vrf::Seed,
@@ -303,26 +359,9 @@ pub fn seal(
     if member.map(|member| member.recipient) != Some(recipient.digest()) {
         return Err(Error::Recipient);
     }
-    let kem = EncapsulationKey::new(&ML_KEM_768, &recipient.kem).map_err(|_| Error::Recipient)?;
-    let x25519 = <Kem as hpke::Kem>::PublicKey::from_bytes(&recipient.x25519)
-        .map_err(|_| Error::Recipient)?;
-    let (kem_ciphertext, secret) = kem.encapsulate().map_err(|_| Error::Encrypt)?;
-    let binding = binding(manifest, index, kem_ciphertext.as_ref());
-    let psk = PskBundle::new(secret.as_ref(), PSK_ID).map_err(|_| Error::Encrypt)?;
     let plaintext = Zeroizing::new([&seed[..], &share.encode()].concat());
-    let (encapsulated, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem>(
-        &OpModeS::Psk(psk),
-        &x25519,
-        &binding,
-        &plaintext,
-        &binding,
-    )
-    .map_err(|_| Error::Encrypt)?;
-    Ok(Sealed {
-        kem_ciphertext: kem_ciphertext.as_ref().to_vec(),
-        encapsulated: encapsulated.to_bytes().into(),
-        ciphertext,
-    })
+    let bound = [INFO_DOMAIN, &manifest.digest()[..], &[index]];
+    seal_to(recipient, &bound, &plaintext)
 }
 
 /// Opens the share of keyholder `index` of `manifest`, and the VRF seed, with its `key`.
@@ -336,25 +375,8 @@ pub fn open(
     if member.map(|member| member.recipient) != Some(key.public.digest()) {
         return Err(Error::Recipient);
     }
-    let secret = key
-        .kem
-        .decapsulate(sealed.kem_ciphertext.as_slice().into())
-        .map_err(|_| Error::Decrypt)?;
-    let encapsulated = <Kem as hpke::Kem>::EncappedKey::from_bytes(&sealed.encapsulated)
-        .map_err(|_| Error::Decrypt)?;
-    let binding = binding(manifest, index, &sealed.kem_ciphertext);
-    let psk = PskBundle::new(secret.as_ref(), PSK_ID).map_err(|_| Error::Decrypt)?;
-    let plaintext = Zeroizing::new(
-        hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, Kem>(
-            &OpModeR::Psk(psk),
-            &key.x25519,
-            &encapsulated,
-            &binding,
-            &sealed.ciphertext,
-            &binding,
-        )
-        .map_err(|_| Error::Decrypt)?,
-    );
+    let bound = [INFO_DOMAIN, &manifest.digest()[..], &[index]];
+    let plaintext = open_with(key, &bound, sealed)?;
     let (seed, share) = plaintext.split_first_chunk().ok_or(Error::Share)?;
     let seed = Zeroizing::new(*seed);
     let share = Share::decode(commonware_codec::Copying(share)).map_err(|_| Error::Share)?;
@@ -363,6 +385,44 @@ pub fn open(
         return Err(Error::Share);
     }
     Ok((share, seed))
+}
+
+/// Seals a keyholder's part of a lost share, and the VRF seed, to the key that the node taking
+/// the share made for the attempt. `manifest` is the digest of the key's manifest and `attempt`
+/// that of the attempt. The part is bound to both, to the key and to its giver.
+pub fn seal_part(
+    part: &Part,
+    seed: &vrf::Seed,
+    manifest: &[u8; 32],
+    attempt: &[u8; 32],
+    recipient: &RecipientPublic,
+) -> Result<Sealed, Error> {
+    let plaintext = Zeroizing::new([&seed[..], &part.encode()].concat());
+    let (to, giver) = (recipient.digest(), [part.giver()]);
+    let bound = [PART_DOMAIN, &manifest[..], &attempt[..], &to[..], &giver];
+    seal_to(recipient, &bound, &plaintext)
+}
+
+/// Opens the part that the keyholder `giver` sealed for the attempt, and the VRF seed, with the
+/// `key` made for it.
+pub fn open_part(
+    sealed: &Sealed,
+    manifest: &[u8; 32],
+    attempt: &[u8; 32],
+    giver: u8,
+    key: &RecipientKey,
+) -> Result<(Part, Zeroizing<vrf::Seed>), Error> {
+    let to = key.public.digest();
+    let bound = [PART_DOMAIN, &manifest[..], &attempt[..], &to[..], &[giver]];
+    let plaintext = open_with(key, &bound, sealed)?;
+    let (seed, part) = plaintext.split_first_chunk().ok_or(Error::Share)?;
+    let seed = Zeroizing::new(*seed);
+    let part = Part::decode(commonware_codec::Copying(part)).map_err(|_| Error::Share)?;
+    // What is sealed as one keyholder's part is that keyholder's: no other's mask keys come in.
+    if part.giver() != giver {
+        return Err(Error::Share);
+    }
+    Ok((part, seed))
 }
 
 #[cfg(test)]

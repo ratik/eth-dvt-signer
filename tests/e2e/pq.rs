@@ -189,28 +189,49 @@ pub(crate) fn install_from(
     dealer: usize,
     log_leaves: u8,
 ) -> (String, eth_dvt_signer::pq::xmss::PublicKey) {
+    let key = (dealer, log_leaves, Some(10));
+    install_within(network, ceremony, key, crate::harness::DEADLINE)
+}
+
+/// [`install_from`] with a VRF tree of `2^depth` slots, or without a depth the validator's
+/// whole tree, which every node builds for tens of minutes: hence `limit` for the ceremony.
+pub(crate) fn install_within(
+    network: &TestNetwork,
+    ceremony: &str,
+    (dealer, log_leaves, vrf_depth): (usize, u8, Option<u8>),
+    limit: std::time::Duration,
+) -> (String, eth_dvt_signer::pq::xmss::PublicKey) {
     use eth_dvt_signer::pq::xmss;
     let identities: Vec<Value> = network
         .all()
         .into_iter()
         .map(|node| network.get(node, "/identity").1["identity"].clone())
         .collect();
-    let request = json!({
+    let mut request = json!({
         "ceremony_id": ceremony,
         "participants": identities,
         "dealer": identities[dealer],
         "log_leaves": log_leaves,
         "withdrawal_credentials": format!("0x{}", "01".repeat(32)),
-        "vrf_depth": 10,
     });
+    if let Some(depth) = vrf_depth {
+        request["vrf_depth"] = json!(depth);
+    }
     let status = format!("/pq/status/{ceremony}");
     assert_eq!(network.approved(0, "pq-start", request).0, 202);
-    network.wait_until("every node installs the leanXMSS key", || {
-        network
-            .all()
-            .into_iter()
-            .all(|node| network.get(node, &status).1["installed"] == true)
-    });
+    // A node that builds a whole tree is busy on every core: it may answer late.
+    let installed = |node| {
+        let answer = network.try_call(node, "GET", &status, None);
+        answer.is_ok_and(|(_, status)| status["installed"] == true)
+    };
+    let (start, long) = (std::time::Instant::now(), limit > crate::harness::DEADLINE);
+    while !network.all().into_iter().all(installed) {
+        if start.elapsed() > limit {
+            network.fail("timed out waiting for every node to install the leanXMSS key");
+        }
+        let pause = if long { 2000 } else { 100 };
+        std::thread::sleep(std::time::Duration::from_millis(pause));
+    }
     let public = network.get(0, &status).1["public_key"].clone();
     let public = public
         .as_str()

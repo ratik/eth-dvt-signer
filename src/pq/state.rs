@@ -9,7 +9,19 @@
 //! approved Sign  ──> the message has the next leaf of the installed key
 //! approved Skip  ──> the key's leaves below one are passed over
 //! approved Register ──> the key's proof of possession (EIP-8483) has its next leaf
+//! approved Replace  ──> the new keyholder: Entrant (its key for the attempt, signed)
+//!                   ──> each helper, once it gave its part: Helped (signed)
+//!                   ──> the new keyholder, once it holds the share: Entered (signed)
+//!                   ──> with all of them, if every quorum of the new keyholder and helpers
+//!                       signs at the first leaf again: the new keyholder holds the share
 //! ```
+//!
+//! A replacement ([`Replace`]) gives the share of a lost keyholder to a node that holds none.
+//! Each try is an attempt, numbered in the order they start; one is open at a time, and the
+//! next approved `Replace` closes one that stopped. Its check is the ceremony's, for the
+//! quorums of the new keyholder and the helpers. The state keeps who holds each share and from
+//! which leaf ([`Ceremony::holders`], [`Ceremony::since`]), every node that may have got key
+//! material and for which share ([`Ceremony::bound`]), and every attempt that was installed.
 //!
 //! The check of the key: with its acknowledgment a keyholder gives its opening of one message at
 //! leaf 0 for every quorum it is in, and the dealer gives that leaf's record and path with the
@@ -43,13 +55,19 @@ use commonware_cryptography::{
     Signer as _, Verifier as _,
     ed25519::{PrivateKey, PublicKey, Signature},
 };
-use commonware_utils::ordered::{Quorum as _, Set};
+use commonware_utils::{
+    TryCollect as _,
+    ordered::{Quorum as _, Set},
+};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
 const RECIPIENT_NAMESPACE: &[u8] = b"_ETH_DVT_SIGNER_PQ_RECIPIENT";
 const MANIFEST_NAMESPACE: &[u8] = b"_ETH_DVT_SIGNER_PQ_MANIFEST";
 const READY_NAMESPACE: &[u8] = b"_ETH_DVT_SIGNER_PQ_READY";
+const ENTRANT_NAMESPACE: &[u8] = b"_ETH_DVT_SIGNER_PQ_ENTRANT";
+const HELPED_NAMESPACE: &[u8] = b"_ETH_DVT_SIGNER_PQ_HELPED";
+const ENTERED_NAMESPACE: &[u8] = b"_ETH_DVT_SIGNER_PQ_ENTERED";
 
 /// The leaf that the check of a new key signs at. The key's counter starts after it.
 pub const CHECK_LEAF: u32 = 0;
@@ -163,6 +181,13 @@ pub fn check_base(manifest: &[u8; 32]) -> xmss::Digest {
 /// openings.
 pub fn quorums_of(n: u8, t: u8, index: u8) -> impl Iterator<Item = Parties> {
     tprf::quorums(n, t).filter(move |quorum| quorum >> index & 1 == 1)
+}
+
+/// The quorums of the check of a replacement: those of the share `index` whose other keyholders
+/// are all among `helpers` (bit `i` for the share index `i`), in the order of `tprf::quorums`.
+pub fn check_quorums(n: u8, t: u8, index: u8, helpers: Parties) -> impl Iterator<Item = Parties> {
+    let allowed = helpers | 1 << index;
+    quorums_of(n, t, index).filter(move |quorum| quorum & !allowed == 0)
 }
 
 /// The key shapes a ceremony may have, `(keyholders, threshold)`: the hash-based threshold PRF
@@ -391,6 +416,222 @@ impl core::fmt::Debug for Ready {
     }
 }
 
+/// The replacement of a keyholder of an installed key by a node that holds no share of it: what
+/// the approvers approve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replace {
+    pub ceremony: CeremonyId,
+    /// The count of attempts the key has started: a delayed command never applies twice.
+    pub number: u32,
+    /// The keyholder that is replaced.
+    pub old: PublicKey,
+    /// The node that takes its share.
+    pub new: PublicKey,
+    /// The keyholders that give their parts of the share: at least the threshold of them.
+    pub helpers: Set<PublicKey>,
+}
+
+impl Replace {
+    /// What the approvers of the replacement read before they sign.
+    pub fn describe(&self) -> String {
+        let key = crate::admin::format_key;
+        let helpers: Vec<String> = self.helpers.iter().map(key).collect();
+        format!(
+            "replace keyholder {} of the leanXMSS key of the ceremony {} by node {} (attempt \
+             {}): the keyholders {} give node {} the share that {} holds, and node {} sees it. \
+             The share of {} is not revoked: if that node was taken and not destroyed, one \
+             share of the key stays in other hands for the life of the key",
+            key(&self.old),
+            self.ceremony,
+            key(&self.new),
+            self.number,
+            helpers.join(", "),
+            key(&self.new),
+            key(&self.old),
+            key(&self.new),
+            key(&self.old),
+        )
+    }
+
+    /// The replacement as the request of `POST /pq/replace`, without its authorization.
+    pub fn request(&self) -> serde_json::Value {
+        let key = crate::admin::format_key;
+        serde_json::json!({
+            "ceremony_id": self.ceremony.to_string(),
+            "number": self.number,
+            "old": key(&self.old),
+            "new": key(&self.new),
+            "helpers": self.helpers.iter().map(key).collect::<Vec<_>>(),
+        })
+    }
+
+    /// What names an attempt: the ceremony, the replacement and the new keyholder's key for it.
+    /// Two attempts never have one digest: the key is new each time.
+    pub fn attempt(&self, config: &Config, key: &RecipientPublic) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"eth-dvt-signer/pq/v1/attempt")
+            .chain_update(config.digest())
+            .chain_update(self.encode())
+            .chain_update(key.digest())
+            .finalize()
+            .into()
+    }
+}
+
+impl Write for Replace {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.ceremony.write(buf);
+        self.number.write(buf);
+        self.old.write(buf);
+        self.new.write(buf);
+        self.helpers.write(buf);
+    }
+}
+
+impl Read for Replace {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        Ok(Self {
+            ceremony: CeremonyId::read(buf)?,
+            number: u32::read(buf)?,
+            old: PublicKey::read(buf)?,
+            new: PublicKey::read(buf)?,
+            helpers: Set::read_cfg(buf, &((1..=MAX_PARTICIPANTS.get() as usize).into(), ()))?,
+        })
+    }
+}
+
+impl EncodeSize for Replace {
+    fn encode_size(&self) -> usize {
+        self.ceremony.encode_size() + u32::SIZE + 2 * PublicKey::SIZE + self.helpers.encode_size()
+    }
+}
+
+/// The new keyholder's key for an attempt, signed with its consensus identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entrant {
+    pub ceremony: CeremonyId,
+    pub number: u32,
+    pub key: RecipientPublic,
+    pub participant: PublicKey,
+    pub signature: Signature,
+}
+
+impl Entrant {
+    pub fn sign(
+        signer: &PrivateKey,
+        config: &Config,
+        replace: &Replace,
+        key: RecipientPublic,
+    ) -> Self {
+        Self {
+            ceremony: replace.ceremony.clone(),
+            number: replace.number,
+            signature: signer.sign(ENTRANT_NAMESPACE, &replace.attempt(config, &key)),
+            key,
+            participant: signer.public_key(),
+        }
+    }
+}
+
+/// A helper's statement, signed with its consensus identity, that it sealed its part for the
+/// attempt; with its openings of [`check_message`] at [`CHECK_LEAF`], one for each quorum of
+/// [`check_quorums`] it is in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Helped {
+    pub ceremony: CeremonyId,
+    /// The digest of the attempt ([`Replace::attempt`]).
+    pub attempt: [u8; 32],
+    pub participant: PublicKey,
+    pub openings: Vec<Opening>,
+    pub signature: Signature,
+}
+
+impl Helped {
+    pub fn sign(
+        signer: &PrivateKey,
+        ceremony: CeremonyId,
+        attempt: [u8; 32],
+        openings: Vec<Opening>,
+    ) -> Self {
+        Self {
+            ceremony,
+            attempt,
+            participant: signer.public_key(),
+            signature: signer.sign(HELPED_NAMESPACE, &Ready::signed(&attempt, &openings)),
+            openings,
+        }
+    }
+}
+
+impl core::fmt::Debug for Helped {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Helped")
+            .field("ceremony", &self.ceremony)
+            .field("participant", &self.participant)
+            .field("openings", &self.openings.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The new keyholder's statement, signed with its consensus identity, that it made the share of
+/// the parts and stored it; with the record and the path of [`CHECK_LEAF`], and its openings of
+/// [`check_message`] there for every quorum of [`check_quorums`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct Entered {
+    pub ceremony: CeremonyId,
+    /// The digest of the attempt ([`Replace::attempt`]).
+    pub attempt: [u8; 32],
+    pub participant: PublicKey,
+    pub first: LeafProof,
+    pub openings: Vec<Opening>,
+    pub signature: Signature,
+}
+
+impl Entered {
+    pub fn sign(
+        signer: &PrivateKey,
+        ceremony: CeremonyId,
+        attempt: [u8; 32],
+        first: LeafProof,
+        openings: Vec<Opening>,
+    ) -> Self {
+        Self {
+            ceremony,
+            attempt,
+            participant: signer.public_key(),
+            signature: signer.sign(
+                ENTERED_NAMESPACE,
+                &Self::signed(&attempt, &first, &openings),
+            ),
+            first,
+            openings,
+        }
+    }
+
+    /// What the signature is over: the attempt, the leaf's record and path, and the openings.
+    fn signed(attempt: &[u8; 32], first: &LeafProof, openings: &[Opening]) -> [u8; 32] {
+        let mut hasher = Sha256::new()
+            .chain_update(attempt)
+            .chain_update(first.encode());
+        for opening in openings {
+            hasher.update(opening.as_flattened());
+        }
+        hasher.finalize().into()
+    }
+}
+
+impl core::fmt::Debug for Entered {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Entered")
+            .field("ceremony", &self.ceremony)
+            .field("participant", &self.participant)
+            .field("openings", &self.openings.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A command of the ceremony, ordered by consensus.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -423,13 +664,24 @@ pub enum Command {
         ceremony: CeremonyId,
         leaf: u32,
     },
+    /// Start an attempt to give a keyholder's share of the ceremony's installed key to another
+    /// node. Protected: it hands key material to a new identity.
+    Replace(Replace),
+    Entrant(Entrant),
+    Helped(Helped),
+    Entered(Entered),
 }
 
 impl Command {
     pub fn is_protected(&self) -> bool {
         !matches!(
             self,
-            Self::Recipient(_) | Self::Manifest(_) | Self::Ready(_)
+            Self::Recipient(_)
+                | Self::Manifest(_)
+                | Self::Ready(_)
+                | Self::Entrant(_)
+                | Self::Helped(_)
+                | Self::Entered(_)
         )
     }
 
@@ -448,6 +700,10 @@ impl Command {
             Self::Sign { ceremony, .. }
             | Self::Skip { ceremony, .. }
             | Self::Register { ceremony, .. } => ceremony,
+            Self::Replace(replace) => &replace.ceremony,
+            Self::Entrant(entrant) => &entrant.ceremony,
+            Self::Helped(helped) => &helped.ceremony,
+            Self::Entered(entered) => &entered.ceremony,
         }
     }
 
@@ -513,6 +769,35 @@ impl Write for Command {
                 chain_id.write(buf);
                 buf.put_slice(validator);
             }
+            Self::Replace(replace) => {
+                7u8.write(buf);
+                replace.write(buf);
+            }
+            Self::Entrant(entrant) => {
+                8u8.write(buf);
+                entrant.ceremony.write(buf);
+                entrant.number.write(buf);
+                entrant.key.write(buf);
+                entrant.participant.write(buf);
+                entrant.signature.write(buf);
+            }
+            Self::Helped(helped) => {
+                9u8.write(buf);
+                helped.ceremony.write(buf);
+                buf.put_slice(&helped.attempt);
+                helped.participant.write(buf);
+                write_openings(&helped.openings, buf);
+                helped.signature.write(buf);
+            }
+            Self::Entered(entered) => {
+                10u8.write(buf);
+                entered.ceremony.write(buf);
+                buf.put_slice(&entered.attempt);
+                entered.participant.write(buf);
+                entered.first.write(buf);
+                write_openings(&entered.openings, buf);
+                entered.signature.write(buf);
+            }
         }
     }
 }
@@ -576,6 +861,29 @@ impl Read for Command {
                 chain_id: u64::read(buf)?,
                 validator: ValidatorKey::read(buf)?,
             }),
+            7 => Ok(Self::Replace(Replace::read(buf)?)),
+            8 => Ok(Self::Entrant(Entrant {
+                ceremony: CeremonyId::read(buf)?,
+                number: u32::read(buf)?,
+                key: RecipientPublic::read(buf)?,
+                participant: PublicKey::read(buf)?,
+                signature: Signature::read(buf)?,
+            })),
+            9 => Ok(Self::Helped(Helped {
+                ceremony: CeremonyId::read(buf)?,
+                attempt: <[u8; 32]>::read(buf)?,
+                participant: PublicKey::read(buf)?,
+                openings: read_openings(buf)?,
+                signature: Signature::read(buf)?,
+            })),
+            10 => Ok(Self::Entered(Entered {
+                ceremony: CeremonyId::read(buf)?,
+                attempt: <[u8; 32]>::read(buf)?,
+                participant: PublicKey::read(buf)?,
+                first: LeafProof::read(buf)?,
+                openings: read_openings(buf)?,
+                signature: Signature::read(buf)?,
+            })),
             tag => Err(CodecError::InvalidEnum(tag)),
         }
     }
@@ -598,6 +906,17 @@ impl EncodeSize for Command {
             Self::Sign { ceremony, .. } => ceremony.encode_size() + xmss::MESSAGE_LEN,
             Self::Skip { ceremony, .. } => ceremony.encode_size() + u32::SIZE,
             Self::Register { ceremony, .. } => ceremony.encode_size() + u64::SIZE + 48,
+            Self::Replace(replace) => replace.encode_size(),
+            Self::Entrant(entrant) => {
+                entrant.ceremony.encode_size() + u32::SIZE + RecipientPublic::SIZE + signed
+            }
+            Self::Helped(helped) => {
+                helped.ceremony.encode_size() + 32 + signed + openings_size(&helped.openings)
+            }
+            Self::Entered(entered) => {
+                let openings = openings_size(&entered.openings);
+                entered.ceremony.encode_size() + 32 + signed + LeafProof::SIZE + openings
+            }
         }
     }
 }
@@ -630,6 +949,18 @@ pub enum Progress {
     Assigned(u32),
     /// The key's next leaf is this one.
     Skipped(u32),
+    /// The attempt of this number is open.
+    Replacing(u32),
+    /// The new keyholder's key for the attempt is in the state.
+    Entrant,
+    /// The helper of this index gave its part.
+    Helped(u8),
+    /// The new keyholder holds the share; helpers are still to come.
+    Entered,
+    /// Every quorum of the check signs: the new keyholder holds the share of this index.
+    Replaced(u8),
+    /// A quorum of the check does not sign: the attempt failed, and the holder is the old one.
+    NotReplaced,
 }
 
 /// Why a command did nothing.
@@ -661,6 +992,22 @@ pub enum Refusal {
     NotInstalled,
     #[error("every leaf of the key is used")]
     Exhausted,
+    #[error("not the key's next attempt")]
+    Attempt,
+    #[error("the keyholder to replace does not hold a share of the key")]
+    NotHolder,
+    #[error(
+        "the helpers must be keyholders other than the one replaced, at least the threshold of them"
+    )]
+    Helpers,
+    #[error("two of the helpers have no mask keys with each other")]
+    Unmasked,
+    #[error("the new keyholder holds a share of the key")]
+    Holder,
+    #[error("the new keyholder has had another share of the key")]
+    Bound,
+    #[error("the record and the path are not the first leaf's")]
+    Proof,
 }
 
 /// What the check of the key needs until it is made.
@@ -671,6 +1018,170 @@ struct Check {
     randomizer: xmss::Digest,
     /// Each keyholder's openings, by index.
     openings: Vec<Option<Vec<Opening>>>,
+}
+
+/// An attempt of a replacement: the open one, or the last one if its check failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attempt {
+    pub replace: Replace,
+    /// The index of the share that changes hands.
+    pub index: u8,
+    /// The helpers, bit `i` for the share index `i`.
+    pub helpers: Parties,
+    /// The new keyholder's key, from its `Entrant`.
+    key: Option<RecipientPublic>,
+    /// Each helper's openings for the check, by share index.
+    helped: Vec<Option<Vec<Opening>>>,
+    /// The new keyholder's record and path of [`CHECK_LEAF`], and its openings.
+    entered: Option<(LeafProof, Vec<Opening>)>,
+    /// The check failed: the attempt is closed.
+    failed: bool,
+}
+
+impl Attempt {
+    /// The new keyholder's key for the attempt, once its `Entrant` is in the state: what the
+    /// helpers seal their parts to.
+    pub fn key(&self) -> Option<&RecipientPublic> {
+        self.key.as_ref()
+    }
+
+    /// The attempt's digest, once the new keyholder's key is in the state.
+    pub fn digest(&self, config: &Config) -> Option<[u8; 32]> {
+        Some(self.replace.attempt(config, self.key.as_ref()?))
+    }
+
+    /// Whether the helper of the share `index` gave its part.
+    pub fn has_helped(&self, index: u8) -> bool {
+        matches!(self.helped.get(usize::from(index)), Some(Some(_)))
+    }
+
+    /// Whether the new keyholder said that it holds the share.
+    pub fn has_entered(&self) -> bool {
+        self.entered.is_some()
+    }
+
+    /// Whether the check failed: the attempt is closed, without a new keyholder.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+}
+
+impl Write for Attempt {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.replace.write(buf);
+        self.index.write(buf);
+        self.helpers.write(buf);
+        write_option(&self.key, buf);
+        buf.put_u8(self.helped.len() as u8);
+        for openings in &self.helped {
+            write_openings(openings.as_deref().unwrap_or_default(), buf);
+        }
+        match &self.entered {
+            Some((first, openings)) => {
+                1u8.write(buf);
+                first.write(buf);
+                write_openings(openings, buf);
+            }
+            None => 0u8.write(buf),
+        }
+        self.failed.write(buf);
+    }
+}
+
+impl Read for Attempt {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let replace = Replace::read(buf)?;
+        let (index, helpers) = (u8::read(buf)?, Parties::read(buf)?);
+        let key = read_option(buf)?;
+        let count = usize::from(u8::read(buf)?);
+        if count > usize::from(tprf::MAX_PARTIES) {
+            return Err(CodecError::InvalidLength(count));
+        }
+        Ok(Self {
+            replace,
+            index,
+            helpers,
+            key,
+            // A helper that gave its part gave at least one opening.
+            helped: (0..count)
+                .map(|_| Ok(Some(read_openings(buf)?).filter(|given| !given.is_empty())))
+                .collect::<Result<_, CodecError>>()?,
+            entered: match u8::read(buf)? {
+                0 => None,
+                1 => Some((LeafProof::read(buf)?, read_openings(buf)?)),
+                tag => return Err(CodecError::InvalidEnum(tag)),
+            },
+            failed: bool::read(buf)?,
+        })
+    }
+}
+
+impl EncodeSize for Attempt {
+    fn encode_size(&self) -> usize {
+        let helped = self.helped.iter();
+        self.replace.encode_size()
+            + 1
+            + Parties::SIZE
+            + option_size(&self.key)
+            + 1
+            + helped
+                .map(|given| openings_size(given.as_deref().unwrap_or_default()))
+                .sum::<usize>()
+            + 1
+            + self
+                .entered
+                .as_ref()
+                .map_or(0, |(_, openings)| LeafProof::SIZE + openings_size(openings))
+            + bool::SIZE
+    }
+}
+
+/// An attempt whose check passed: who holds which share since, and by which attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub number: u32,
+    /// The attempt's digest ([`Replace::attempt`]): a node finds its files of the attempt by it.
+    pub digest: [u8; 32],
+    /// The index of the share.
+    pub index: u8,
+    /// The node that holds the share since.
+    pub holder: PublicKey,
+    /// The keyholders that gave their parts, bit `i` for the share index `i`.
+    pub helpers: Parties,
+    /// The first leaf the holder opens: the key's next leaf when the check passed.
+    pub since: u32,
+}
+
+impl Write for Installed {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.number.write(buf);
+        buf.put_slice(&self.digest);
+        self.index.write(buf);
+        self.holder.write(buf);
+        self.helpers.write(buf);
+        self.since.write(buf);
+    }
+}
+
+impl Read for Installed {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        Ok(Self {
+            number: u32::read(buf)?,
+            digest: <[u8; 32]>::read(buf)?,
+            index: u8::read(buf)?,
+            holder: PublicKey::read(buf)?,
+            helpers: Parties::read(buf)?,
+            since: u32::read(buf)?,
+        })
+    }
+}
+
+impl FixedSize for Installed {
+    const SIZE: usize = 2 * u32::SIZE + 32 + 1 + PublicKey::SIZE + Parties::SIZE;
 }
 
 pub type Outcome = Result<Progress, Refusal>;
@@ -694,9 +1205,359 @@ pub struct Ceremony {
     failed: bool,
     /// The leaf counter of the installed key.
     leaves: Option<Leaves>,
+    /// The randomizer of the check of the installed key: the check of a replacement signs under
+    /// it again.
+    randomizer: Option<xmss::Digest>,
+    /// The nodes that an attempt may have given key material, and the index of the share: from
+    /// the block with their `Entrant`, whatever became of the attempt.
+    entrants: Vec<(PublicKey, u8)>,
+    /// The attempts started.
+    attempts: u32,
+    /// The open attempt, or the last one if its check failed.
+    attempt: Option<Box<Attempt>>,
+    /// Every attempt whose check passed, in order.
+    installed: Vec<Installed>,
 }
 
 impl Ceremony {
+    /// Who holds each share now, by share index: the ceremony's keyholders, but for the shares
+    /// that a replacement gave to another node.
+    pub fn holders(&self) -> Vec<PublicKey> {
+        let mut holders: Vec<PublicKey> = self.config.participants.iter().cloned().collect();
+        for installed in &self.installed {
+            holders[usize::from(installed.index)] = installed.holder.clone();
+        }
+        holders
+    }
+
+    /// The index of the share that `node` holds now, if it holds one.
+    pub fn holds(&self, node: &PublicKey) -> Option<u8> {
+        let at = self.holders().iter().position(|holder| holder == node)?;
+        Some(at as u8)
+    }
+
+    /// The first leaf that the holder of the share `index` opens: zero for a keyholder of the
+    /// ceremony, and for one that came by a replacement the key's next leaf when it came.
+    pub fn since(&self, index: u8) -> u32 {
+        let mut latest = self.installed.iter().rev();
+        let last = latest.find(|installed| installed.index == index);
+        last.map_or(0, |installed| installed.since)
+    }
+
+    /// The index of the share that `node` may have key material of: a keyholder of the ceremony,
+    /// or a node whose `Entrant` an attempt had. Such a node takes no other share of the key.
+    pub fn bound(&self, node: &PublicKey) -> Option<u8> {
+        let entered = self.entrants.iter().find(|(entrant, _)| entrant == node);
+        self.config
+            .index_of(node)
+            .or(entered.map(|(_, index)| *index))
+    }
+
+    /// Whether the holders of the shares `a` and `b` have mask keys with each other. All have
+    /// after the ceremony; a share that changes hands has them with the helpers of its
+    /// replacement only.
+    pub fn has_masks(&self, a: u8, b: u8) -> bool {
+        let of_pair = self.installed.iter().rev().find_map(|installed| {
+            let other = if installed.index == a { b } else { a };
+            [a, b]
+                .contains(&installed.index)
+                .then_some(installed.helpers >> other & 1 == 1)
+        });
+        a != b && of_pair.unwrap_or(true)
+    }
+
+    /// The open attempt of a replacement, or the last one if its check failed.
+    pub fn attempt(&self) -> Option<&Attempt> {
+        self.attempt.as_deref()
+    }
+
+    /// Every attempt whose check passed, in order.
+    pub fn installed_attempts(&self) -> &[Installed] {
+        &self.installed
+    }
+
+    /// The count of attempts started: the number of the next.
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// The randomizer of the check of the installed key: the first from [`check_base`] that
+    /// gives a codeword for [`check_message`]. The check of a replacement opens the first leaf
+    /// under it again.
+    pub fn check_randomizer(&self) -> Option<&xmss::Digest> {
+        self.randomizer.as_ref()
+    }
+
+    /// The replacement of the holder `old` by the node `new` as a draft makes it: the key's
+    /// next attempt, unless `number` is given, with `helpers`, or without any given every
+    /// other holder. `Err` says why this state would refuse the command, with what a person
+    /// needs to mend it: nobody signs a command that does nothing.
+    pub fn draft_replace(
+        &self,
+        (old, new): (PublicKey, PublicKey),
+        helpers: Option<Set<PublicKey>>,
+        number: Option<u32>,
+    ) -> Result<Replace, String> {
+        let helpers = match helpers {
+            Some(helpers) => helpers,
+            None => {
+                let holders = self.holders().into_iter();
+                let others = holders.filter(|holder| *holder != old);
+                let others: Result<Set<PublicKey>, _> = others.try_collect();
+                others.map_err(|_| Refusal::Helpers.to_string())?
+            }
+        };
+        let replace = Replace {
+            ceremony: self.config.id.clone(),
+            number: number.unwrap_or(self.attempts),
+            old,
+            new,
+            helpers,
+        };
+        let refusal = match self.clone().replace(&replace) {
+            Ok(_) => return Ok(replace),
+            Err(refusal) => refusal,
+        };
+        let (key, holders) = (crate::admin::format_key, self.holders());
+        let share = |node: &PublicKey| holders.iter().position(|holder| holder == node);
+        let detail = match refusal {
+            Refusal::Attempt => format!("the next is {}", self.attempts),
+            Refusal::Helpers => {
+                let named = replace.helpers.iter();
+                let others = named.filter(|node| share(node).is_none() || **node == replace.old);
+                let others: Vec<String> = others.map(key).collect();
+                match others.is_empty() {
+                    true => format!(
+                        "{} are named, {} are needed",
+                        replace.helpers.len(),
+                        self.config.threshold
+                    ),
+                    false => format!("{} cannot help", others.join(", ")),
+                }
+            }
+            Refusal::Unmasked => {
+                let named: Vec<usize> = replace.helpers.iter().filter_map(share).collect();
+                let pairs = named
+                    .iter()
+                    .flat_map(|a| named.iter().map(move |b| (*a, *b)));
+                let mut pairs = pairs.filter(|(a, b)| a < b);
+                let pair = pairs.find(|(a, b)| !self.has_masks(*a as u8, *b as u8));
+                let Some((a, b)) = pair else {
+                    return Err(refusal.to_string());
+                };
+                format!(
+                    "{} and {}, the holders of the shares {a} and {b}: name one of the two",
+                    key(&holders[a]),
+                    key(&holders[b])
+                )
+            }
+            Refusal::Bound => match self.bound(&replace.new) {
+                Some(index) => format!("it has had the share {index}"),
+                None => return Err(refusal.to_string()),
+            },
+            _ => return Err(refusal.to_string()),
+        };
+        Err(format!("{refusal}: {detail}"))
+    }
+
+    /// Opens the attempt of `replace`.
+    fn replace(&mut self, replace: &Replace) -> Outcome {
+        if self.installed().is_none() {
+            return Err(Refusal::NotInstalled);
+        }
+        // The same command again.
+        if let Some(attempt) = self.attempt.as_deref().filter(|at| at.replace == *replace) {
+            return Ok(if attempt.failed {
+                Progress::NotReplaced
+            } else {
+                Progress::Replacing(replace.number)
+            });
+        }
+        if replace.number != self.attempts {
+            return Err(Refusal::Attempt);
+        }
+        let holders = self.holders();
+        let position = |node: &PublicKey| holders.iter().position(|holder| holder == node);
+        let index = position(&replace.old).ok_or(Refusal::NotHolder)? as u8;
+        let mut helpers: Parties = 0;
+        for helper in replace.helpers.iter() {
+            let at = position(helper).filter(|at| *at != usize::from(index));
+            helpers |= 1 << at.ok_or(Refusal::Helpers)?;
+        }
+        if helpers.count_ones() < u32::from(self.config.threshold) {
+            return Err(Refusal::Helpers);
+        }
+        // A quorum with two helpers that have no mask keys with each other signs nothing, and
+        // the check has every quorum of the new keyholder and helpers.
+        let n = holders.len() as u8;
+        let of_helpers = |a: u8| helpers >> a & 1 == 1;
+        let pairs = (0..n).flat_map(|a| (a + 1..n).map(move |b| (a, b)));
+        let mut pairs = pairs.filter(|(a, b)| of_helpers(*a) && of_helpers(*b));
+        if pairs.any(|(a, b)| !self.has_masks(a, b)) {
+            return Err(Refusal::Unmasked);
+        }
+        if position(&replace.new).is_some() {
+            return Err(Refusal::Holder);
+        }
+        if self.bound(&replace.new).is_some_and(|bound| bound != index) {
+            return Err(Refusal::Bound);
+        }
+        self.attempts += 1;
+        self.attempt = Some(Box::new(Attempt {
+            replace: replace.clone(),
+            index,
+            helpers,
+            key: None,
+            helped: vec![None; holders.len()],
+            entered: None,
+            failed: false,
+        }));
+        Ok(Progress::Replacing(replace.number))
+    }
+
+    /// The open attempt, if it has the digest `attempt`: its new keyholder's key is in the state.
+    fn open_attempt(&mut self, attempt: &[u8; 32]) -> Result<&mut Attempt, Refusal> {
+        let config = &self.config;
+        let open = self.attempt.as_deref_mut().filter(|open| !open.failed);
+        open.filter(|open| open.digest(config).as_ref() == Some(attempt))
+            .ok_or(Refusal::Step)
+    }
+
+    fn enter(&mut self, entrant: &Entrant) -> Outcome {
+        let open = self.attempt.as_deref_mut().filter(|open| !open.failed);
+        let Some(attempt) = open.filter(|open| open.replace.number == entrant.number) else {
+            return Err(Refusal::Step);
+        };
+        if entrant.participant != attempt.replace.new {
+            return Err(Refusal::NotParticipant);
+        }
+        let signed = attempt.replace.attempt(&self.config, &entrant.key);
+        if !entrant
+            .participant
+            .verify(ENTRANT_NAMESPACE, &signed, &entrant.signature)
+        {
+            return Err(Refusal::Signature);
+        }
+        match &attempt.key {
+            // The helpers may have sealed to the first key: it stands.
+            Some(key) if *key != entrant.key => return Err(Refusal::Conflict),
+            Some(_) => {}
+            None => {
+                attempt.key = Some(entrant.key.clone());
+                // From here a helper may give it key material of this share.
+                let entered = (entrant.participant.clone(), attempt.index);
+                if !self.entrants.contains(&entered) {
+                    self.entrants.push(entered);
+                }
+            }
+        }
+        Ok(Progress::Entrant)
+    }
+
+    fn help(&mut self, helped: &Helped) -> Outcome {
+        let index = self.holds(&helped.participant);
+        let (n, t) = (self.config.participants.len() as u8, self.config.threshold);
+        let attempt = self.open_attempt(&helped.attempt)?;
+        let index = index.filter(|index| attempt.helpers >> index & 1 == 1);
+        let index = index.ok_or(Refusal::NotParticipant)?;
+        let signed = Ready::signed(&helped.attempt, &helped.openings);
+        if !helped
+            .participant
+            .verify(HELPED_NAMESPACE, &signed, &helped.signature)
+        {
+            return Err(Refusal::Signature);
+        }
+        let quorums = check_quorums(n, t, attempt.index, attempt.helpers);
+        if helped.openings.len() != quorums.filter(|quorum| quorum >> index & 1 == 1).count() {
+            return Err(Refusal::Openings);
+        }
+        // A helper's first statement stands.
+        attempt.helped[usize::from(index)].get_or_insert_with(|| helped.openings.clone());
+        Ok(self.check().unwrap_or(Progress::Helped(index)))
+    }
+
+    fn entered(&mut self, entered: &Entered) -> Outcome {
+        let (n, t) = (self.config.participants.len() as u8, self.config.threshold);
+        let key = self.manifest.as_ref().ok_or(Refusal::NotInstalled)?.key;
+        let attempt = self.open_attempt(&entered.attempt)?;
+        if entered.participant != attempt.replace.new {
+            return Err(Refusal::NotParticipant);
+        }
+        let signed = Entered::signed(&entered.attempt, &entered.first, &entered.openings);
+        if !entered
+            .participant
+            .verify(ENTERED_NAMESPACE, &signed, &entered.signature)
+        {
+            return Err(Refusal::Signature);
+        }
+        if !entered.first.is_for(&key, CHECK_LEAF) {
+            return Err(Refusal::Proof);
+        }
+        let quorums = check_quorums(n, t, attempt.index, attempt.helpers);
+        if entered.openings.len() != quorums.count() {
+            return Err(Refusal::Openings);
+        }
+        // The new keyholder's first statement stands.
+        attempt
+            .entered
+            .get_or_insert_with(|| (entered.first.clone(), entered.openings.clone()));
+        Ok(self.check().unwrap_or(Progress::Entered))
+    }
+
+    /// The check of the open attempt, once every helper and the new keyholder gave their
+    /// openings: every quorum of the new keyholder and helpers signs the ceremony's check
+    /// message at the first leaf, under the ceremony's randomizer. `None` until then.
+    fn check(&mut self) -> Option<Progress> {
+        let (manifest, randomizer) = (self.manifest.as_ref()?, self.randomizer.as_ref()?);
+        let attempt = self.attempt.as_deref()?;
+        let (first, entered) = attempt.entered.as_ref()?;
+        let (n, t) = (self.config.participants.len() as u8, self.config.threshold);
+        let helpers = (0..n).filter(|index| attempt.helpers >> index & 1 == 1);
+        if !helpers.clone().all(|index| attempt.has_helped(index)) {
+            return None;
+        }
+        let quorums: Vec<Parties> = check_quorums(n, t, attempt.index, attempt.helpers).collect();
+        let message = check_message(&manifest.digest());
+        let verifies = quorums.iter().enumerate().all(|(at, quorum)| {
+            let members = (0..n).filter(|member| quorum >> member & 1 == 1);
+            let of_quorum: Vec<Opening> = members
+                .map(|member| {
+                    if member == attempt.index {
+                        return entered[at];
+                    }
+                    // The helper's openings are in the order of the quorums it is in.
+                    let before = quorums[..at].iter();
+                    let at = before.filter(|other| *other >> member & 1 == 1).count();
+                    let given = attempt.helped[usize::from(member)].as_ref();
+                    given.expect("every helper gave its openings")[at]
+                })
+                .collect();
+            let key = &manifest.key;
+            threshold::combine_at(key, first, CHECK_LEAF, randomizer, &message, &of_quorum)
+                .is_some()
+        });
+        let config = &self.config;
+        let attempt = self.attempt.as_deref_mut()?;
+        if !verifies {
+            // What the attempt gathered is of no use any more.
+            attempt.failed = true;
+            attempt.helped.iter_mut().for_each(|given| *given = None);
+            attempt.entered = None;
+            return Some(Progress::NotReplaced);
+        }
+        let index = attempt.index;
+        self.installed.push(Installed {
+            number: attempt.replace.number,
+            digest: attempt.digest(config)?,
+            index,
+            holder: attempt.replace.new.clone(),
+            helpers: attempt.helpers,
+            since: self.leaves.as_ref()?.next(),
+        });
+        self.attempt = None;
+        Some(Progress::Replaced(index))
+    }
+
     /// Every keyholder's key, once all are in the state: what the dealer seals the shares to.
     pub fn recipients(&self) -> Option<Vec<&RecipientPublic>> {
         self.recipients.iter().map(Option::as_ref).collect()
@@ -720,6 +1581,12 @@ impl Ceremony {
     pub fn status(&self) -> serde_json::Value {
         let config = &self.config;
         let installed = self.installed();
+        let (key, hex) = (crate::admin::format_key, |bytes: [u8; 32]| {
+            format!("0x{}", hex::encode(bytes))
+        });
+        let (holders, n) = (self.holders(), config.participants.len() as u8);
+        let pairs = (0..n).flat_map(|a| (a + 1..n).map(move |b| [a, b]));
+        let unmasked: Vec<[u8; 2]> = pairs.filter(|[a, b]| !self.has_masks(*a, *b)).collect();
         serde_json::json!({
             "ceremony_id": config.id.to_string(),
             "number": self.number,
@@ -740,6 +1607,31 @@ impl Ceremony {
             "public_key": installed.map(|(key, _)| format!("0x{}", hex::encode(key.to_bytes()))),
             "leaves_remaining": installed.map(|(_, leaves)| leaves.remaining()),
             "next_leaf": installed.map(|(_, leaves)| leaves.next()),
+            // By share index: who holds the share now, and the first leaf it opens.
+            "holders": holders.iter().map(key).collect::<Vec<_>>(),
+            "since": (0..n).map(|index| self.since(index)).collect::<Vec<_>>(),
+            // The pairs of share indices whose holders have no mask keys with each other.
+            "unmasked": unmasked,
+            "attempts": self.attempts,
+            "attempt": self.attempt.as_deref().map(|attempt| serde_json::json!({
+                "number": attempt.replace.number,
+                "index": attempt.index,
+                "old": key(&attempt.replace.old),
+                "new": key(&attempt.replace.new),
+                "helpers": attempt.replace.helpers.iter().map(key).collect::<Vec<_>>(),
+                "digest": attempt.digest(config).map(hex),
+                "entrant": attempt.key.is_some(),
+                "helped": (0..n).filter(|index| attempt.has_helped(*index)).collect::<Vec<_>>(),
+                "entered": attempt.has_entered(),
+                "failed": attempt.failed,
+            })),
+            "installed_attempts": self.installed.iter().map(|installed| serde_json::json!({
+                "number": installed.number,
+                "digest": hex(installed.digest),
+                "index": installed.index,
+                "holder": key(&installed.holder),
+                "since": installed.since,
+            })).collect::<Vec<_>>(),
         })
     }
 
@@ -883,11 +1775,13 @@ impl Ceremony {
             )
             .is_some()
         });
+        let randomizer = check.randomizer;
         self.check = None;
         if !verifies {
             self.failed = true;
             return Ok(Progress::Failed);
         }
+        self.randomizer = Some(randomizer);
         let mut leaves = Leaves::new(1 << manifest.log_leaves);
         leaves.take();
         self.leaves = Some(leaves);
@@ -940,6 +1834,24 @@ impl Write for Ceremony {
         }
         self.failed.write(buf);
         write_option(&self.leaves, buf);
+        match &self.randomizer {
+            Some(randomizer) => {
+                1u8.write(buf);
+                buf.put_slice(randomizer);
+            }
+            None => 0u8.write(buf),
+        }
+        (self.entrants.len() as u32).write(buf);
+        for (entrant, index) in &self.entrants {
+            entrant.write(buf);
+            index.write(buf);
+        }
+        self.attempts.write(buf);
+        write_option(&self.attempt.as_deref().cloned(), buf);
+        (self.installed.len() as u32).write(buf);
+        for installed in &self.installed {
+            installed.write(buf);
+        }
     }
 }
 
@@ -971,9 +1883,31 @@ impl Read for Ceremony {
             },
             failed: bool::read(buf)?,
             leaves: read_option(buf)?,
+            randomizer: match u8::read(buf)? {
+                0 => None,
+                1 => Some(xmss::Digest::read(buf)?),
+                tag => return Err(CodecError::InvalidEnum(tag)),
+            },
+            entrants: (0..read_count(buf, PublicKey::SIZE + 1)?)
+                .map(|_| Ok((PublicKey::read(buf)?, u8::read(buf)?)))
+                .collect::<Result<_, CodecError>>()?,
+            attempts: u32::read(buf)?,
+            attempt: read_option(buf)?.map(Box::new),
+            installed: (0..read_count(buf, Installed::SIZE)?)
+                .map(|_| Installed::read(buf))
+                .collect::<Result<_, _>>()?,
             config,
         })
     }
+}
+
+/// A count of items of `size` bytes each: not more than the bytes left can hold.
+fn read_count(buf: &mut impl Buf, size: usize) -> Result<usize, CodecError> {
+    let count = u32::read(buf)? as usize;
+    if count > buf.remaining() / size {
+        return Err(CodecError::InvalidLength(count));
+    }
+    Ok(count)
 }
 
 impl EncodeSize for Ceremony {
@@ -994,6 +1928,18 @@ impl EncodeSize for Ceremony {
             })
             + bool::SIZE
             + option_size(&self.leaves)
+            + 1
+            + self.randomizer.map_or(0, |_| xmss::N)
+            + u32::SIZE
+            + self.entrants.len() * (PublicKey::SIZE + 1)
+            + u32::SIZE
+            + 1
+            + self
+                .attempt
+                .as_ref()
+                .map_or(0, |attempt| attempt.encode_size())
+            + u32::SIZE
+            + self.installed.len() * Installed::SIZE
     }
 }
 
@@ -1028,6 +1974,11 @@ impl State {
                 check: None,
                 failed: false,
                 leaves: None,
+                randomizer: None,
+                entrants: Vec::new(),
+                attempts: 0,
+                attempt: None,
+                installed: Vec::new(),
             };
             self.ceremonies.insert(config.id.clone(), ceremony);
             return Ok(Progress::Started);
@@ -1052,6 +2003,10 @@ impl State {
                 leaves.skip_to(*leaf);
                 Ok(Progress::Skipped(leaves.next()))
             }
+            Command::Replace(replace) => ceremony.replace(replace),
+            Command::Entrant(entrant) => ceremony.enter(entrant),
+            Command::Helped(helped) => ceremony.help(helped),
+            Command::Entered(entered) => ceremony.entered(entered),
         }
     }
 
