@@ -838,8 +838,10 @@ impl<E: Storage + Spawner + Clock> Node<E> {
             .map(|index| (index, &holders[usize::from(index)]))
             .collect();
 
-        // The public file and `cpk`, from the first helper that gives them. No secret yet.
-        if self.get(&name(id, "public"), Some((0, 1))).await.is_none() {
+        // The public file and `cpk`, from the first helper that gives them. No secret yet. A
+        // file that was not written whole is not the manifest's, and is fetched again.
+        let stored = self.public_file(id).await;
+        if !stored.is_some_and(|public| manifest.describes(&public)) {
             let mut fetched = Err(Error::Missing("public file"));
             for (_, helper) in &helpers {
                 let fetch = self.fetch(manifest, source, helper);
@@ -876,8 +878,15 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         // The share: from its file, or from every helper's part once the state has each
         // helper's statement.
         let share_file = of_attempt(id, number, &digest, SHARE);
-        let (seed, share) = match self.unseal(&share_file).await? {
-            Some(stored) => secrets_of(&stored)?,
+        // A file that does not open was not written whole (the write failed, and is tried
+        // again): no share yet. Without the attempt's key that is `Error::Lost`, below.
+        let stored = match self.unseal(&share_file).await {
+            Ok(stored) => stored.and_then(|stored| secrets_of(&stored).ok()),
+            Err(Error::Share) => None,
+            Err(error) => return Err(error),
+        };
+        let (seed, share) = match stored {
+            Some(secrets) => secrets,
             None => {
                 let mine = self.entering.get(id).filter(|(of, _)| of == replace);
                 let mine = mine.filter(|(_, key)| Some(key.public()) == attempt.key());
@@ -1025,8 +1034,12 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         let open = ceremony.attempt().filter(|attempt| !attempt.failed());
         let entering = open.is_some_and(|attempt| attempt.replace.new == me);
 
-        let files = self.context.scan(&self.partition).await;
-        let files = files.unwrap_or_default();
+        let files = match self.context.scan(&self.partition).await {
+            Ok(files) => files,
+            // A node that stored nothing has no partition.
+            Err(commonware_runtime::Error::PartitionMissing(_)) => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
         let (mut stale, mut ahead) = (Vec::new(), false);
         for file in &files {
             let Some((number, digest, kind)) = attempt_of(id, file) else {

@@ -203,8 +203,9 @@ pub struct Actor<E: Storage + Spawner + Clock, S> {
     /// What stopped this node at its last step of each ceremony: the API shows it, and a
     /// helper's wait is logged once, not at every block.
     notes: Notes,
-    /// The installed keys that changed in the state since their files were last tidied.
-    changed: BTreeMap<CeremonyId, Ceremony>,
+    /// The installed keys that changed in the state since their files were last tidied, and
+    /// those whose files could not be tidied: whether that was logged.
+    changed: BTreeMap<CeremonyId, (Ceremony, bool)>,
     /// The node's signing actor, which holds its shares in memory.
     signing: mpsc::UnboundedSender<signing::Message>,
     /// Whether this node may take part: it has an anchor to bind the key's leaves.
@@ -281,6 +282,7 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
             // A step can take minutes (making a key): what came meanwhile is read before the
             // next step, so each acts on the state as committed now. Stepping from an older one,
             // a node submitted again, every few blocks, commands long committed.
+            let mut untidied = BTreeMap::new();
             loop {
                 while let Ok(message) = self.mailbox.try_recv() {
                     self.read(message);
@@ -289,7 +291,7 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                 for asked in std::mem::take(&mut self.asked) {
                     self.develop(asked, &clock).await;
                 }
-                for (id, ceremony) in std::mem::take(&mut self.changed) {
+                for (id, (ceremony, logged)) in std::mem::take(&mut self.changed) {
                     // The keyholder in memory first: a node that holds the share no more ends
                     // its sessions and drops it. Then its files go.
                     let (done, seen) = oneshot::channel();
@@ -300,8 +302,14 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                     if self.signing.send(changed).is_ok() {
                         let _ = seen.await;
                     }
-                    if let Err(error) = self.node.tidy(&ceremony).await {
-                        warn!(ceremony = %id, %error, "leanXMSS key: its files could not be tidied");
+                    match self.node.tidy(&ceremony).await {
+                        Ok(()) => drop(untidied.remove(&id)),
+                        Err(error) => {
+                            if !logged {
+                                warn!(ceremony = %id, %error, "leanXMSS key: its files could not be tidied, this node tries again");
+                            }
+                            untidied.insert(id, (ceremony, true));
+                        }
                     }
                 }
                 let Some(id) = self.view.due.pop_first() else {
@@ -309,6 +317,9 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
                 };
                 self.step(&id, &clock, &mut rng).await;
             }
+            // Tried again at the next message, not in this loop: the storage that failed a
+            // moment ago fails again. Nothing else would try before the key changes again.
+            self.changed.extend(untidied);
         }
     }
 
@@ -323,7 +334,7 @@ impl<E: Storage + Spawner + Clock, S: Sender<PublicKey = PublicKey>> Actor<E, S>
             && ceremony.attempts() > 0
         {
             self.changed
-                .insert(ceremony.config.id.clone(), ceremony.clone());
+                .insert(ceremony.config.id.clone(), (ceremony.clone(), false));
         }
         if let Some(closed) = self.view.read(message) {
             self.submitted.remove(&closed);

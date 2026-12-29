@@ -406,6 +406,7 @@ fn a_keyholder_refuses_a_seed_of_another_vrf_root() {
 // The replacement of a keyholder.
 
 use crate::{dkg::approval, pq::state::tests as chain};
+use commonware_utils::Probability;
 use std::collections::BTreeSet;
 
 /// The leaf the tests sign `MESSAGE` at: the first that a new keyholder opens.
@@ -733,6 +734,12 @@ impl Net {
             }
         }
         None
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.approvals);
     }
 }
 
@@ -1282,6 +1289,69 @@ fn a_file_of_a_branch_that_was_rolled_back_is_not_used() {
         assert_eq!(net.holder(3), 4);
         assert_eq!(net.files(4).await, entered_files(0));
         assert!(net.all_sign().await);
+    });
+}
+
+/// A write that stops after the file has its size leaves a file that is not whole. The step is
+/// tried again, and takes no such file for the key's public file or for the node's share.
+#[test]
+fn a_file_that_was_not_written_whole_is_written_again() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut net = Net::new(&context, "torn", chain::four(), 1).await;
+        let id = net.config.id.clone();
+        // A file of the new keyholder with its size and nothing in it.
+        let torn = async |net: &Net, file: &[u8], len: usize| {
+            let (blob, _) = net.context.open("node4-pq", file).await.unwrap();
+            blob.resize(len as u64).await.unwrap();
+            blob.sync().await.unwrap();
+        };
+        let public = name(&id, "public");
+        let len = net.nodes[0].get(&public, None).await.unwrap().len();
+        torn(&net, &public, len).await;
+        assert!(net.nodes[4].get(&public, Some((0, 1))).await.is_some());
+
+        // The public file: fetched again.
+        let replace = net.replace(3, 4, &[0, 1, 2]);
+        net.approve(&replace);
+        net.submit(4).await.unwrap();
+        assert!(net.nodes[4].public_file(&id).await.is_some());
+        for helper in 0..3 {
+            net.submit(helper).await.unwrap();
+        }
+
+        // The share: the node has its key for the attempt still, and makes the share of the
+        // parts again.
+        let digest = net.committed().attempt().unwrap().digest(&net.config);
+        let share = of_attempt(&id, 0, &digest.unwrap(), SHARE);
+        torn(&net, &share, 100).await;
+        assert!(net.nodes[4].unseal(&share).await.unwrap().is_some());
+        let entered = net.step(4).await.unwrap().unwrap();
+        assert_eq!(net.apply(&entered), Ok(state::Progress::Replaced(3)));
+        assert!(net.settle().await.iter().all(Option::is_none));
+        assert!(net.all_sign().await);
+    });
+}
+
+/// A node that cannot list its files does not say that it tidied them: its actor tries again,
+/// and then the files that are not in use go.
+#[test]
+fn a_node_that_cannot_list_its_files_erases_them_at_a_later_try() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut net = Net::new(&context, "scan", chain::four(), 1).await;
+        // D is down while E takes its share: it has its dealt share still.
+        net.served.down.insert(3);
+        net.replaced(3, 4, &[0, 1, 2]).await;
+        assert_eq!(net.files(3).await, DEALT);
+
+        let (ceremony, faults) = (net.committed(), net.context.storage_fault_config());
+        let always = Probability::new(1, 1).unwrap();
+        *faults.write() = deterministic::FaultConfig::default().scan(always);
+        let tidied = net.nodes[3].tidy(&ceremony).await;
+        assert!(matches!(tidied, Err(Error::Storage(_))));
+        *faults.write() = deterministic::FaultConfig::default();
+        assert_eq!(net.files(3).await, DEALT);
+        net.nodes[3].tidy(&ceremony).await.unwrap();
+        assert_eq!(net.files(3).await, REPLACED);
     });
 }
 
