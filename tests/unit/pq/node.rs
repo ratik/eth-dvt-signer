@@ -242,18 +242,20 @@ fn a_node_makes_again_a_file_that_was_not_written_whole() {
                     .apply(&command.unwrap().unwrap(), committee, 2)
                     .unwrap();
             }
-            // The dealer's tree, and a keyholder's tree and share: each with a size and nothing
-            // in it.
-            for (partition, file) in [
-                ("node0-pq", "vrf"),
-                ("node1-pq", "vrf"),
-                ("node1-pq", SHARE),
-            ] {
-                let (blob, _) = context.open(partition, &name(id, file)).await.unwrap();
+            // A keyholder's tree and share, each with a size and nothing in it. The dealer's
+            // tree with one byte of a node changed: it parses, and the proof of the seed's
+            // first slot does not read that node.
+            for file in ["vrf", SHARE] {
+                let (blob, _) = context.open("node1-pq", &name(id, file)).await.unwrap();
                 blob.resize(100).await.unwrap();
                 blob.sync().await.unwrap();
             }
             assert!(nodes[1].get(&name(id, SHARE), None).await.is_some());
+            let tree = nodes[0].get(&name(id, "vrf"), None).await.unwrap();
+            let mut damaged = tree.clone();
+            damaged[2] ^= 1;
+            assert!(vrf::Tree::from_bytes(&damaged).is_some());
+            nodes[0].put(&name(id, "vrf"), damaged).await.unwrap();
 
             let (dealer, others) = nodes.split_first_mut().unwrap();
             for index in 0..4usize {
@@ -268,6 +270,7 @@ fn a_node_makes_again_a_file_that_was_not_written_whole() {
             // The key is installed, and both nodes have their share and the manifest's tree.
             let ceremony = state.get(id).unwrap();
             assert!(ceremony.installed().is_some());
+            assert_eq!(nodes[0].get(&name(id, "vrf"), None).await, Some(tree));
             let root = ceremony.manifest().unwrap().vrf_root;
             for node in &nodes[..2] {
                 assert!(node.keyholder(ceremony).await.unwrap().is_some());

@@ -366,8 +366,9 @@ impl<E: Storage + Spawner + Clock> Node<E> {
 
     /// Makes sure that this node's file has the VRF tree of `seed`, which must be the tree of
     /// `root`, the manifest's: `false` if the seed is of another tree. A tree the node kept is
-    /// taken if the seed's first proof leads to `root` through it. The root is made of every
-    /// node of the file, so a file that was not written whole is not taken, and is built again.
+    /// taken if its root is `root` and the seed's first proof leads to it: the root is made of
+    /// every node of the file, and the proof of the seed. Another file, one that was not
+    /// written whole among them, is built again.
     async fn keep_tree(
         &self,
         config: &state::Config,
@@ -377,6 +378,8 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         let file = name(&config.id, "vrf");
         let kept = self.get(&file, None).await;
         let kept = kept.and_then(|bytes| vrf::Tree::from_bytes(&bytes));
+        // The proof alone does not read the node above its own slot.
+        let kept = kept.filter(|tree| tree.validator_root() == *root);
         let proof = kept.and_then(|tree| tree.validator_proof(seed, 0));
         if proof.is_some_and(|proof| vrf::verify(root, 0, &proof)) {
             return Ok(true);
