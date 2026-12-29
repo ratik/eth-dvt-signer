@@ -220,6 +220,67 @@ fn a_sealed_vault_seals_the_share_at_rest() {
     });
 }
 
+/// A write that stops after the file has its size leaves a file that is not whole, and the
+/// node's actor tries the step again. A node takes no such file for its share or for its VRF
+/// tree, with a vault's cipher and without: it makes both again.
+#[test]
+fn a_node_makes_again_a_file_that_was_not_written_whole() {
+    for cipher in [None, Some(Cipher::for_tests([7; 32]))] {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut nodes, config) = nodes(&context, cipher);
+            let (id, committee) = (&config.id, &config.participants);
+            let mut rng = StdRng::seed_from_u64(11);
+            let mut state = State::default();
+            state
+                .apply(&Command::Start(config.clone()), committee, 1)
+                .unwrap();
+            // Every key, then the dealer's manifest.
+            for index in [0, 1, 2, 3, 0] {
+                let ceremony = state.get(id).unwrap().clone();
+                let command = nodes[index].advance(&ceremony, &Nowhere, &mut rng).await;
+                state
+                    .apply(&command.unwrap().unwrap(), committee, 2)
+                    .unwrap();
+            }
+            // A keyholder's tree and share, each with a size and nothing in it. The dealer's
+            // tree with one byte of a node changed: it parses, and the proof of the seed's
+            // first slot does not read that node.
+            for file in ["vrf", SHARE] {
+                let (blob, _) = context.open("node1-pq", &name(id, file)).await.unwrap();
+                blob.resize(100).await.unwrap();
+                blob.sync().await.unwrap();
+            }
+            assert!(nodes[1].get(&name(id, SHARE), None).await.is_some());
+            let tree = nodes[0].get(&name(id, "vrf"), None).await.unwrap();
+            let mut damaged = tree.clone();
+            damaged[2] ^= 1;
+            assert!(vrf::Tree::from_bytes(&damaged).is_some());
+            nodes[0].put(&name(id, "vrf"), damaged).await.unwrap();
+
+            let (dealer, others) = nodes.split_first_mut().unwrap();
+            for index in 0..4usize {
+                let ceremony = state.get(id).unwrap().clone();
+                let ready = match index.checked_sub(1) {
+                    None => dealer.advance(&ceremony, &Nowhere, &mut rng).await,
+                    Some(other) => others[other].advance(&ceremony, &*dealer, &mut rng).await,
+                };
+                assert!(matches!(ready, Ok(Some(Command::Ready(_)))), "{ready:?}");
+                state.apply(&ready.unwrap().unwrap(), committee, 3).unwrap();
+            }
+            // The key is installed, and both nodes have their share and the manifest's tree.
+            let ceremony = state.get(id).unwrap();
+            assert!(ceremony.installed().is_some());
+            assert_eq!(nodes[0].get(&name(id, "vrf"), None).await, Some(tree));
+            let root = ceremony.manifest().unwrap().vrf_root;
+            for node in &nodes[..2] {
+                assert!(node.keyholder(ceremony).await.unwrap().is_some());
+                let proof = node.vrf_proof(ceremony, 9).await.unwrap();
+                assert!(vrf::verify(&root, 9, &proof));
+            }
+        });
+    }
+}
+
 /// A policy, the issuer's key set, and what makes a node's attestation of a nonce as a file: the
 /// issuer's token for a VM of the image the policy allows.
 fn attestations(
