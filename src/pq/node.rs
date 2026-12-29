@@ -354,6 +354,45 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         }))
     }
 
+    /// The seed and the share that [`Self::seal`] stored in `file`. `None` if the file is not
+    /// there, or does not open: a write that failed left it, and the caller makes it again.
+    async fn stored(&self, file: &[u8]) -> Result<Option<(Zeroizing<vrf::Seed>, Share)>, Error> {
+        match self.unseal(file).await {
+            Ok(stored) => Ok(stored.and_then(|stored| secrets_of(&stored).ok())),
+            Err(Error::Share) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Makes sure that this node's file has the VRF tree of `seed`, which must be the tree of
+    /// `root`, the manifest's: `false` if the seed is of another tree. A tree the node kept is
+    /// taken if the seed's first proof leads to `root` through it. The root is made of every
+    /// node of the file, so a file that was not written whole is not taken, and is built again.
+    async fn keep_tree(
+        &self,
+        config: &state::Config,
+        seed: &vrf::Seed,
+        root: &vrf::Node,
+    ) -> Result<bool, Error> {
+        let file = name(&config.id, "vrf");
+        let kept = self.get(&file, None).await;
+        let kept = kept.and_then(|bytes| vrf::Tree::from_bytes(&bytes));
+        let proof = kept.and_then(|tree| tree.validator_proof(seed, 0));
+        if proof.is_some_and(|proof| vrf::verify(root, 0, &proof)) {
+            return Ok(true);
+        }
+        // No limit on its build: at the validator's depth it takes minutes on every core.
+        let tree = self.vrf_tree(seed, config.vrf_depth).await?;
+        if tree.validator_root() != *root {
+            return Ok(false);
+        }
+        let put = self.put(&file, tree.to_bytes());
+        self.within("the write of the VRF tree", STEP_TIMEOUT, put)
+            .await?;
+        tracing::info!(ceremony = %config.id, "leanXMSS key: the VRF tree is the manifest's");
+        Ok(true)
+    }
+
     /// Erases a file: zeros over it, then it is removed. As far as it goes: what the file
     /// system or a backup kept is out of reach.
     async fn erase(&self, name: &[u8]) -> Result<(), Error> {
@@ -498,7 +537,8 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         if ceremony.is_ready(index) {
             return Ok(None);
         }
-        if self.get(&name(id, SHARE), None).await.is_none() {
+        // A share file that does not open is none: the share is taken from the dealer again.
+        if self.stored(&name(id, SHARE)).await?.is_none() {
             let dealer = &config.dealer;
             let sealed = if is_dealer {
                 self.read(&me, id, File::Sealed(index), 0, PIECE).await
@@ -516,20 +556,10 @@ impl<E: Storage + Spawner + Clock> Node<E> {
             let sealed = Sealed::decode(Copying(&sealed)).map_err(|_| Error::Dealer("share"))?;
             let (share, seed) = dealing::open(&sealed, manifest, index, key)?;
             tracing::info!(ceremony = %id, "leanXMSS ceremony: the share opens");
-            // The VRF tree of the seed must be the manifest's. The dealer has its tree already.
-            // No limit on its build: at the validator's depth it takes hours.
-            let tree = match self.get(&name(id, "vrf"), None).await {
-                Some(bytes) => vrf::Tree::from_bytes(&bytes).ok_or(Error::Share)?,
-                None => self.vrf_tree(&seed, config.vrf_depth).await?,
-            };
-            if tree.validator_root() != manifest.vrf_root {
+            // The dealer has its tree already.
+            if !self.keep_tree(config, &seed, &manifest.vrf_root).await? {
                 return Err(Error::Dealer("VRF seed"));
             }
-            tracing::info!(ceremony = %id, "leanXMSS ceremony: the VRF tree is the manifest's");
-            let file = name(id, "vrf");
-            let put = self.put(&file, tree.to_bytes());
-            self.within("the write of the VRF tree", STEP_TIMEOUT, put)
-                .await?;
             let plaintext = Zeroizing::new([&seed[..], &share.encode()].concat());
             let file = name(id, SHARE);
             let seal = self.seal(&file, &plaintext);
@@ -878,14 +908,9 @@ impl<E: Storage + Spawner + Clock> Node<E> {
         // The share: from its file, or from every helper's part once the state has each
         // helper's statement.
         let share_file = of_attempt(id, number, &digest, SHARE);
-        // A file that does not open was not written whole (the write failed, and is tried
-        // again): no share yet. Without the attempt's key that is `Error::Lost`, below.
-        let stored = match self.unseal(&share_file).await {
-            Ok(stored) => stored.and_then(|stored| secrets_of(&stored).ok()),
-            Err(Error::Share) => None,
-            Err(error) => return Err(error),
-        };
-        let (seed, share) = match stored {
+        // A file that does not open is no share yet. Without the attempt's key that is
+        // `Error::Lost`, below.
+        let (seed, share) = match self.stored(&share_file).await? {
             Some(secrets) => secrets,
             None => {
                 let mine = self.entering.get(id).filter(|(of, _)| of == replace);
@@ -922,22 +947,9 @@ impl<E: Storage + Spawner + Clock> Node<E> {
             }
         };
 
-        // The VRF tree of the seed must be the manifest's. A tree this node kept is the seed's
-        // if the seed's first proof leads to the manifest's root through it.
-        let tree_file = name(id, "vrf");
-        let kept = self.get(&tree_file, None).await;
-        let kept = kept.and_then(|bytes| vrf::Tree::from_bytes(&bytes));
-        let proof = kept.and_then(|tree| tree.validator_proof(&seed, 0));
-        if !proof.is_some_and(|proof| vrf::verify(&manifest.vrf_root, 0, &proof)) {
-            let tree = self.vrf_tree(&seed, config.vrf_depth).await?;
-            if tree.validator_root() != manifest.vrf_root {
-                self.erase(&share_file).await?;
-                return Err(Error::Dealer("VRF seed"));
-            }
-            let put = self.put(&tree_file, tree.to_bytes());
-            self.within("the write of the VRF tree", STEP_TIMEOUT, put)
-                .await?;
-            tracing::info!(ceremony = %id, "leanXMSS replacement: the VRF tree is the manifest's");
+        if !self.keep_tree(config, &seed, &manifest.vrf_root).await? {
+            self.erase(&share_file).await?;
+            return Err(Error::Dealer("VRF seed"));
         }
 
         // The first leaf, in this node's own record of openings, with the ceremony's pair.

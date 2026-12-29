@@ -793,6 +793,12 @@ keyholder gets a sealed share and acknowledges it.
      the dealer and on each keyholder: no node holds it in memory. Known limit: a node's
      leanXMSS actor does one step at a time, so a dealer serves no other ceremony while it makes
      a key.
+   - A step that fails on the storage, or does not finish in time, is tried again at the next
+     block. A write sets a file's size and then its bytes, so such a step can leave a file that
+     is not whole, and the next try takes none for good: a share file that does not open, and a
+     VRF tree that does not lead from the seed to the manifest's root (the root is made of every
+     node of the file), are made again. The keyholder's key of the ceremony is in memory only,
+     so this is for a node that did not stop.
 4. Done: the dealer's attestation. A sealed dealer attests each manifest it deals: its
    platform's evidence for its identity with the manifest's digest as the nonce (the token's
    nonce on `gcp-tdx`, `REPORT_DATA` on `sev-snp`: the same binding as `GET /attestation`). It
