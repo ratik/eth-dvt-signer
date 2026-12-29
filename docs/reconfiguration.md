@@ -45,8 +45,8 @@ A consensus epoch is a fixed committee and the heights it finalizes (`src/epochs
   `--participants`).
 - **One epoch per process.** A node reads its epoch from its state at startup and runs that epoch
   until it exits. Every committee check uses that epoch's committee: ceremonies, partial-signature
-  requests, the coordinator, the signing API and the p2p primary peers. A block is always applied
-  by a process that runs the block's epoch, so the committee is a constant of the process.
+  requests, the coordinator and the signing API. A block is always applied by a process that runs
+  the block's epoch, so the committee is a constant of the process.
 
 What each epoch has of its own, and what marshal checks:
 
@@ -227,5 +227,5 @@ authorization and signature, but Lighthouse does not repeat a failed signing req
 | Epoch rules, records, restore from the command line's committee, heights per epoch, signing only in the current epoch as a member, the block rules | `src/epochs.rs` (`tests/unit/epochs.rs`) |
 | The command's encoding (tag 14) | `types::tests::reconfigure_encoding` |
 | The record committed with its block and restored; a wrong original committee refused; a finalized invalid reconfiguration, or one with other transactions, stops the node | `storage::tests::a_reconfiguration_commits_the_next_epoch`, `a_finalized_invalid_reconfiguration_stops_the_node`, `a_finalized_reconfiguration_with_company_stops_the_node` |
-| Real processes: R3-1 replacement with `mpc-admin`; R3-2/R3-3 E votes and signs without C, the same key and history; R3-4 D returns; R3-5 a node left in epoch 0 catches up; R3-6 crashes around the switch; R3-7 refusals; R3-8 a faulty leader past the end; R3-9 closing an epoch | `tests/e2e/reconfigure.rs` |
+| Real processes: R3-1 replacement with `mpc-admin`; R3-2/R3-3 E votes and signs without C, the same key and history; R3-4 D returns; R3-5 a node left in epoch 0 catches up; R3-6 crashes around the switch; R3-7 refusals; R3-8 a faulty leader past the end; R3-9 closing an epoch; R3-10 two followers: one becomes a voter, the other follows the new epoch | `tests/e2e/reconfigure.rs` |
 | A live Lighthouse validator: the switch (8 s from the first stop to epoch 1's first block), A, B, E signing without C, D back and caught up, no duty missed | [ethereum-devnet.md](ethereum-devnet.md#replacing-a-lost-consensus-voter-run-h) (run H) |

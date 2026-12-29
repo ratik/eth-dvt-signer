@@ -15,6 +15,11 @@
 //!   authorizes (through consensus, once per `(ceremony_id, nonce)`) and signs the 32-byte payload
 //!   with a development ceremony's threshold key. Refused for validator keys.
 //! - `GET /authorizations/{ceremony_id}/{nonce}`: the finalized authorization, if any.
+//! - With `pq`, `GET /dev/pq/read/{peer}/{ceremony_id}`: whether the node `peer` answers a read on
+//!   the leanXMSS p2p channel, and whether it has the public file of the ceremony; and
+//!   `POST /dev/pq/fetch/{peer}/{ceremony_id}`: this node, which must have neither, fetches the
+//!   public file and `cpk` of the installed ceremony from `peer`, checks them against the manifest
+//!   and stores them. For the tests of the channel between any two nodes.
 //!
 //! Operations:
 //!
@@ -471,6 +476,10 @@ pub fn router(
     let router = router
         .route("/sign", coordinates(post(sign)))
         .route("/authorizations/{ceremony_id}/{nonce}", get(authorization));
+    #[cfg(all(feature = "pq", feature = "dev-api"))]
+    let router = router
+        .route("/dev/pq/read/{peer}/{ceremony_id}", get(dev_pq_read))
+        .route("/dev/pq/fetch/{peer}/{ceremony_id}", post(dev_pq_fetch));
     router.with_state(Api {
         client,
         dkg,
@@ -2466,6 +2475,44 @@ async fn pq_status(
         Some(ceremony) => Ok(Json(ceremony.status())),
         None => Err((StatusCode::NOT_FOUND, format!("no leanXMSS ceremony {id}"))),
     }
+}
+
+/// `GET /dev/pq/read/{peer}/{ceremony_id}` (development).
+#[cfg(all(feature = "pq", feature = "dev-api"))]
+async fn dev_pq_read(
+    State(api): State<Api>,
+    Path((peer, ceremony_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (peer, id) = (parse_identity("peer", &peer)?, parse_id(ceremony_id)?);
+    let Some(signer) = &api.options.pq else {
+        let why = "no leanXMSS on this node".into();
+        return Err((StatusCode::SERVICE_UNAVAILABLE, why));
+    };
+    let answer = signer.read_from(id, peer).await;
+    Ok(Json(serde_json::json!({
+        "answered": answer.is_some(),
+        "has_public_file": answer,
+    })))
+}
+
+/// `POST /dev/pq/fetch/{peer}/{ceremony_id}` (development).
+#[cfg(all(feature = "pq", feature = "dev-api"))]
+async fn dev_pq_fetch(
+    State(api): State<Api>,
+    Path((peer, ceremony_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (peer, id) = (parse_identity("peer", &peer)?, parse_id(ceremony_id)?);
+    let Some(signer) = &api.options.pq else {
+        let why = "no leanXMSS on this node".into();
+        return Err((StatusCode::SERVICE_UNAVAILABLE, why));
+    };
+    let ceremony = api.client.pq_ceremony(id.clone()).await;
+    let ceremony = ceremony
+        .map_err(unavailable)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("no leanXMSS ceremony {id}")))?;
+    let fetched = signer.fetch_from(ceremony, peer).await;
+    fetched.map_err(|why| (StatusCode::CONFLICT, why))?;
+    Ok(Json(serde_json::json!({ "fetched": true })))
 }
 
 // ---------------------------------------------------------------------------------------------

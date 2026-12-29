@@ -3,6 +3,7 @@
 //!
 //! ```sh
 //! cargo test --features test-hooks --test e2e
+//! cargo test --release --features test-hooks,pq --test e2e   # with leanXMSS: docs/internals.md
 //! cargo test --release --features test-hooks --test e2e latency -- --ignored --nocapture
 //! ```
 

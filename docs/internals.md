@@ -643,6 +643,7 @@ resumed above. `anchor` appears with `--anchor`. The readiness rules:
 ```bash
 cargo test                                    # unit tests, simulations, vectors, model test
 cargo test --features test-hooks --test e2e   # real processes
+cargo test --release --features test-hooks,pq --test e2e   # real processes, with leanXMSS (pq)
 ```
 
 ### Unit tests
@@ -714,13 +715,13 @@ storage. It needs the `test-hooks` feature.
 | `readiness.rs` | recovery scenarios R1 and R6 ([recovery.md](recovery.md#9-tests)) |
 | `import.rs` | E2E-IMP-1 to E2E-IMP-3: the whole key import, and a batch registration ([key-import.md](key-import.md)) |
 | `reshare.rs` | E2E-RSH-1 to E2E-RSH-5, and 10 crash points ([resharing.md](resharing.md)) |
-| `follower.rs`, `replace.rs` | FOL-1 to FOL-5 and R2-E2E-1 to R2-E2E-6, with E restarted at four points ([resharing.md](resharing.md#tests)) |
+| `follower.rs`, `replace.rs` | FOL-1 to FOL-7 and R2-E2E-1 to R2-E2E-6, with E restarted at four points ([resharing.md](resharing.md#tests)) |
 | `reconfigure.rs` | R3-1 to R3-9 ([reconfiguration.md](reconfiguration.md#tests)) |
 | `admin.rs`, `exits.rs`, `forks.rs`, `horizon.rs`, `registrations.rs`, `gloas.rs` | approvers, exits and deposits, the fork schedule, the time horizon, builder registrations, Gloas ([administration.md](administration.md), [ethereum-signing.md](ethereum-signing.md)) |
 | `floor.rs`, `anchor.rs` | the restart floor; the WORM anchor `an_1` to `an_6`, and with `pq` the leanXMSS leaves `an_7` to `an_9` ([anchor.md](anchor.md#tests)) |
 | `clock.rs` | the trusted clock (`--roughtime`) against fake Roughtime servers |
-| `lodestar.rs` (`--features test-hooks,pq`, ignored: needs Docker) | a leanXMSS key behind Lodestar's validator client on a devnet ([integration/lodestar](../integration/lodestar/README.md)) |
-| `pq.rs` (`--features test-hooks,pq`) | a leanXMSS dealer ceremony started by the approvers; `gloas.rs`' `gl_6` and `gl_7` are leanXMSS duties too |
+| `lodestar.rs` (`--release --features test-hooks,pq`, ignored: needs Docker) | a leanXMSS key behind Lodestar's validator client on a devnet ([integration/lodestar](../integration/lodestar/README.md)) |
+| `pq.rs` (`--release --features test-hooks,pq`) | a leanXMSS dealer ceremony started by the approvers; `gloas.rs`' `gl_6` and `gl_7` are leanXMSS duties too |
 | `tee.rs`, `gateway.rs` | TEE-1 to TEE-6 and GW-1 to GW-4, against a fake of Google's attestation, STS and KMS ([tee.md](tee.md#tests), [gateway.md](gateway.md#tests)) |
 | `bench.rs` | the latency benchmarks (ignored by default, [below](#benchmarks)) |
 
@@ -735,6 +736,16 @@ The E2E tests run `target/debug/eth-dvt-signer`. Any `cargo test` or `cargo buil
 features replaces it. Do not run them at the same time. After a default build, run
 `touch src/main.rs` so the next `test-hooks` build relinks it ([audit.md](audit.md), T-8).
 
+**The suite with `pq` runs in release** (`target/release/eth-dvt-signer`). A leanXMSS signature
+searches for a randomizer until one gives a codeword: about 84,000 trials on average, and
+sometimes several times that. A coordinator waits 5 s for the openings (`STEP_TIMEOUT`,
+`src/pq/signing.rs`). In a debug build the search takes 1.5 s on average and more than 5 s for
+about one signature in twenty (2 of 40 measured on an idle server, 2026-12-28), so a test that
+asks the Web3Signer endpoint once fails now and then: 1 to 5 of 149 tests in each run. In release
+the search takes tens of milliseconds, and the suite passed whole (149 of 149 in 682 s). A
+release build has no debug assertions and no overflow checks: the unit tests and the suite
+without `pq` stay in debug.
+
 ### Devnet, validation and fuzzing
 
 A devnet run with a real Lighthouse validator client: Kurtosis inside an isolated
@@ -747,8 +758,8 @@ IT_HOME=~/eth-mpc-it ./integration/ethereum/scripts/run.sh
 Every check, in a pinned Rust image, with logs in `$IT_HOME/validation/`: fmt, clippy (all
 features and default), `cargo test`, the E2E suite `RUNS` times (3 here), the L-1 reproducer
 (expected to fail), and every fuzz target for 30 s. The research tests of `pq` are not among them:
-clippy with all features builds them, and `cargo test --features pq` and `cargo test --features
-test-hooks,pq --test e2e` run them.
+clippy with all features builds them, and `cargo test --features pq` and `cargo test --release
+--features test-hooks,pq --test e2e` run them.
 
 ```bash
 IT_HOME=~/eth-mpc-it ./integration/ethereum/scripts/env.sh validate 3
