@@ -123,8 +123,9 @@ fn execution(method: &str, params: Value) -> Option<Value> {
 }
 
 /// The validator's blocks up to the slot `last` of the canonical chain: the hashes of their
-/// payloads, and how many of them have a child that builds on their payload.
-fn proposals(last: u64) -> (Vec<Value>, usize) {
+/// payloads, how many of them have a child (every one but the chain's last block), and how many
+/// of those children build on their payload.
+fn proposals(last: u64) -> (Vec<Value>, usize, usize) {
     let block = |slot: u64| {
         let block = beacon("GET", &format!("/eth/v2/beacon/blocks/{slot}"), None)?;
         Some(block["data"]["message"].clone())
@@ -133,12 +134,17 @@ fn proposals(last: u64) -> (Vec<Value>, usize) {
         block["body"]["signed_execution_payload_bid"]["message"][field].clone()
     };
     let chain: Vec<Value> = (32..=last).filter_map(block).collect();
-    let own = |pair: &&[Value]| pair[0]["proposer_index"] == VALIDATOR;
-    let own: Vec<_> = chain.windows(2).filter(own).collect();
+    let own = |block: &Value| block["proposer_index"] == VALIDATOR;
+    let payloads = chain.iter().filter(|block| own(block));
+    let payloads = payloads.map(|block| bid(block, "block_hash")).collect();
+    let followed: Vec<_> = chain.windows(2).filter(|pair| own(&pair[0])).collect();
     let built_on =
         |pair: &&&[Value]| bid(&pair[1], "parent_block_hash") == bid(&pair[0], "block_hash");
-    let payloads = own.iter().map(|pair| bid(&pair[0], "block_hash"));
-    (payloads.collect(), own.iter().filter(built_on).count())
+    (
+        payloads,
+        followed.len(),
+        followed.iter().filter(built_on).count(),
+    )
 }
 
 #[test]
@@ -146,6 +152,12 @@ fn proposals(last: u64) -> (Vec<Value>, usize) {
 fn lodestar_validates_with_the_clusters_leanxmss_key() {
     let dir = PathBuf::from(std::env::var_os("LODESTAR_DIR").expect("LODESTAR_DIR"));
     let dir = dir.canonicalize().unwrap().display().to_string();
+    // As `run.sh up` reads it. Another name would start the mock, and fail the test at its end.
+    let geth = match std::env::var("LODESTAR_EL").as_deref() {
+        Ok("geth") => true,
+        Ok("" | "mock") | Err(_) => false,
+        Ok(other) => panic!("LODESTAR_EL={other}: geth, or mock"),
+    };
     let validator = |key: &str, vrf_root: &str| {
         let address = format!("0x02{}{}", "00".repeat(11), "11".repeat(20));
         format!("{BLS}:{address}:{BALANCE}:{key}:{vrf_root}")
@@ -202,10 +214,9 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     let nodes: Vec<_> = network.all().into_iter().map(url).collect();
     let _gateway = Gateway::start(&nodes, &args);
     let _devnet = Devnet;
-    let execution_client = std::env::var("LODESTAR_EL").ok();
     let gateway = format!("http://{GATEWAY}");
     let mut up = vec!["up", &dir, &gateway, &key];
-    up.extend(execution_client.as_deref());
+    up.extend(geth.then_some("geth"));
     run(&up);
     // The rewards of an epoch are known two epochs later. The client finds the validator's new
     // key after the fork, so epoch 1 may be missed.
@@ -226,15 +237,16 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     }
     let left = network.get(0, &format!("/pq/status/{CEREMONY}")).1["leaves_remaining"].clone();
     println!("leaves remaining: {left}");
-    let (payloads, built_on) = proposals(5 * 32 - 1);
+    let (payloads, followed, built_on) = proposals(5 * 32 - 1);
     let blocks = payloads.len();
     println!(
-        "blocks of the validator: {blocks}, with a payload the next block builds on: {built_on}"
+        "blocks of the validator: {blocks}, with a block after them: {followed}, which builds on \
+         their payload: {built_on}"
     );
-    assert!(blocks > 0 && built_on == blocks);
+    assert!(blocks > 0 && built_on == followed);
     // With a real execution client each of those payloads is a block of its chain, and pays
     // the recipient of the registration policy, which the cluster signed the preferences for.
-    if execution_client.is_some() {
+    if geth {
         let head = execution("eth_blockNumber", json!([])).expect("the execution client");
         println!("the execution chain's head: {head}");
         for hash in &payloads {
