@@ -99,6 +99,12 @@ impl Cluster {
             },
             |_| true,
         );
+        Self::over(network, dir, ceremony, voters)
+    }
+
+    /// A key of the first `voters` nodes of `network`, whose nodes write their approvals in
+    /// `dir`.
+    fn over(network: TestNetwork, dir: PathBuf, ceremony: &'static str, voters: usize) -> Self {
         network.wait_for_ready(&network.all());
         let nodes = network.all().into_iter();
         let identities: Vec<String> = nodes.map(|node| identity(&network, node)).collect();
@@ -648,4 +654,58 @@ fn a_helper_with_a_policy_gives_nothing_to_a_node_that_is_not_attested() {
         json!(cluster.identities[D])
     );
     assert!(!cluster.proves(E));
+}
+
+/// The same with sealed nodes (the fake `gcp-tdx` platform), each with the policy of the nodes'
+/// image. The dealer attests its manifest. E, a sealed follower, attests the attempt, every
+/// helper checks that before it seals its part, and E takes the share and signs.
+#[test]
+fn helpers_with_a_policy_give_the_share_to_a_sealed_follower() {
+    let dir = test_dir("sealed");
+    let switch = silence(&dir).display().to_string();
+    let env = move |node| match node {
+        C => vec![(
+            "ETH_MPC_SIGNER_NO_PARTIALS_FILE".to_string(),
+            switch.clone(),
+        )],
+        _ => Vec::new(),
+    };
+    let vault = |gcp: &crate::harness::gcp::FakeGcp, node| gcp.vault_args(node);
+    let (network, gcp, _operator, _statements) = crate::tee::network_with_followers(1, vault, env);
+    let file = |name: &str, contents: String| {
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.display().to_string()
+    };
+    let policy = file("policy.json", serde_json::to_string(&gcp.policy()).unwrap());
+    let jwks = file("jwks.json", serde_json::to_string(&gcp.jwks()).unwrap());
+    for node in network.all() {
+        let approved = approvals(&dir, node).display().to_string();
+        let flags = ["--pq-dealer-policy", &policy, "--pq-dealer-jwks", &jwks];
+        let flags = flags.into_iter().chain(["--approved-reshares", &approved]);
+        let flags: Vec<String> = flags.map(str::to_string).collect();
+        network.restart_node_with_more_args(node, &flags);
+    }
+    let cluster = Cluster::over(network, dir, "approved.pq-r2-sealed", VOTERS);
+    let network = &cluster.network;
+    let verified =
+        |node: usize, what: &str| network.count(node, &format!("attestation of {what} verifies"));
+    for node in [0, 1, D] {
+        assert!(verified(node, "the manifest") > 0, "node {node}");
+    }
+
+    network.stop_node(D);
+    cluster.approve(&[0, 1, C], &[0, 1, C, E]);
+    cluster.replace(0, D, E);
+    cluster.wait_holder(&[0, 1, C, E], D, E);
+    for node in [0, 1, C] {
+        assert!(verified(node, "the attempt") > 0, "node {node}");
+        assert_eq!(network.count(node, "this node's part is sealed"), 1);
+    }
+
+    // C answers no signing step: the signature is A's, B's and E's. E gives the proofs.
+    std::fs::write(silence(&cluster.dir), b"").unwrap();
+    assert_eq!(cluster.sign(0, 0x22), 1);
+    assert!(cluster.proves(E));
+    std::fs::remove_file(silence(&cluster.dir)).unwrap();
 }

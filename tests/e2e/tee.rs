@@ -143,11 +143,23 @@ pub(crate) fn network_with_vault(
     vault: impl Fn(&FakeGcp, usize) -> Vec<String>,
     env: impl Fn(usize) -> Vec<(String, String)>,
 ) -> (TestNetwork, FakeGcp, Operator, Vec<Statement>) {
-    let gcp = FakeGcp::start(NODES);
+    network_with_followers(0, vault, env)
+}
+
+/// Like [network_with_vault], with `followers` nodes after the committee's, which follow
+/// consensus without a vote: the peers file has them after the committee.
+pub(crate) fn network_with_followers(
+    followers: usize,
+    vault: impl Fn(&FakeGcp, usize) -> Vec<String>,
+    env: impl Fn(usize) -> Vec<(String, String)>,
+) -> (TestNetwork, FakeGcp, Operator, Vec<Statement>) {
+    let nodes = NODES + followers;
+    let gcp = FakeGcp::start(nodes);
+    let none = |_| Vec::new();
     let network =
-        TestNetwork::start_with_followers(NODES, 0, Vec::new(), |_| Vec::new(), env, |_| false);
+        TestNetwork::start_with_followers(NODES, followers, Vec::new(), none, env, |_| false);
     let vault = |id: usize| vault(&gcp, id);
-    let statements: Vec<Statement> = (0..NODES)
+    let statements: Vec<Statement> = (0..nodes)
         .map(|id| identity(&network, id, &vault(id)))
         .collect();
     let operator = Operator::new(&network.dir);
@@ -168,7 +180,7 @@ pub(crate) fn network_with_vault(
     // No certificate revoked yet (TEE-5 revokes one).
     let revoked_path = network.dir.join("revoked-client-certs");
     std::fs::write(&revoked_path, "").unwrap();
-    for id in 0..NODES {
+    for id in 0..nodes {
         let mut args = vault(id);
         args.extend([
             "--peers".to_string(),
