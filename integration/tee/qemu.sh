@@ -10,7 +10,8 @@
 #                                 the differing UKI sections, partitions and files
 #   qemu.sh pq-replace FAKE RUN   with /dev/kvm, as the host user: research (`pq`, qemu-pq.sh). Five
 #                                 VMs of FAKE, built with `pq` too: a lost keyholder of a
-#                                 leanXMSS key is replaced by a follower. Logs in RUN
+#                                 leanXMSS key is replaced by a follower. PQ_VOTERS=7: nine
+#                                 VMs, two keyholders of a 5-of-7 key. Logs in RUN
 #   qemu.sh test FAKE RELEASE DEBUG RUN NODES
 #                                 with /dev/kvm, as the host user: NODES VMs of FAKE (the release
 #                                 profile with a node built with `fake-gcp`, which takes the fake's

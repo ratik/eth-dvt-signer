@@ -21,6 +21,11 @@ TEE_GOTPM=0 integration/ethereum/scripts/env.sh tee-qemu   # no gotpm: no GitHub
 TEE_IMAGE_VERSION=2 integration/ethereum/scripts/env.sh tee-qemu   # images of version 2 (below)
 TEE_FEATURES=pq integration/ethereum/scripts/env.sh tee-qemu   # a research image with `pq` (never deployed);
                                                                # then 5 more VMs replace a lost keyholder
+                                                               # (lib/pq_replace.sh; on GCP: gcp.sh pq-replace;
+                                                               # on SNP: SNP_PQ_REPLACE=1 snp/cluster.sh)
+PQ_VOTERS=7 TEE_FEATURES=pq integration/ethereum/scripts/env.sh tee-qemu   # 9 VMs there: a 5-of-7 key,
+                                                               # two keyholders replaced (PQ_VOTERS=7
+                                                               # on GCP and on SNP too)
 ```
 
 `tee-qemu [NODES]` takes the number of sealed VMs (default 4).

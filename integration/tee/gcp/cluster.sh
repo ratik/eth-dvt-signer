@@ -202,7 +202,7 @@ config() {
 # authorization, and after three the vTPM locks the attestation key out for about 15 minutes
 # (TPM dictionary-attack lockout; observed on GCE, 2026-11-10), so the node cannot attest or unseal.
 restart_vm() {
-	gcloud compute instances stop "$1" --zone="$(zone_of "$1")" --format=none
+	gcloud compute instances stop "$1" --zone="$(zone_of "$1")" --format=none || return 1
 	# A stopped VM's console starts again with its next boot.
 	rm -f "$run/$1.from"
 	gcloud compute instances start "$1" --zone="$(zone_of "$1")" --format=none
@@ -344,7 +344,8 @@ boot_vaults() {
 
 # boot_sealed CHAIN-ARGS APPROVERS: boot 2. The sealed cluster: peers at their internal
 # addresses, the chain's flags (CHAIN-ARGS, one per line), the approver set APPROVERS, and node
-# I's extra flags in RUN/node-I-args if any. Every node unseals and answers over mTLS.
+# I's extra flags in RUN/node-I-args if any. Every node unseals and answers over mTLS. With
+# VOTERS, the first VOTERS nodes are the committee and the others follow it.
 boot_sealed() {
 	local chain=() extra=() i name
 	mapfile -t chain <"$1"
@@ -361,7 +362,8 @@ PY
 		extra=()
 		[ ! -s "$run/node-$i-args" ] || mapfile -t extra <"$run/node-$i-args"
 		mapfile -t vault < <(vault_args "$i")
-		config "$run/config-$i-sealed" "--id=$i" "--participants=$NODES" "--peers=$CONFIG_DIR/peers" \
+		config "$run/config-$i-sealed" "--id=$i" "--participants=${VOTERS:-$NODES}" \
+			${VOTERS:+"--followers=$((NODES - VOTERS))"} "--peers=$CONFIG_DIR/peers" \
 			--p2p-listen=0.0.0.0:3000 --https-listen=0.0.0.0:8443 "--client-ca=$CONFIG_DIR/client-ca" \
 			--no-http "--approvers=$CONFIG_DIR/approvers" ${ANCHOR:+"--anchor=$ANCHOR"} \
 			"${chain[@]}" "${extra[@]}" "${vault[@]}"

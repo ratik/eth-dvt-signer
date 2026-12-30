@@ -793,7 +793,13 @@ that agree on a wrong key pass, and it shows at the next replacement's check.
 
 **Not built:** a refresh of the PRF keys or a change of the key's shape; new mask keys for two
 holders without replacing one; an abort command or a deadline; a migration of stored state (a
-`pq` cluster is started anew); a run on TEE hardware.
+`pq` cluster is started anew). On TEE hardware it ran in both shapes, 3 of 4 with one lost,
+and 5 of 7 with two lost and replaced one after the other: on GCP Confidential VMs (TDX),
+and on SEV-SNP guests ([tee.md](tee.md#results)). With a key of 2^18 leaves and the
+validator's whole tree: both shapes on SEV-SNP, 3 of 4 on GCP; 5 of 7 on GCP had a trial's
+tree. E is the holder when it has built that tree: 73 minutes on 4 vCPUs of an SEV-SNP
+guest, of the 75 to 77 a replacement took; 63 minutes in all on a `c3-standard-4` VM. Every
+SEV-SNP guest was on one chip: two chips are not run.
 
 ### Procedure
 
@@ -803,7 +809,13 @@ holders without replacing one; an abort command or a deadline; a migration of st
    and the identities of the holders after the replacement. On a sealed node the file is one
    of the node's configuration ([tee.md](tee.md)), read at boot: the approval is a new
    configuration, and the node boots with it. In 3 of 4 with D lost, consensus makes no block
-   while a helper is down for that: one helper at a time, each back before the next.
+   while a helper is down for that: one helper at a time, each back before the next. A client
+   whose policy pins each node's configuration (`rtmr3`, `configuration`: the gateway's,
+   `mpc-admin`'s) refuses the helper after that boot. So, as for any change of a sealed
+   node's configuration ([tee.md](tee.md#revoking-a-client-certificate)): add the new
+   configuration's value (`mpc-admin config-rtmr3`) to those policies next to the old one
+   before the boot, and remove the old one after. The gateway reads its policy when it
+   starts: it is started again with each change.
 3. `mpc-admin draft pq-replace --request '{"ceremony_id": .., "old": .., "new": ..}'`. A node
    fills in the key's next attempt and every other holder as the helpers, and refuses what its
    state would refuse, with the reason. Name the helpers (`"helpers": [..]`) when a holder is
@@ -826,7 +838,7 @@ holders without replacing one; an abort command or a deadline; a migration of st
 | `pq::signing::tests` | a leaf before and after the change; a replaced node at each step of a session; the mask keys a helper made |
 | `tests/e2e/pq_replace.rs` (`--release --features test-hooks,pq`) | real processes: a follower takes the share and signs with one helper silent; what each helper's status says while it waits; restarts; D back; the tool's draft and an R3 after; the anchor not answering; helpers with a policy and a node that is not attested; sealed nodes with a policy and a sealed follower, which attests the attempt and takes the share; a state from a healthy node's copy; 5 of 7 with two lost |
 | `anchor::tests`, `tests/anchor_protocol.rs` | the anchor's object |
-| `integration/tee/qemu-pq.sh` (`TEE_FEATURES=pq env.sh tee-qemu`) | the closed image under QEMU, no test hook in the nodes: five sealed VMs, D powered down for good, each helper booted again with its operator's approval, the replacement by `mpc-admin`, E's attestation checked by every helper, E's VRF proof, and a signature while a helper is down, which only a quorum with E makes |
+| `integration/tee/lib/pq_replace.sh` (`TEE_FEATURES=pq env.sh tee-qemu`; `gcp.sh pq-replace`; `SNP_PQ_REPLACE=1 snp/cluster.sh`) | the closed image, no test hook in the nodes, under QEMU, on GCP Confidential VMs and on SEV-SNP guests: five sealed nodes, D powered down for good, each helper booted again with its operator's approval, the replacement by `mpc-admin`, E's attestation checked by every helper, E's VRF proof, and a signature while a helper is down, which only a quorum with E makes; with `PQ_VOTERS=7`, nine nodes: two keyholders of a 5-of-7 key replaced one after the other, the second with the first new node a helper |
 
 ## Performance
 

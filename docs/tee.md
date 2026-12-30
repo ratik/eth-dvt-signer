@@ -367,6 +367,16 @@ the E2E tests with a fake chip (TEE-7); the image's direct boot under QEMU witho
   (each guest's data disk, default 2G; about 1.3 GB of `cpk` per key of 2^18 leaves). `NODES` of 7
   runs seven guests (5 of 7). Two hosts: `SNP_REMOTE`, `SNP_REMOTE_NODES`,
   `SNP_LOCAL_IP`, `SNP_REMOTE_IP`.
+- **A lost leanXMSS keyholder replaced on SNP guests** (research, `pq`): `cluster.sh` with
+  `SNP_PQ_REPLACE=1` and `NODES` of 5 runs `snp/pq-replace.sh` after `mpc-admin attest`, instead
+  of the DKG and the refused launches: the scenario of `integration/tee/lib/pq_replace.sh`, four
+  voters and a follower, as under QEMU and on GCP ([Results](#results)). `SNP_ANCHOR` and `SNP_ANCHOR_KEY`
+  (required), `PQ_LOG_LEAVES` (default 5), `PQ_VRF_DEPTH` (default 10; 32 is the validator's
+  whole tree), `PQ_DEADLINE` (seconds the ceremony, and the new keyholder's tree, may take;
+  default 600), `SNP_DATA_SIZE`. A node's approval file is a file of its configuration: the
+  script gives a helper the new configuration and launches it again. `PQ_VOTERS=7` with
+  `NODES` of 9: a 5-of-7 key, and two keyholders replaced one after the other. With
+  `SNP_REMOTE` the guests would be on two hosts and two chips: not run.
 - **With two TDX VMs in one cluster** (`gcp.sh mixed`, research build with `pq`, run
   `mixed-20261217T170145Z`, 65 checks pass). Nodes 0 and 1 on GCP Confidential VMs (Intel TDX),
   nodes 2 and 3 as SEV-SNP guests of the same build on two Scaleway servers (EPYC 8124P and
@@ -569,6 +579,14 @@ The commands:
     checking the dealer's attestation, with a BLS attestation signed and timed each epoch
     meanwhile. `PQ_LOG_LEAVES` (default 18), `PQ_DEALER` (default node 2), `PQ_VRF_DEPTH` (a
     shallower VRF tree, for a trial), `PQ_DEADLINE` (seconds, default 18000).
+  - **`pq-replace IMAGE [MPC-ADMIN]`**: a lost keyholder of a leanXMSS key is replaced by a
+    follower, on five sealed nodes: the scenario of `integration/tee/lib/pq_replace.sh`, the
+    same as under QEMU (below). `PQ_LOG_LEAVES` (default 5), `PQ_VRF_DEPTH` (default 10: a
+    trial; 32 is the validator's tree, hours on four cores), `PQ_DEADLINE` (seconds, default
+    600). With `PQ_VOTERS=7`: two keyholders of a 5-of-7 key, on nine nodes. Nine VMs are 36
+    CPUs and nine addresses: a region's quota of addresses was 8 in the test project, so
+    `NODE_ZONES` puts some nodes in another region, and the project's quota of CPUs in all
+    regions must hold 36. Needs every node's key (`gcp.sh setup` makes nine).
   - **`pq-load IMAGE [MPC-ADMIN]`**: bursts of leanXMSS attestations by many validators.
     `PQ_LOAD_KEYS` (default 150), `PQ_LOAD_LEVELS` (default 25,50,100,150), `PQ_LOAD_REPEATS`
     (default 3), `PQ_LOAD_GLOAS=EPOCH` (each burst with a slot's other duties).
@@ -689,7 +707,132 @@ tee-qemu`, 17 minutes; the scenario is `integration/tee/qemu-pq.sh`, about 90 se
 - The follower gives a VRF proof of the validator, before and after a reboot. With node 2
   powered down the key signs: nodes 0, 1 and the follower are the only quorum left.
 - Not here: Google's real attestation and a real TDX guest (the fake stands for both), and the
-  anchor in a bucket.
+  anchor in a bucket. Those are the run below.
+- 5 of 7, the same day on the same build (`PQ_VOTERS=7`, nine VMs, 3 minutes): 104 of 104
+  checks. Seven voters make a 5-of-7 key; nodes 5 and 6 are powered down for good and
+  replaced one after the other, each replacement approved by its helpers' operators with a
+  boot. Node 7 takes node 5's share from nodes 0 to 4, which the request names, since node 6
+  is a holder still; the state then has one pair without mask keys, node 7's with node 6. The
+  key signs. Node 8 takes node 6's share from nodes 0 to 4 and node 7, and no pair is without
+  mask keys. With nodes 3 and 4 powered down the key signs: nodes 0, 1, 2, 7 and 8, the only
+  quorum left. The scenario of 3 of 4 passed again after this change, 45 of 45.
+
+**A lost keyholder of a leanXMSS key replaced, on GCP** (research; 2026-12-29, run
+`pq-replace-20261229T143426Z`, the image of the run above, `ems-pq-20261229t140018z`, measured
+and admitted that day; `gcp.sh pq-replace`, five `c3-standard-4` VMs with TDX in europe-west4-a,
+17 minutes with their creation and deletion):
+- 43 of 43 checks, the same scenario as under QEMU, with no test hook in the node. A key of
+  2^5 leaves and a VRF tree of 2^10 slots: a trial's, not the validator's whole tree.
+- Every node checks a dealer and a new keyholder against the admitted image's policy, with
+  Google's key set, which the node fetches. Nodes 0, 1 and 3 verified the dealer's attestation
+  of the manifest; nodes 0, 1 and 2 the follower's attestation of the attempt, each naming its
+  image, configuration and machine.
+- Each helper's approval was new instance metadata and a stop and start of its VM: it
+  unsealed again through Google's attestation, STS and KMS, and consensus went on at the third
+  voter's return.
+- The anchor is the test bucket: every helper bound the follower to the share there before it
+  sealed its part, and no node's console says that the anchor did not answer.
+- With node 2's VM stopped the key signed at leaf 2: nodes 0, 1 and the follower. The
+  follower's VM was stopped and started, unsealed, proved and signed again.
+- Every VM, disk and address of the run was deleted, and each key released to nobody.
+- Run again on 2026-12-30, after the scenario took its two shapes (run
+  `pq-replace-20261230T085839Z`, the same image uploaded again and admitted still): 43 of 43
+  checks, 16 minutes.
+- 5 of 7 with two lost keyholders (2026-12-30, run `pq-replace-20261230T093339Z`,
+  `PQ_VOTERS=7`, the same image; nine VMs, seven in europe-west4-a and nodes 5 and 6 in
+  us-central1-a; the project's quota of CPUs in all regions was raised from 32 to 40 for it):
+  98 of 98 checks, 38 minutes, with a trial's tree.
+  - The scenario of the SNP run of 5 of 7 below. Nodes 5 and 6 stopped for good; node 7
+    replaced node 5 with helpers 0 to 4, and one pair was left without mask keys, node 7's
+    with node 6; the key signed. Node 8 replaced node 6 with node 7 a helper too: no pair
+    left.
+  - A helper's second approval is a second line of the same file in its metadata, and
+    another stop and start of its VM: 11 such boots in the run. Each helper verified each new
+    keyholder's attestation with Google's key set and sealed its part once.
+  - With the VMs of nodes 3 and 4 stopped the key signed: nodes 0, 1, 2, 7 and 8. Nodes 7
+    and 8 were stopped and started, unsealed and proved; the key signed again.
+  - Every VM, disk and address was deleted, each key released to nobody, the image deleted.
+- 3 of 4 with a key of 2^18 leaves and the validator's whole VRF tree (2026-12-30, run
+  `pq-replace-20261230T102239Z`, `PQ_LOG_LEAVES=18 PQ_VRF_DEPTH=32 PQ_DEADLINE=18000`, the
+  same image; five `c3-standard-4` VMs, 4 vCPUs on 2 cores, in europe-west4-a): 43 of 43
+  checks, 3 hours 28 minutes.
+  - The ceremony 2 hours 8 minutes: the dealer's key and tree 66 minutes, the three
+    keyholders' trees at once about 62.
+  - Node 3's VM stopped for good. Each helper's approval boot unsealed with the whole key on
+    its disk. The replacement was applied 5 minutes after the stop; 14 s later the helpers
+    had verified the follower's attestation and sealed their parts. The follower was the
+    holder 63 minutes after the command: the time of its tree.
+  - With node 2's VM stopped the key signed: nodes 0, 1 and the follower. The follower's VM
+    was stopped and started, unsealed, proved from the tree it kept, and the key signed
+    again.
+  - The token of the test account was refreshed four times during the run. Every VM, disk
+    and address was deleted, each key released to nobody, the image deleted.
+- Not here: 5 of 7 with the whole tree on GCP (on SEV-SNP below), and SEV-SNP.
+
+**A lost keyholder of a leanXMSS key replaced, on SEV-SNP, with the validator's whole VRF tree**
+(research; 2026-12-29, runs `pq-replace-trial-20261229T162456Z` and
+`pq-replace-full-20261229T163140Z`, the image of the QEMU run above; `snp/cluster.sh` with
+`SNP_PQ_REPLACE=1`; five guests of 4 vCPUs and 4 GB on one rented server: Scaleway
+EM-I320E-NVME, EPYC 8224P (Siena, 24 cores), SEV firmware 1.58.4, reported TCB
+`0x1f1e00000000000c`; Ubuntu 26.04, Linux 7.0, QEMU 10.2; SNP was already on in the BIOS):
+- The trial, a key of 2^5 leaves and a VRF tree of 2^10 slots: 76 of 76 checks, 6 minutes.
+- The full run, a key of 2^18 leaves and a VRF tree of depth 32: 76 of 76 checks, 3 hours 50
+  minutes. 42 checks are the cluster's (each guest's launch measurement as the chip signed
+  it, the statements, `mpc-admin attest` and what it refuses), 34 are of the scenario of the
+  QEMU and GCP runs, with no test hook in the node.
+- Every node checks a dealer and a new keyholder against a policy with the image's launch
+  measurement and the chip, with the VCEK each node fetches from AMD's KDS. Nodes 0, 1 and 3
+  verified the dealer's attestation of the manifest; nodes 0, 1 and 2 the follower's
+  attestation of the attempt, each naming its image, configuration and machine. KDS throttled
+  two of the fetches; the node tried again and verified 10 seconds later.
+- The ceremony took 2 hours 30 minutes: the dealer made the key and its tree in 76 minutes;
+  the three keyholders had `cpk` (1.26 GB) within a minute and built their trees, all three at
+  once, in 73 minutes.
+- Node 3 was powered down for good. The three helpers were launched one after another with
+  their operators' approval in the configuration, and unsealed; the follower had `cpk` and
+  its share, sealed by every helper once, 2 minutes after node 3 went down. It then built its
+  tree in 73 minutes, and only then was the holder on every node, from the key's next leaf:
+  75 minutes for the replacement, 73 of them the tree.
+- With node 2 powered down the key signed at leaf 2: nodes 0, 1 and the follower. The
+  follower was powered down and launched again: it unsealed, gave a VRF proof within seconds
+  from the tree it kept, and the key signed at leaf 3.
+- The anchor was the test bucket. A guest's data disk held about 1.5 GB at the end. The server
+  was deleted after the run.
+- After the review's changes to the harness (2026-12-30; the same server rented again, the same
+  chip and image): the trial again, run `pq-replace-fix-20261230T180717Z`, 76 of 76 checks, 7
+  minutes. And the ordinary cluster of four guests with `PQ_VOTERS=7` left in the environment,
+  run `plain-voters7-20261230T180105Z`: 63 of 63 checks, 6 minutes, each guest with
+  `--participants=4`.
+- Not here: guests on two chips (one host). 5 of 7 is the run below.
+
+**Two lost keyholders of a 5-of-7 leanXMSS key replaced, on SEV-SNP, with the whole VRF tree**
+(research; 2026-12-29 and 30, runs `pq7-trial-20261229T225446Z` and
+`pq7-full-20261229T231117Z`; `snp/cluster.sh` with `SNP_PQ_REPLACE=1 PQ_VOTERS=7`; nine guests
+of 4 vCPUs and 4 GB on the server of the run above, rented again: the same chip, image and
+software):
+- The trial, a key of 2^5 leaves and a VRF tree of 2^10 slots: 155 of 155 checks at the first
+  run, 15 minutes.
+- The full run, a key of 2^18 leaves and a VRF tree of depth 32: 155 of 155 checks, 5 hours 34
+  minutes. 70 checks are the cluster's, 85 the scenario's, the same 85 as under QEMU.
+- The ceremony took 2 hours 52 minutes: the dealer made the key and its tree in 91 minutes;
+  the six keyholders had `cpk` in a minute or two and built their trees, all six at once, in
+  77 to 79 minutes.
+- Nodes 5 and 6 were powered down for good. Node 7 took node 5's share from nodes 0 to 4: it
+  had `cpk` and the share 3 minutes after the power-down, built its tree in 73 minutes, and
+  was the holder on every node 76 minutes after the power-down. The state then had one pair
+  without mask keys, node 7's with node 6, and the key signed.
+- Node 8 took node 6's share from nodes 0 to 4 and node 7, which booted with its operator's
+  approval, verified node 8's attestation and sealed its part like the others. 77 minutes
+  from the first replacement's end, 73 of them the tree; no pair was without mask keys after.
+- With nodes 3 and 4 powered down the key signed: nodes 0, 1, 2, 7 and 8. Both came back;
+  nodes 7 and 8 were powered down and launched again, each proved from the tree it kept, and
+  the key signed again.
+- AMD's KDS throttled the VCEK fetches of nine guests behind one address: 31 times in the
+  run, up to 4 in a row for one node (40 seconds). Each node tried again and verified.
+- A guest's data disk held about 1.8 GB at the end. The server was deleted after the run.
+- Not here: guests on two chips. Two servers were asked for and one was in stock; the second
+  did not come in the hours of the run. `cluster.sh` takes the scenario with `SNP_REMOTE`,
+  and that was not run.
 
 ## Tests
 

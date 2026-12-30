@@ -313,10 +313,12 @@ tee_qemu() {
 	local vms=(docker run --rm -u "$(id -u):$(id -g)" --network none --device /dev/kvm
 		--group-add "$(stat -c %g /dev/kvm)" -v /etc/passwd:/etc/passwd:ro
 		-v /etc/group:/etc/group:ro -e HOME=/it/out -e HOSTBIN=/it/out/host-bin
+		-e PQ_VOTERS="${PQ_VOTERS:-4}"
 		-v "$run:/it/out" -v "$repo:/it/src:ro" "$tools" bash /it/src/integration/tee/qemu.sh)
 	"${vms[@]}" test /it/out/release-fake /it/out/release-a /it/out/debug /it/out "$nodes" ||
 		status=1
-	# With `pq`: a lost keyholder of a leanXMSS key is replaced, on five VMs of their own.
+	# With `pq`: a lost keyholder of a leanXMSS key is replaced, on five VMs of their own
+	# (PQ_VOTERS=7: two of a 5-of-7 key, on nine).
 	if [[ ",${TEE_FEATURES:-}," == *,pq,* ]]; then
 		"${vms[@]}" pq-replace /it/out/release-fake /it/out/pq-replace || status=1
 	fi

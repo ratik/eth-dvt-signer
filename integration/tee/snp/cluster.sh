@@ -28,6 +28,9 @@
 #
 # SNP_PQ_LOAD (research, `pq`): the leanXMSS load of pq-load.sh after `mpc-admin attest`, instead
 # of the DKG, the reboot and the refused launches.
+# SNP_PQ_REPLACE (research, `pq`): a lost keyholder of a leanXMSS key is replaced by a follower
+# (pq-replace.sh), on five guests, instead of the same checks; with PQ_VOTERS=7 two keyholders
+# of a 5-of-7 key, on nine.
 # SNP_DATA_SIZE: each guest's data disk, a sparse file (default 2G; a leanXMSS key of 2^18 leaves
 # keeps about 1.3 GB of `cpk` on every node).
 set -euo pipefail
@@ -110,6 +113,7 @@ measurement="$(sed -n 's/^snp.measurement //p' "$build/measurements")"
 [ -n "$measurement" ] || die "no snp.measurement in $build/measurements"
 # shellcheck source=pq-load.sh
 [ -z "${SNP_PQ_LOAD:-}" ] || source "$here/pq-load.sh"
+[ -z "${SNP_PQ_REPLACE:-}" ] || source "$here/pq-replace.sh"
 
 check() {
 	local name="$1"
@@ -163,6 +167,9 @@ start() {
 		echo \$! >$(q "$dir/launch.pid")"
 }
 running() { on "$1" "kill -0 \$(cat $(q "$run/vm$1/launch.pid")) 2>/dev/null"; }
+# stopped INDEX: the guest's QEMU has exited, as its host says. Not `! running`, which is also
+# true when the other host does not answer.
+stopped() { on "$1" "! kill -0 \$(cat $(q "$run/vm$1/launch.pid")) 2>/dev/null"; }
 serial_boot() { on "$1" "tail -n +\$((\$(cat $(q "$run/vm$1/boot.line")) + 1)) $(q "$run/vm$1/serial.log")"; }
 monitor() { on "$1" "python3 $(q "$lib/vm.py") monitor $(q "$run/vm$1/monitor.sock") $2 >/dev/null 2>&1" || true; }
 wait_serial() {
@@ -474,8 +481,16 @@ for ((i = 0; i < cluster; i++)); do
 	cp "$op/ca.pem" "$run/vm$i/config-sealed/client-ca"
 	cp "$run/approvers/approvers.json" "$run/vm$i/config-sealed/approvers"
 	pq_args=()
-	[ -z "${SNP_PQ_LOAD:-}" ] || read -r -a pq_args <<<"$(pq_sealed "$run/vm$i/config-sealed")"
-	config "$i" sealed "--id=$i" "--participants=$cluster" "--peers=$CONFIG/peers" \
+	[ -z "${SNP_PQ_LOAD:-}${SNP_PQ_REPLACE:-}" ] ||
+		read -r -a pq_args <<<"$(pq_sealed "$run/vm$i/config-sealed")"
+	# With SNP_PQ_REPLACE, and only then, the first PQ_VOTERS guests are the committee and the
+	# others follow it.
+	voters="$cluster"
+	if [ -n "${SNP_PQ_REPLACE:-}" ]; then
+		voters="$PQ_VOTERS"
+		pq_args+=("--followers=$((cluster - PQ_VOTERS))")
+	fi
+	config "$i" sealed "--id=$i" "--participants=$voters" "--peers=$CONFIG/peers" \
 		--p2p-listen=0.0.0.0:3000 --https-listen=0.0.0.0:8443 "--client-ca=$CONFIG/client-ca" \
 		--no-http "--approvers=$CONFIG/approvers" --vault=sev-snp "${CHAIN_ARGS[@]}" "${pq_args[@]}"
 	start "$i"
@@ -518,9 +533,10 @@ c = json.load(open('$run/admin/committee.json'))
 text = json.dumps(c)
 sys.exit(0 if text.count('vcek') >= $cluster else 1)"
 
-# SNP_PQ_LOAD: the leanXMSS load (pq-load.sh) instead of the checks below.
-if [ -n "${SNP_PQ_LOAD:-}" ]; then
-	pq_load
+# SNP_PQ_LOAD: the leanXMSS load (pq-load.sh) instead of the checks below. SNP_PQ_REPLACE: the
+# replacement of a lost keyholder (pq-replace.sh).
+if [ -n "${SNP_PQ_LOAD:-}${SNP_PQ_REPLACE:-}" ]; then
+	if [ -n "${SNP_PQ_REPLACE:-}" ]; then pq_scenario; else pq_load; fi
 	log "powering every guest down"
 	for ((i = 0; i < cluster; i++)); do stop "$i" || true; done
 	log "$(grep -c '^pass' "$run/summary") passed, $(grep -c '^FAIL' "$run/summary" || true) failed: $run/summary"
