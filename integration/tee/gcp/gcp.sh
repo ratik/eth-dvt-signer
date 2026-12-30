@@ -51,8 +51,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$here/gcp.env"
 PY=/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin/python3
 NODES=4
-# A KMS key per node: a cluster's four, and the follower of `pq-replace`.
-KEYS=5
+# A KMS key per node: a cluster's four, and the others of `pq-replace` (nine nodes with
+# PQ_VOTERS=7).
+KEYS=9
 KEYS_LOCATION="$REGION"
 PROVIDER_PATH="projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/$POOL/providers/$PROVIDER"
 TOKEN_SOCKET=/run/eth-mpc-signer/token.sock

@@ -6,10 +6,13 @@
 # fetched by the node), and the anchor in the test bucket, where a helper binds the new
 # keyholder to the share. The key's VRF tree has 2^PQ_VRF_DEPTH slots (default 10: a trial; the
 # validator's whole tree, 32, takes hours on four cores and needs a PQ_DEADLINE to match).
+# With PQ_VOTERS=7: nine VMs, a 5-of-7 key and two keyholders replaced; the test project's
+# quota of a region (8 addresses) does not hold nine, so NODE_ZONES puts some in another, and
+# its quota of CPUs in all regions must hold 36.
 # Sourced by gcp.sh after cluster.sh. Everything it creates is deleted on any exit.
 #
 # Needs: IMAGE admitted, its signer built with `pq`; MPC-ADMIN (default /it/gcp/bin/mpc-admin)
-# built with `pq` too, of a version that drafts `pq-replace`; the fifth node's key (`gcp.sh setup`).
+# built with `pq` too, of a version that drafts `pq-replace`; every node's key (`gcp.sh setup`).
 
 # shellcheck source=../lib/pq_replace.sh
 source "$here/../lib/pq_replace.sh"
@@ -57,7 +60,7 @@ pq_replace() {
 	# A leanXMSS key needs the anchor (docs/anchor.md): the test bucket, made if missing.
 	[ -s "$ANCHOR_FILE" ] || anchor_up
 	ANCHOR="$(cat "$ANCHOR_FILE")/${run##*/}"
-	log "run $run: image $image, $VOTERS voters and a follower, a leanXMSS key of 2^$PQ_LOG_LEAVES leaves and 2^$PQ_VRF_DEPTH slots, anchor $ANCHOR"
+	log "run $run: image $image, $VOTERS voters and ${#PQ_NEW[@]} following, a leanXMSS key of 2^$PQ_LOG_LEAVES leaves and 2^$PQ_VRF_DEPTH slots, anchor $ANCHOR"
 
 	operator_certificates
 	approver_set

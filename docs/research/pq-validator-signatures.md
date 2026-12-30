@@ -753,8 +753,9 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
     one server, with a key of 2^18 leaves and the validator's whole VRF tree: the ceremony 2
     hours 30 minutes, the replacement 75 minutes. That night 5 of 7 on nine guests of one
     server, the same key size and tree: two lost keyholders replaced one after the other, the
-    second with the first new node a helper. Not done: guests on two chips (a second server
-    was not in stock).
+    second with the first new node a helper. On 2026-12-30 5 of 7 on nine GCP Confidential
+    VMs too, with a trial's tree. Not done: guests on two chips (a second server was not in
+    stock).
 
 ### 5.1 The dealer ceremony, in steps
 

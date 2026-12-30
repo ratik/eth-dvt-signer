@@ -583,7 +583,10 @@ The commands:
     follower, on five sealed nodes: the scenario of `integration/tee/lib/pq_replace.sh`, the
     same as under QEMU (below). `PQ_LOG_LEAVES` (default 5), `PQ_VRF_DEPTH` (default 10: a
     trial; 32 is the validator's tree, hours on four cores), `PQ_DEADLINE` (seconds, default
-    600). Needs the fifth node's key (`gcp.sh setup`).
+    600). With `PQ_VOTERS=7`: two keyholders of a 5-of-7 key, on nine nodes. Nine VMs are 36
+    CPUs and nine addresses: a region's quota of addresses was 8 in the test project, so
+    `NODE_ZONES` puts some nodes in another region, and the project's quota of CPUs in all
+    regions must hold 36. Needs every node's key (`gcp.sh setup` makes nine).
   - **`pq-load IMAGE [MPC-ADMIN]`**: bursts of leanXMSS attestations by many validators.
     `PQ_LOAD_KEYS` (default 150), `PQ_LOAD_LEVELS` (default 25,50,100,150), `PQ_LOAD_REPEATS`
     (default 3), `PQ_LOAD_GLOAS=EPOCH` (each burst with a slot's other duties).
@@ -734,7 +737,21 @@ and admitted that day; `gcp.sh pq-replace`, five `c3-standard-4` VMs with TDX in
 - Every VM, disk and address of the run was deleted, and each key released to nobody.
 - Run again on 2026-12-30, after the scenario took its two shapes (run
   `pq-replace-20261230T085839Z`, the same image uploaded again and admitted still): 43 of 43
-  checks, 16 minutes. 5 of 7 is not run on GCP.
+  checks, 16 minutes.
+- 5 of 7 with two lost keyholders (2026-12-30, run `pq-replace-20261230T093339Z`,
+  `PQ_VOTERS=7`, the same image; nine VMs, seven in europe-west4-a and nodes 5 and 6 in
+  us-central1-a; the project's quota of CPUs in all regions was raised from 32 to 40 for it):
+  98 of 98 checks, 38 minutes, with a trial's tree.
+  - The scenario of the SNP run of 5 of 7 below. Nodes 5 and 6 stopped for good; node 7
+    replaced node 5 with helpers 0 to 4, and one pair was left without mask keys, node 7's
+    with node 6; the key signed. Node 8 replaced node 6 with node 7 a helper too: no pair
+    left.
+  - A helper's second approval is a second line of the same file in its metadata, and
+    another stop and start of its VM: 11 such boots in the run. Each helper verified each new
+    keyholder's attestation with Google's key set and sealed its part once.
+  - With the VMs of nodes 3 and 4 stopped the key signed: nodes 0, 1, 2, 7 and 8. Nodes 7
+    and 8 were stopped and started, unsealed and proved; the key signed again.
+  - Every VM, disk and address was deleted, each key released to nobody, the image deleted.
 - Not here: the validator's whole VRF tree, a key of 2^18 leaves, and SEV-SNP. Those are the
   run below.
 
