@@ -794,11 +794,12 @@ that agree on a wrong key pass, and it shows at the next replacement's check.
 **Not built:** a refresh of the PRF keys or a change of the key's shape; new mask keys for two
 holders without replacing one; an abort command or a deadline; a migration of stored state (a
 `pq` cluster is started anew). On TEE hardware it ran in both shapes, 3 of 4 with one lost,
-and 5 of 7 with two lost and replaced one after the other: on GCP Confidential VMs (TDX)
-with a trial's VRF tree, and on SEV-SNP guests with a key of 2^18 leaves and the validator's
-whole tree ([tee.md](tee.md#results)). E is the holder when it has built that tree: 73
-minutes on 4 vCPUs, of the 75 to 77 a replacement took. Every SEV-SNP guest was on one
-chip: two chips are not run.
+and 5 of 7 with two lost and replaced one after the other: on GCP Confidential VMs (TDX),
+and on SEV-SNP guests ([tee.md](tee.md#results)). With a key of 2^18 leaves and the
+validator's whole tree: both shapes on SEV-SNP, 3 of 4 on GCP; 5 of 7 on GCP had a trial's
+tree. E is the holder when it has built that tree: 73 minutes on 4 vCPUs of an SEV-SNP
+guest, of the 75 to 77 a replacement took; 63 minutes in all on a `c3-standard-4` VM. Every
+SEV-SNP guest was on one chip: two chips are not run.
 
 ### Procedure
 

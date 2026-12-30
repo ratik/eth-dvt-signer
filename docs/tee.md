@@ -752,8 +752,22 @@ and admitted that day; `gcp.sh pq-replace`, five `c3-standard-4` VMs with TDX in
   - With the VMs of nodes 3 and 4 stopped the key signed: nodes 0, 1, 2, 7 and 8. Nodes 7
     and 8 were stopped and started, unsealed and proved; the key signed again.
   - Every VM, disk and address was deleted, each key released to nobody, the image deleted.
-- Not here: the validator's whole VRF tree, a key of 2^18 leaves, and SEV-SNP. Those are the
-  run below.
+- 3 of 4 with a key of 2^18 leaves and the validator's whole VRF tree (2026-12-30, run
+  `pq-replace-20261230T102239Z`, `PQ_LOG_LEAVES=18 PQ_VRF_DEPTH=32 PQ_DEADLINE=18000`, the
+  same image; five `c3-standard-4` VMs, 4 vCPUs on 2 cores, in europe-west4-a): 43 of 43
+  checks, 3 hours 28 minutes.
+  - The ceremony 2 hours 8 minutes: the dealer's key and tree 66 minutes, the three
+    keyholders' trees at once about 62.
+  - Node 3's VM stopped for good. Each helper's approval boot unsealed with the whole key on
+    its disk. The replacement was applied 5 minutes after the stop; 14 s later the helpers
+    had verified the follower's attestation and sealed their parts. The follower was the
+    holder 63 minutes after the command: the time of its tree.
+  - With node 2's VM stopped the key signed: nodes 0, 1 and the follower. The follower's VM
+    was stopped and started, unsealed, proved from the tree it kept, and the key signed
+    again.
+  - The token of the test account was refreshed four times during the run. Every VM, disk
+    and address was deleted, each key released to nobody, the image deleted.
+- Not here: 5 of 7 with the whole tree on GCP (on SEV-SNP below), and SEV-SNP.
 
 **A lost keyholder of a leanXMSS key replaced, on SEV-SNP, with the validator's whole VRF tree**
 (research; 2026-12-29, runs `pq-replace-trial-20261229T162456Z` and
@@ -784,6 +798,11 @@ EM-I320E-NVME, EPYC 8224P (Siena, 24 cores), SEV firmware 1.58.4, reported TCB
   from the tree it kept, and the key signed at leaf 3.
 - The anchor was the test bucket. A guest's data disk held about 1.5 GB at the end. The server
   was deleted after the run.
+- After the review's changes to the harness (2026-12-30; the same server rented again, the same
+  chip and image): the trial again, run `pq-replace-fix-20261230T180717Z`, 76 of 76 checks, 7
+  minutes. And the ordinary cluster of four guests with `PQ_VOTERS=7` left in the environment,
+  run `plain-voters7-20261230T180105Z`: 63 of 63 checks, 6 minutes, each guest with
+  `--participants=4`.
 - Not here: guests on two chips (one host). 5 of 7 is the run below.
 
 **Two lost keyholders of a 5-of-7 leanXMSS key replaced, on SEV-SNP, with the whole VRF tree**
