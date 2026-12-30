@@ -732,6 +732,9 @@ and admitted that day; `gcp.sh pq-replace`, five `c3-standard-4` VMs with TDX in
 - With node 2's VM stopped the key signed at leaf 2: nodes 0, 1 and the follower. The
   follower's VM was stopped and started, unsealed, proved and signed again.
 - Every VM, disk and address of the run was deleted, and each key released to nobody.
+- Run again on 2026-12-30, after the scenario took its two shapes (run
+  `pq-replace-20261230T085839Z`, the same image uploaded again and admitted still): 43 of 43
+  checks, 16 minutes. 5 of 7 is not run on GCP.
 - Not here: the validator's whole VRF tree, a key of 2^18 leaves, and SEV-SNP. Those are the
   run below.
 
