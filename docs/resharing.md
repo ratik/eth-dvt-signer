@@ -808,7 +808,13 @@ chip: two chips are not run.
    and the identities of the holders after the replacement. On a sealed node the file is one
    of the node's configuration ([tee.md](tee.md)), read at boot: the approval is a new
    configuration, and the node boots with it. In 3 of 4 with D lost, consensus makes no block
-   while a helper is down for that: one helper at a time, each back before the next.
+   while a helper is down for that: one helper at a time, each back before the next. A client
+   whose policy pins each node's configuration (`rtmr3`, `configuration`: the gateway's,
+   `mpc-admin`'s) refuses the helper after that boot. So, as for any change of a sealed
+   node's configuration ([tee.md](tee.md#revoking-a-client-certificate)): add the new
+   configuration's value (`mpc-admin config-rtmr3`) to those policies next to the old one
+   before the boot, and remove the old one after. The gateway reads its policy when it
+   starts: it is started again with each change.
 3. `mpc-admin draft pq-replace --request '{"ceremony_id": .., "old": .., "new": ..}'`. A node
    fills in the key's next attempt and every other holder as the helpers, and refuses what its
    state would refuse, with the reason. Name the helpers (`"helpers": [..]`) when a holder is

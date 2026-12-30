@@ -10,8 +10,9 @@ PQ_ADMIN="$HOSTBIN/mpc-admin"
 PQ_PY=python3
 
 pq_url() { echo "https://127.0.0.1:$(api_port "$1")"; }
-# Every boot's lines: a node says a thing of the scenario in one boot only.
-pq_console() { grep -acF "$2" "$run/vm$1/serial.log" || true; }
+# The lines of the VM's current boot: a helper boots again for each approval, so what it says of
+# an earlier replacement does not count for the next.
+pq_console() { serial_boot "$1" | grep -acF -- "$2" || true; }
 pq_down() { vm_stop "$1"; }
 pq_up() {
 	vm_start "$1"

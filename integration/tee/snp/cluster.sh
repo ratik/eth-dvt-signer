@@ -167,6 +167,9 @@ start() {
 		echo \$! >$(q "$dir/launch.pid")"
 }
 running() { on "$1" "kill -0 \$(cat $(q "$run/vm$1/launch.pid")) 2>/dev/null"; }
+# stopped INDEX: the guest's QEMU has exited, as its host says. Not `! running`, which is also
+# true when the other host does not answer.
+stopped() { on "$1" "! kill -0 \$(cat $(q "$run/vm$1/launch.pid")) 2>/dev/null"; }
 serial_boot() { on "$1" "tail -n +\$((\$(cat $(q "$run/vm$1/boot.line")) + 1)) $(q "$run/vm$1/serial.log")"; }
 monitor() { on "$1" "python3 $(q "$lib/vm.py") monitor $(q "$run/vm$1/monitor.sock") $2 >/dev/null 2>&1" || true; }
 wait_serial() {
@@ -480,9 +483,14 @@ for ((i = 0; i < cluster; i++)); do
 	pq_args=()
 	[ -z "${SNP_PQ_LOAD:-}${SNP_PQ_REPLACE:-}" ] ||
 		read -r -a pq_args <<<"$(pq_sealed "$run/vm$i/config-sealed")"
-	# With SNP_PQ_REPLACE the guests after the first PQ_VOTERS follow the committee.
-	[ -z "${SNP_PQ_REPLACE:-}" ] || pq_args+=("--followers=$((cluster - PQ_VOTERS))")
-	config "$i" sealed "--id=$i" "--participants=${PQ_VOTERS:-$cluster}" "--peers=$CONFIG/peers" \
+	# With SNP_PQ_REPLACE, and only then, the first PQ_VOTERS guests are the committee and the
+	# others follow it.
+	voters="$cluster"
+	if [ -n "${SNP_PQ_REPLACE:-}" ]; then
+		voters="$PQ_VOTERS"
+		pq_args+=("--followers=$((cluster - PQ_VOTERS))")
+	fi
+	config "$i" sealed "--id=$i" "--participants=$voters" "--peers=$CONFIG/peers" \
 		--p2p-listen=0.0.0.0:3000 --https-listen=0.0.0.0:8443 "--client-ca=$CONFIG/client-ca" \
 		--no-http "--approvers=$CONFIG/approvers" --vault=sev-snp "${CHAIN_ARGS[@]}" "${pq_args[@]}"
 	start "$i"

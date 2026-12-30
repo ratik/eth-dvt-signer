@@ -202,7 +202,7 @@ config() {
 # authorization, and after three the vTPM locks the attestation key out for about 15 minutes
 # (TPM dictionary-attack lockout; observed on GCE, 2026-11-10), so the node cannot attest or unseal.
 restart_vm() {
-	gcloud compute instances stop "$1" --zone="$(zone_of "$1")" --format=none
+	gcloud compute instances stop "$1" --zone="$(zone_of "$1")" --format=none || return 1
 	# A stopped VM's console starts again with its next boot.
 	rm -f "$run/$1.from"
 	gcloud compute instances start "$1" --zone="$(zone_of "$1")" --format=none

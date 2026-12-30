@@ -46,7 +46,15 @@ PY
 pq_url() { echo "https://$(host_ip "$1"):$(api_port "$1")"; }
 # The lines of the guest's current boot.
 pq_console() { serial_boot "$1" | grep -acF -- "$2" || true; }
-pq_down() { stop "$1" || true; }
+# Down is QEMU's exit, asked of its host: `stop` also fails after it quit a guest that would not
+# power down, so its own result does not say.
+pq_down() {
+	stop "$1" || true
+	stopped "$1" || {
+		log "guest $1 is not down"
+		return 1
+	}
+}
 # The guest launched again with its current configuration: the vault opens, and the node reports
 # that configuration.
 pq_up() {
@@ -60,7 +68,7 @@ pq_up() {
 # files and arguments with LINE in the approval file, and the guest is launched with it.
 pq_approve() {
 	local dir="$run/vm$1" args=()
-	stop "$1" || true
+	pq_down "$1" || return 1
 	rm -rf "$dir/config-approved"
 	cp -r "$dir/config-sealed" "$dir/config-approved"
 	printf '%s\n' "$2" >>"$dir/config-approved/approved-reshares"

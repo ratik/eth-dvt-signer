@@ -29,14 +29,14 @@ pq_up() {
 	gcloud compute instances start "$name" --zone="$(zone_of "$name")" --format=none
 	ready "$1" 900
 }
-# The approval is a file of the node's configuration: new metadata, and the VM boots with it.
+# The approval is a file of the node's configuration: new metadata, and the VM boots with it. A
+# step that fails fails the approval (`check` runs it with errexit off): a VM that boots with
+# its old metadata answers too.
 pq_approve() {
 	local name
 	name="$(instance "$1")"
 	printf '%s\n' "$2" >>"$run/config-$1-sealed/approved-reshares"
-	vm_config "$name" "$run/config-$1-sealed"
-	restart_vm "$name"
-	ready "$1" 900
+	vm_config "$name" "$run/config-$1-sealed" && restart_vm "$name" && ready "$1" 900
 }
 
 pq_replace() {
