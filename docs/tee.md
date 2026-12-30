@@ -669,6 +669,28 @@ The commands:
   image, reproducibly, and that its nodes run sealed. The leanXMSS commands on sealed nodes are
   `gcp.sh pq` and `snp/pq-load.sh`, on hardware.
 
+**A lost keyholder of a leanXMSS key replaced, under QEMU** (research; 2026-12-29, run
+`20261229T140018Z`, the tree of `9a7bd66`; `TEE_FEATURES=pq integration/ethereum/scripts/env.sh
+tee-qemu`, 17 minutes; the scenario is `integration/tee/qemu-pq.sh`, about 90 seconds of them):
+- 126 of 126 checks: the 81 of the run above, with the two release builds equal again, and 45
+  of the replacement.
+- Five more VMs of the image, sealed against the fake of Google's services, with no test hook
+  in the node: four voters, which make a 3-of-4 leanXMSS key by a dealer ceremony, and a
+  follower. Every node has the image's policy for a dealer and for a new keyholder, an anchor
+  (a directory of its data disk) and its operator's approval file.
+- Node 3 is powered down for good. The operators of nodes 0 to 2 approve the key's new
+  holders: the approval file is a file of the configuration, so each node boots with a new
+  configuration and unseals. Two voters are down meanwhile, and consensus goes on when the
+  node is back.
+- The approvers replace node 3 by the follower with `mpc-admin draft pq-replace`, `sign` and
+  `submit`. The follower attests the attempt; each helper's console says that the attestation
+  verifies, and that it sealed its part once; every node has the follower as the holder, from
+  the key's next leaf.
+- The follower gives a VRF proof of the validator, before and after a reboot. With node 2
+  powered down the key signs: nodes 0, 1 and the follower are the only quorum left.
+- Not here: Google's real attestation and a real TDX guest (the fake stands for both), and the
+  anchor in a bucket.
+
 ## Tests
 
 - **Unit tests:**

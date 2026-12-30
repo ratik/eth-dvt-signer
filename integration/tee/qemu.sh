@@ -8,6 +8,9 @@
 #                                 the node binary BINARY and its measurements in OUT/measurements
 #   qemu.sh compare A B           as root: two builds of one profile; exit 1 if they differ, with
 #                                 the differing UKI sections, partitions and files
+#   qemu.sh pq-replace FAKE RUN   with /dev/kvm, as the host user: research (`pq`, qemu-pq.sh). Five
+#                                 VMs of FAKE, built with `pq` too: a lost keyholder of a
+#                                 leanXMSS key is replaced by a follower. Logs in RUN
 #   qemu.sh test FAKE RELEASE DEBUG RUN NODES
 #                                 with /dev/kvm, as the host user: NODES VMs of FAKE (the release
 #                                 profile with a node built with `fake-gcp`, which takes the fake's
@@ -655,10 +658,11 @@ admin() {
 	)" --tls-cert "$run/operator/client.pem" --tls-key "$run/operator/client-key.pem" "$@"
 }
 
-test_vms() {
-	local fake="$1" release="$2" debug="$3" i
-	run="$4"
-	cluster="$5"
+# prepare: what a run of `cluster` sealed VMs in `run` needs outside them: the harness's SSH key,
+# the operator's CA and its client certificate, three approvers, and the fake of Google's
+# services.
+prepare() {
+	local i
 	failed=0
 	: "${HOSTBIN:?the test-hooks build of tee-fake-gcp and mpc-admin}"
 	mkdir -p "$run/ssh" "$run/operator" "$run/statements" "$run/approvers" "$run/admin"
@@ -694,6 +698,14 @@ test_vms() {
 	trap "kill $gcp 2>/dev/null || true" EXIT
 	for _ in $(seq 1 30); do [ -f "$run/gcp/node-$((cluster - 1)).args" ] && break; sleep 1; done
 	[ -f "$run/gcp/node-$((cluster - 1)).args" ] || die "tee-fake-gcp did not start: $run/gcp.log"
+}
+
+test_vms() {
+	local fake="$1" release="$2" debug="$3" i
+	run="$4"
+	cluster="$5"
+	prepare
+	local op="$run/operator"
 
 	# Boot 1: each release VM makes its sealed vault (`identity`) and prints its statement. It
 	# boots FAKE: the release profile, with a node that takes the fake's endpoints (`fake-gcp`).
@@ -970,6 +982,11 @@ build) build "$2" "$3" ;;
 compare) compare "$2" "$3" ;;
 test)
 	test_vms "$2" "$3" "$4" "$5" "${6:-4}"
+	;;
+pq-replace)
+	# shellcheck source=qemu-pq.sh
+	source "$here/qemu-pq.sh"
+	pq_replace "$2" "$3"
 	;;
 *)
 	sed -n '2,/^set -euo/p' "$0" | sed '$d' >&2

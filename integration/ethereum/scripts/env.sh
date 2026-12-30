@@ -182,7 +182,8 @@ tee_qemu() {
 	# no network beyond QEMU's user-mode one. TEE_REPRO=0 skips the second build;
 	# TEE_IMAGE_VERSION=V builds the images of version V (integration/tee/README.md).
 	# TEE_FEATURES=F adds the cargo features F to every signer and host tool built here: only
-	# for a research image (`pq`), never for one that is deployed.
+	# for a research image (`pq`), never for one that is deployed. With `pq` five more VMs then
+	# replace a lost keyholder of a leanXMSS key (integration/tee/qemu-pq.sh), in <run>/pq-replace.
 	local features="${TEE_FEATURES:+,$TEE_FEATURES}"
 	local nodes="${1:-4}" tools name run status=0
 	# shellcheck source=../../tee/versions.env
@@ -309,13 +310,16 @@ tee_qemu() {
 			/it/out/release-b | tee "$run/reproducibility" || status=1
 	fi
 	# The host's user database read-only: ssh (the debug VM's control check) needs the user.
-	docker run --rm -u "$(id -u):$(id -g)" --network none --device /dev/kvm \
-		--group-add "$(stat -c %g /dev/kvm)" -v /etc/passwd:/etc/passwd:ro \
-		-v /etc/group:/etc/group:ro -e HOME=/it/out -e HOSTBIN=/it/out/host-bin \
-		-v "$run:/it/out" -v "$repo:/it/src:ro" "$tools" \
-		bash /it/src/integration/tee/qemu.sh test /it/out/release-fake /it/out/release-a \
-		/it/out/debug /it/out \
-		"$nodes" || status=1
+	local vms=(docker run --rm -u "$(id -u):$(id -g)" --network none --device /dev/kvm
+		--group-add "$(stat -c %g /dev/kvm)" -v /etc/passwd:/etc/passwd:ro
+		-v /etc/group:/etc/group:ro -e HOME=/it/out -e HOSTBIN=/it/out/host-bin
+		-v "$run:/it/out" -v "$repo:/it/src:ro" "$tools" bash /it/src/integration/tee/qemu.sh)
+	"${vms[@]}" test /it/out/release-fake /it/out/release-a /it/out/debug /it/out "$nodes" ||
+		status=1
+	# With `pq`: a lost keyholder of a leanXMSS key is replaced, on five VMs of their own.
+	if [[ ",${TEE_FEATURES:-}," == *,pq,* ]]; then
+		"${vms[@]}" pq-replace /it/out/release-fake /it/out/pq-replace || status=1
+	fi
 	{
 		for build in release-a debug; do
 			sed -n -E "s/^(image\.version|binary\.sha256|tee-token\.sha256|gotpm\.sha256|uki\.sha384|uki\.authenticode-sha384|grub\.authenticode-sha384|kernel\.authenticode-sha384|roothash|gpt-event\.sha384|gce\.rtmr1|gce\.rtmr2|snp\.measurement|snp\.vcpus|disk\.tar\.gz\.sha256) /${build%-a} \1 /p" \
