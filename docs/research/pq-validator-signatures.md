@@ -697,8 +697,9 @@ no leaf (gl_7).
   processes; that no leaf is opened twice across the change is checked in a model
   ([formal.md](../formal.md#leanxmss-leaves-research-pq)). Not built: a refresh, a change of n
   or t. On TEE hardware on 2026-12-29: GCP Confidential VMs (TDX) with a trial's VRF tree, and
-  SEV-SNP guests with a key of 2^18 leaves and the whole tree, where the replacement took 75
-  minutes, 73 of them the new node's tree ([tee.md](../tee.md#results)).
+  SEV-SNP guests with a key of 2^18 leaves and the whole tree, 3 of 4 with one lost and 5 of 7
+  with two lost: a replacement took 75 to 77 minutes, 73 of them the new node's tree
+  ([tee.md](../tee.md#results)).
 - Import of an existing XMSS key: the dealer path with the key given as input.
 
 ### 4.7 Transport
@@ -750,8 +751,10 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
     image under QEMU, and on five GCP Confidential VMs (TDX) with Google's attestation, no test
     hook in the nodes ([tee.md](../tee.md#results)). The same day on five SEV-SNP guests of
     one server, with a key of 2^18 leaves and the validator's whole VRF tree: the ceremony 2
-    hours 30 minutes, the replacement 75 minutes. Not done: guests on two chips, and 5 of 7 on
-    TEE hardware.
+    hours 30 minutes, the replacement 75 minutes. That night 5 of 7 on nine guests of one
+    server, the same key size and tree: two lost keyholders replaced one after the other, the
+    second with the first new node a helper. Not done: guests on two chips (a second server
+    was not in stock).
 
 ### 5.1 The dealer ceremony, in steps
 
@@ -1004,6 +1007,9 @@ On a GCP confidential VM, after the tests on the remote server:
     vCPUs a guest on an EPYC 8224P, three keyholders building at once): the dealer 76 minutes,
     the other nodes 74 (`cpk` within a minute of the manifest, then the tree), 2 hours 30
     minutes in all ([tee.md](../tee.md#results)).
+  - A 5-of-7 key of 2^18 leaves there (run `pq7-full-20261229T231117Z`, nine guests on the
+    same server): the dealer 91 minutes, the six other nodes 78 to 81 with six trees built
+    at once, 2 hours 52 minutes in all; about 1.8 GB on each node's disk.
 - leanXMSS signing of a validator's duties (2026-12-16, the ignored e2e test
   `leanxmss_signing_capacity`, release build, the 160-bit parameters): four processes on
   loopback on the same server, 3 of 4, no anchor. A request is a vote at the Web3Signer

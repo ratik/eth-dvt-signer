@@ -29,7 +29,8 @@
 # SNP_PQ_LOAD (research, `pq`): the leanXMSS load of pq-load.sh after `mpc-admin attest`, instead
 # of the DKG, the reboot and the refused launches.
 # SNP_PQ_REPLACE (research, `pq`): a lost keyholder of a leanXMSS key is replaced by a follower
-# (pq-replace.sh), on five guests, instead of the same checks.
+# (pq-replace.sh), on five guests, instead of the same checks; with PQ_VOTERS=7 two keyholders
+# of a 5-of-7 key, on nine.
 # SNP_DATA_SIZE: each guest's data disk, a sparse file (default 2G; a leanXMSS key of 2^18 leaves
 # keeps about 1.3 GB of `cpk` on every node).
 set -euo pipefail

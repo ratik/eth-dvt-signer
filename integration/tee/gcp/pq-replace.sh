@@ -44,8 +44,10 @@ pq_replace() {
 	VOTERS=$PQ_VOTERS
 	admitted "$image" || die "$image is not admitted: run \`gcp.sh admit $image\` first"
 	[ -x "$ADMIN" ] || die "no $ADMIN"
-	gcloud kms keys describe "node-$PQ_NEW" --keyring="$KEYRING" --location="$KEYS_LOCATION" \
-		>/dev/null 2>&1 || die "no key node-$PQ_NEW for the follower: run \`gcp.sh setup\` first"
+	for i in "${PQ_NEW[@]}"; do
+		gcloud kms keys describe "node-$i" --keyring="$KEYRING" --location="$KEYS_LOCATION" \
+			>/dev/null 2>&1 || die "no key node-$i for the follower: run \`gcp.sh setup\` first"
+	done
 	run="/it/gcp/runs/pq-replace-$(date -u +%Y%m%dT%H%M%SZ)"
 	mkdir -p "$run/operator" "$run/statements" "$run/approvers" "$run/admin" "$run/node-files"
 	: >"$run/summary"

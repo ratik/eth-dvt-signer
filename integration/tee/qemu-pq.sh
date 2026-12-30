@@ -2,7 +2,7 @@
 # `qemu.sh pq-replace FAKE RUN`: research (cargo feature `pq`). A lost keyholder of a leanXMSS key
 # is replaced on sealed nodes: the scenario of lib/pq_replace.sh on five VMs of FAKE, built with
 # `pq` too, against the fake of Google's services. A node's anchor is a directory of its data
-# disk. Sourced by qemu.sh.
+# disk. With PQ_VOTERS=7: nine VMs, a 5-of-7 key and two keyholders replaced. Sourced by qemu.sh.
 
 # shellcheck source=lib/pq_replace.sh
 source "$lib/pq_replace.sh"
@@ -17,9 +17,11 @@ pq_up() {
 	vm_start "$1"
 	vm_ready "$1" 300 && rebooted_with "$1" "$(cat "$run/vm$1/config.current")"
 }
+# An approval after the first makes the configuration `approved` again: its disk is made anew.
 pq_approve() {
-	pq_config "$1" approved "$2"
 	vm_stop "$1"
+	rm -f "$run/vm$1/config-approved.img"
+	pq_config "$1" approved "$2"
 	pq_up "$1"
 }
 
@@ -35,7 +37,7 @@ pq_config() {
 	cp "$run/gcp/policy.json" "$config/pq-policy"
 	cp "$run/gcp/jwks.json" "$config/pq-jwks"
 	echo "# <validator key> <the key's holders after a replacement>${3:+$'\n'$3}" >"$config/approved-reshares"
-	vm_config "$i" "$2" "--id=$i" "--participants=$PQ_VOTERS" --followers=1 "--peers=$CONFIG/peers" \
+	vm_config "$i" "$2" "--id=$i" "--participants=$PQ_VOTERS" "--followers=$((cluster - PQ_VOTERS))" "--peers=$CONFIG/peers" \
 		--p2p-listen=0.0.0.0:3000 --https-listen=0.0.0.0:8443 "--client-ca=$CONFIG/client-ca" \
 		--no-http "--approvers=$CONFIG/approvers" "--pq-dealer-policy=$CONFIG/pq-policy" \
 		"--pq-dealer-jwks=$CONFIG/pq-jwks" "--approved-reshares=$CONFIG/approved-reshares" \
@@ -66,7 +68,7 @@ pq_replace() {
 		check "VM $i: a sealed vault (gcp-tdx) with evidence" sealed_statement "$i"
 	done
 
-	# Boot 2: the sealed cluster, four voters and a follower.
+	# Boot 2: the sealed cluster, the voters and the followers.
 	python3 - "$run" "$cluster" <<'PY'
 import json, sys
 run, cluster = sys.argv[1], int(sys.argv[2])
@@ -80,7 +82,7 @@ PY
 		pq_config "$i" sealed
 		vm_start "$i"
 	done
-	log "boot 2: the sealed cluster, $PQ_VOTERS voters and a follower"
+	log "boot 2: the sealed cluster, $PQ_VOTERS voters and $((cluster - PQ_VOTERS)) following"
 	for ((i = 0; i < cluster; i++)); do
 		check "VM $i: the sealed node answers /upcheck over mTLS" vm_ready "$i" 300
 	done

@@ -23,6 +23,8 @@ TEE_FEATURES=pq integration/ethereum/scripts/env.sh tee-qemu   # a research imag
                                                                # then 5 more VMs replace a lost keyholder
                                                                # (lib/pq_replace.sh; on GCP: gcp.sh pq-replace;
                                                                # on SNP: SNP_PQ_REPLACE=1 snp/cluster.sh)
+PQ_VOTERS=7 TEE_FEATURES=pq integration/ethereum/scripts/env.sh tee-qemu   # 9 VMs there: a 5-of-7 key,
+                                                               # two keyholders replaced
 ```
 
 `tee-qemu [NODES]` takes the number of sealed VMs (default 4).

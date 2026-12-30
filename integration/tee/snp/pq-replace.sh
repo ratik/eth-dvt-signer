@@ -5,11 +5,13 @@
 # nodes (the VCEK from AMD's KDS). Sourced by cluster.sh when SNP_PQ_REPLACE is set, with five
 # guests; then boot 2 gives every guest the anchor, a dealer policy and its operator's approval
 # file, and after `mpc-admin attest` the run is this scenario, not the BLS checks. HOSTBIN's
-# mpc-admin must be built with `pq`.
+# mpc-admin must be built with `pq`. With PQ_VOTERS=7: nine guests, a 5-of-7 key and two
+# keyholders replaced. The guests may be on two hosts (SNP_REMOTE), on two chips then.
 #
 #   SNP_PQ_REPLACE=1
 #   SNP_ANCHOR           the anchor's bucket and prefix, gs://... (required: a leanXMSS key needs it)
 #   SNP_ANCHOR_KEY       a service account key that writes it, JSON (required)
+#   PQ_VOTERS            4 (default) or 7
 #   PQ_LOG_LEAVES        the key's leaves, log2 (default 5; 18 is a real key's 3 years)
 #   PQ_VRF_DEPTH         the VRF tree's depth (default 10; 32 is the validator's whole tree)
 #   PQ_DEADLINE          seconds the ceremony, and the new keyholder's tree, may take (default 600)
@@ -20,7 +22,8 @@
 source "$lib/pq_replace.sh"
 PQ_ADMIN="$hostbin/mpc-admin"
 PQ_PY=python3
-[ "$cluster" = "${#PQ_NODES[@]}" ] || die "SNP_PQ_REPLACE needs ${#PQ_NODES[@]} guests: $PQ_VOTERS voters and a follower"
+[ "$cluster" = "${#PQ_NODES[@]}" ] ||
+	die "SNP_PQ_REPLACE needs ${#PQ_NODES[@]} guests: $PQ_VOTERS voters and ${#PQ_NEW[@]} following"
 
 # pq_sealed DIR: into guest's configuration DIR, the anchor's key, the dealer policy (the build's
 # measurement and every guest's chip: the policy cannot pin a node's configuration, being a file
