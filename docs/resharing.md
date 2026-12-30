@@ -794,8 +794,9 @@ that agree on a wrong key pass, and it shows at the next replacement's check.
 **Not built:** a refresh of the PRF keys or a change of the key's shape; new mask keys for two
 holders without replacing one; an abort command or a deadline; a migration of stored state (a
 `pq` cluster is started anew). On TEE hardware it ran on GCP Confidential VMs (TDX), with a
-trial's VRF tree ([tee.md](tee.md#results)); not on SEV-SNP, and not with the validator's whole
-tree.
+trial's VRF tree, and on SEV-SNP guests with a key of 2^18 leaves and the validator's whole
+tree ([tee.md](tee.md#results)). E is the holder when it has built that tree: 73 minutes on 4
+vCPUs, of the 75 the replacement took.
 
 ### Procedure
 
@@ -828,7 +829,7 @@ tree.
 | `pq::signing::tests` | a leaf before and after the change; a replaced node at each step of a session; the mask keys a helper made |
 | `tests/e2e/pq_replace.rs` (`--release --features test-hooks,pq`) | real processes: a follower takes the share and signs with one helper silent; what each helper's status says while it waits; restarts; D back; the tool's draft and an R3 after; the anchor not answering; helpers with a policy and a node that is not attested; sealed nodes with a policy and a sealed follower, which attests the attempt and takes the share; a state from a healthy node's copy; 5 of 7 with two lost |
 | `anchor::tests`, `tests/anchor_protocol.rs` | the anchor's object |
-| `integration/tee/lib/pq_replace.sh` (`TEE_FEATURES=pq env.sh tee-qemu`; `gcp.sh pq-replace`) | the closed image, no test hook in the nodes, under QEMU and on GCP Confidential VMs: five sealed nodes, D powered down for good, each helper booted again with its operator's approval, the replacement by `mpc-admin`, E's attestation checked by every helper, E's VRF proof, and a signature while a helper is down, which only a quorum with E makes |
+| `integration/tee/lib/pq_replace.sh` (`TEE_FEATURES=pq env.sh tee-qemu`; `gcp.sh pq-replace`; `SNP_PQ_REPLACE=1 snp/cluster.sh`) | the closed image, no test hook in the nodes, under QEMU, on GCP Confidential VMs and on SEV-SNP guests: five sealed nodes, D powered down for good, each helper booted again with its operator's approval, the replacement by `mpc-admin`, E's attestation checked by every helper, E's VRF proof, and a signature while a helper is down, which only a quorum with E makes |
 
 ## Performance
 

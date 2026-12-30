@@ -696,8 +696,9 @@ no leaf (gl_7).
   the pair of the two new nodes then gets fresh mask keys, the only new keys. Tested on real
   processes; that no leaf is opened twice across the change is checked in a model
   ([formal.md](../formal.md#leanxmss-leaves-research-pq)). Not built: a refresh, a change of n
-  or t. On TEE hardware: GCP Confidential VMs (TDX) on 2026-12-29, with a trial's VRF tree
-  ([tee.md](../tee.md#results)).
+  or t. On TEE hardware on 2026-12-29: GCP Confidential VMs (TDX) with a trial's VRF tree, and
+  SEV-SNP guests with a key of 2^18 leaves and the whole tree, where the replacement took 75
+  minutes, 73 of them the new node's tree ([tee.md](../tee.md#results)).
 - Import of an existing XMSS key: the dealer path with the key given as input.
 
 ### 4.7 Transport
@@ -747,8 +748,10 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
    - The whole VRF tree and go-ethereum in one run.
 10. Done on 2026-12-28: replacing a lost keyholder of a key (§4.6). On 2026-12-29 on the closed
     image under QEMU, and on five GCP Confidential VMs (TDX) with Google's attestation, no test
-    hook in the nodes ([tee.md](../tee.md#results)). Not done: the same with the validator's
-    whole VRF tree, and on SEV-SNP.
+    hook in the nodes ([tee.md](../tee.md#results)). The same day on five SEV-SNP guests of
+    one server, with a key of 2^18 leaves and the validator's whole VRF tree: the ceremony 2
+    hours 30 minutes, the replacement 75 minutes. Not done: guests on two chips, and 5 of 7 on
+    TEE hardware.
 
 ### 5.1 The dealer ceremony, in steps
 
@@ -997,6 +1000,10 @@ On a GCP confidential VM, after the tests on the remote server:
     and on 2 cores one thread finished early and its core idled. Fixed after the run: the
     threads take the next subtree from a shared counter.
   - Not measured apart: the transfer of `cpk` (inside the 63 minutes).
+  - The same key on SEV-SNP guests (2026-12-29, run `pq-replace-full-20261229T163140Z`: 4
+    vCPUs a guest on an EPYC 8224P, three keyholders building at once): the dealer 76 minutes,
+    the other nodes 74 (`cpk` within a minute of the manifest, then the tree), 2 hours 30
+    minutes in all ([tee.md](../tee.md#results)).
 - leanXMSS signing of a validator's duties (2026-12-16, the ignored e2e test
   `leanxmss_signing_capacity`, release build, the 160-bit parameters): four processes on
   loopback on the same server, 3 of 4, no anchor. A request is a vote at the Web3Signer

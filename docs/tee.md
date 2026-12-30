@@ -367,6 +367,14 @@ the E2E tests with a fake chip (TEE-7); the image's direct boot under QEMU witho
   (each guest's data disk, default 2G; about 1.3 GB of `cpk` per key of 2^18 leaves). `NODES` of 7
   runs seven guests (5 of 7). Two hosts: `SNP_REMOTE`, `SNP_REMOTE_NODES`,
   `SNP_LOCAL_IP`, `SNP_REMOTE_IP`.
+- **A lost leanXMSS keyholder replaced on SNP guests** (research, `pq`): `cluster.sh` with
+  `SNP_PQ_REPLACE=1` and `NODES` of 5 runs `snp/pq-replace.sh` after `mpc-admin attest`, instead
+  of the DKG and the refused launches: the scenario of `integration/tee/lib/pq_replace.sh`, four
+  voters and a follower, as under QEMU and on GCP ([Results](#results)). `SNP_ANCHOR` and `SNP_ANCHOR_KEY`
+  (required), `PQ_LOG_LEAVES` (default 5), `PQ_VRF_DEPTH` (default 10; 32 is the validator's
+  whole tree), `PQ_DEADLINE` (seconds the ceremony, and the new keyholder's tree, may take;
+  default 600), `SNP_DATA_SIZE`. A node's approval file is a file of its configuration: the
+  script gives a helper the new configuration and launches it again.
 - **With two TDX VMs in one cluster** (`gcp.sh mixed`, research build with `pq`, run
   `mixed-20261217T170145Z`, 65 checks pass). Nodes 0 and 1 on GCP Confidential VMs (Intel TDX),
   nodes 2 and 3 as SEV-SNP guests of the same build on two Scaleway servers (EPYC 8124P and
@@ -714,7 +722,39 @@ and admitted that day; `gcp.sh pq-replace`, five `c3-standard-4` VMs with TDX in
 - With node 2's VM stopped the key signed at leaf 2: nodes 0, 1 and the follower. The
   follower's VM was stopped and started, unsealed, proved and signed again.
 - Every VM, disk and address of the run was deleted, and each key released to nobody.
-- Not here: the validator's whole VRF tree, a key of 2^18 leaves, and SEV-SNP.
+- Not here: the validator's whole VRF tree, a key of 2^18 leaves, and SEV-SNP. Those are the
+  run below.
+
+**A lost keyholder of a leanXMSS key replaced, on SEV-SNP, with the validator's whole VRF tree**
+(research; 2026-12-29, runs `pq-replace-trial-20261229T162456Z` and
+`pq-replace-full-20261229T163140Z`, the image of the QEMU run above; `snp/cluster.sh` with
+`SNP_PQ_REPLACE=1`; five guests of 4 vCPUs and 4 GB on one rented server: Scaleway
+EM-I320E-NVME, EPYC 8224P (Siena, 24 cores), SEV firmware 1.58.4, reported TCB
+`0x1f1e00000000000c`; Ubuntu 26.04, Linux 7.0, QEMU 10.2; SNP was already on in the BIOS):
+- The trial, a key of 2^5 leaves and a VRF tree of 2^10 slots: 76 of 76 checks, 6 minutes.
+- The full run, a key of 2^18 leaves and a VRF tree of depth 32: 76 of 76 checks, 3 hours 50
+  minutes. 42 checks are the cluster's (each guest's launch measurement as the chip signed
+  it, the statements, `mpc-admin attest` and what it refuses), 34 are of the scenario of the
+  QEMU and GCP runs, with no test hook in the node.
+- Every node checks a dealer and a new keyholder against a policy with the image's launch
+  measurement and the chip, with the VCEK each node fetches from AMD's KDS. Nodes 0, 1 and 3
+  verified the dealer's attestation of the manifest; nodes 0, 1 and 2 the follower's
+  attestation of the attempt, each naming its image, configuration and machine. KDS throttled
+  two of the fetches; the node tried again and verified 10 seconds later.
+- The ceremony took 2 hours 30 minutes: the dealer made the key and its tree in 76 minutes;
+  the three keyholders had `cpk` (1.26 GB) within a minute and built their trees, all three at
+  once, in 73 minutes.
+- Node 3 was powered down for good. The three helpers were launched one after another with
+  their operators' approval in the configuration, and unsealed; the follower had `cpk` and
+  its share, sealed by every helper once, 2 minutes after node 3 went down. It then built its
+  tree in 73 minutes, and only then was the holder on every node, from the key's next leaf:
+  75 minutes for the replacement, 73 of them the tree.
+- With node 2 powered down the key signed at leaf 2: nodes 0, 1 and the follower. The
+  follower was powered down and launched again: it unsealed, gave a VRF proof within seconds
+  from the tree it kept, and the key signed at leaf 3.
+- The anchor was the test bucket. A guest's data disk held about 1.5 GB at the end. The server
+  was deleted after the run.
+- Not here: guests on two chips (one host), and 5 of 7.
 
 ## Tests
 
