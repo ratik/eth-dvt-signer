@@ -18,15 +18,19 @@ Lodestar and the nodes. It passes when:
 - the chain pays the validator for its attestation of epoch 3: a block included the vote, with
   its signature;
 - the chain has blocks of the validator, and the block after each builds on its payload: the VRF
-  proof, the block and the envelope were all valid.
+  proof, the block and the envelope were all valid;
+- the gateway answered a request of each kind with a signature: an attestation, a PTC vote,
+  proposer preferences, a block and the envelope of its payload.
  `LODESTAR_KEEP=1` leaves the containers (`pql-bn`, `pql-local`, `pql-signer`) running
-after the test; `run.sh down` removes them. Ports 9000, 9100 and 9596 must be free.
+after the test; `run.sh down` removes them. Ports 9000, 9100, 9101 and 9596 must be free.
 
 Run on 2026-12-30 (`b3eb359`): passed in 17 minutes. The validator proposed from epoch 1 and
 attested from epoch 2, when the client had found it under its new key; the chain paid its votes of
 epochs 2 and 3, and has 20 of its blocks, each with a payload that the next block builds on. A
 block's attestation carries the attesters' leanXMSS signatures, 2,264 bytes each. With 64
 validators every one is in the core (`CORE_SIZE` is 7,168), so nobody is drawn into the orbit.
+Run again on 2026-12-31 with the gateway's count of its answers: 17 blocks, 17 envelopes, 17
+proposer preferences, 3 attestations and 3 PTC votes, each with a signature, and no other answer.
 
 `LODESTAR_VRF_DEPTH=full` gives the key the validator's whole VRF tree, 2^32 slots, in place of
 the test's 2^10 (a start without `vrf_depth`). Every node builds the tree, so the genesis comes

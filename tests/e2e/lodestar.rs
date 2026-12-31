@@ -31,6 +31,17 @@ use std::{
 const CEREMONY: &str = "approved.lodestar";
 const BEACON: &str = "127.0.0.1:9596";
 const GATEWAY: &str = "127.0.0.1:9100";
+const TIMEOUT: Duration = Duration::from_secs(5);
+/// The gateway's metrics: its count of answered requests by duty.
+const METRICS: &str = "127.0.0.1:9101";
+/// What Lodestar asks a remote signer to sign with the leanXMSS key.
+const DUTIES: [&str; 5] = [
+    "ATTESTATION",
+    "PAYLOAD_ATTESTATION_MESSAGE",
+    "PROPOSER_PREFERENCES",
+    "BLOCK_V2",
+    "EXECUTION_PAYLOAD_ENVELOPE",
+];
 /// The JSON-RPC of the execution client, with `LODESTAR_EL=geth`.
 const EXECUTION: &str = "127.0.0.1:8545";
 /// The validator's index: the last one of the genesis.
@@ -71,6 +82,7 @@ impl Gateway {
     fn start(nodes: &[String], network: &[String]) -> Self {
         let gateway = Command::new(env!("CARGO_BIN_EXE_mpc-gateway"))
             .args(["--listen", GATEWAY, "--allow-unattested"])
+            .args(["--metrics-listen", METRICS])
             .args(["--nodes", &nodes.join(",")])
             .args(network)
             .spawn();
@@ -78,7 +90,7 @@ impl Gateway {
         let start = Instant::now();
         let up = || {
             let address = GATEWAY.parse().unwrap();
-            http::request(address, "GET", "/upcheck", None, Duration::from_secs(5))
+            http::request(address, "GET", "/upcheck", None, TIMEOUT)
                 .is_ok_and(|(status, _)| status == 200)
         };
         while !up() {
@@ -257,6 +269,19 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
          their payload: {built_on}"
     );
     assert!(followed > 0 && built_on == followed);
+    // The cluster signed every kind of duty: the chain shows the votes and the blocks, the
+    // gateway's count also the PTC votes and the proposer preferences.
+    let metrics = http::request(METRICS.parse().unwrap(), "GET", "/metrics", None, TIMEOUT);
+    let metrics = metrics.expect("the gateway's metrics").1;
+    let requests = |line: &&str| line.starts_with("mpc_gateway_requests_total");
+    metrics
+        .lines()
+        .filter(requests)
+        .for_each(|line| println!("{line}"));
+    for duty in DUTIES {
+        let signed = format!("mpc_gateway_requests_total{{type=\"{duty}\",status=\"200\"}}");
+        assert!(metrics.contains(&signed), "no {duty} signed");
+    }
     // With a real execution client each of those payloads is a block of its chain, and pays
     // the recipient of the registration policy, which the cluster signed the preferences for.
     if geth {
