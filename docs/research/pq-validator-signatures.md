@@ -186,7 +186,10 @@ From the code and the specification named in Sources, not from Obol.
   without std, is MIT or Apache-2.0, and is not on crates.io.
 - Devnets: [ethpandaops/pq-devnets](https://github.com/ethpandaops/pq-devnets) has devnet-0 to
   devnet-4; the pq-devnet-4 configuration was added 2026-12-12. Which spec commit it runs: not
-  checked.
+  checked. All were archived by 2026-12-14, and pq-devnet-5 is a draft without a date. The
+  devnets of PQ Orbit (§2.4) came after: orb-devnet-0 (2026-12-17 to 26), and orb-devnet-1, live
+  since 2026-12-28 with Izar at genesis, consensus-specs v1.7.3 and leanVM bindings 0.25.0
+  ([its specification](https://notes.ethereum.org/@ethpandaops/orb-devnet-1), read 2026-12-30).
 
 What it means for us **[ours]**:
 
@@ -252,6 +255,28 @@ fork, beside PQ Gasper (EIP-8530, what the `pq` branch has).
   protection. This is what §4.3 and the anchor do.
 - Preregistrations and exits are signed with the XMSS key for a system contract, as in the
   `pq` branch. Their bytes are not in the draft.
+
+**Orbit is the choice** (read 2026-12-30). All Core Devs Consensus #194 scheduled PQ Orbit as the
+lead change of Izar on 2026-12-22, and consensus-specs has it in Izar since v1.7.2. Key
+registration (EIP-8483) goes into Heze and an execution fork of its own, before Izar (All Core
+Devs Execution #252, 2026-12-29). No fork has a mainnet date. What v1.7.3 changed for a signer,
+against the `pq` branch:
+
+- No aggregate at all: an attestation in a block carries the attesters' signatures, and "a
+  validator is never selected as an aggregator".
+- No preregistration (EIP-8205, removed in v1.7.2) and no voluntary exit signed with the XMSS
+  key (its request was removed in v1.7.3): a validator exits by a withdrawal request of its
+  execution address. So the key signs the duties of §4.5 and the EIP-8483 registration, and
+  nothing else.
+- The envelope's execution requests are Heze's seven lists, not eleven.
+- A key has 2^32 leaves in the validator guide (`XMSS_KEY_LEAVES`); a signature is at any leaf,
+  and the guide asks for a record of the leaf before the signature is released, which survives
+  restarts and moves with the key. The VRF tree is unchanged (`VRF_SECRET`, `VRF_LEAF`,
+  secrets in batches of 1,024, SHAKE256), as `src/pq/vrf.rs` has it.
+- Sizes: 7,168 core seats and 1,024 orbit seats an epoch (`CORE_SIZE`, `ORBIT_SIZE`). On
+  orb-devnet-1 the core starts at 1,838 ETH, so a validator of 32 ETH is outside it: it attests
+  only when it is drawn into the orbit, from 38,048 candidates, and still proposes in the slots
+  the lookahead gives it.
 
 ## 3. Mode: per-key scheme, not a node mode
 
@@ -582,14 +607,15 @@ of today with eight zero bytes after it:
 | Attestation | `AttestationData`, sent as a `SingleAttestation` | `DOMAIN_BEACON_ATTESTER` | yes |
 | PTC vote | `PayloadAttestationData` | `DOMAIN_PTC_ATTESTER` | yes |
 | Proposer preferences | `ProposerPreferences` | `DOMAIN_PROPOSER_PREFERENCES` | yes |
-| Payload of a self-built block | `ExecutionPayloadEnvelope` | `DOMAIN_BEACON_BUILDER` | with six more lists of execution requests (Lodestar's `izar`, read 2026-12-25) |
-| Aggregate | `AggregateAndProof`: no selection proof, an `Attestation` without a signature, a STARK `proof` of up to 2^20 bytes | `DOMAIN_AGGREGATE_AND_PROOF` | no: a new container |
+| Payload of a self-built block | `ExecutionPayloadEnvelope` | `DOMAIN_BEACON_BUILDER` | with Heze's two lists of key registrations among the execution requests (v1.7.3; the `pq` branch had six more lists) |
+| Aggregate (the `pq` branch only; none with PQ Orbit) | `AggregateAndProof`: no selection proof, an `Attestation` without a signature, a STARK `proof` of up to 2^20 bytes | `DOMAIN_AGGREGATE_AND_PROOF` | no: a new container |
 
 - Not signed any more: the RANDAO reveal (a VRF proof), selection proofs (aggregators are
   assigned), sync committee messages (removed), deposits. A self-built payload's bid carries a
   zero signature.
 - Signed outside the duties, for a system contract, with no format in the specs yet: the
-  preregistration (§6.4) and the voluntary exit (EIP-8531).
+  preregistration (§6.4) and the voluntary exit (EIP-8531). Both are gone from Izar since
+  v1.7.3 (§2.4).
 - The branch does not redefine `AttestationData`, `BeaconBlockHeader`, `PayloadAttestationData`
   or `ProposerPreferences`, and it builds on Heze, which does not either: `src/eth` has them.
   The slashing conditions of proposals and attestations are the old ones.
@@ -631,7 +657,8 @@ four duties of the table; the envelope since 2026-12-25.
   authorization step of a duty became a function of its own, with the same code.
 
 Not built:
-- `AggregateAndProof` in its new form, the exit and the preregistration.
+- `AggregateAndProof` in its new form, the exit and the preregistration: none of them is in
+  Izar with PQ Orbit (§2.4).
 - The post-quantum fork is in neither network of `eth::network`; a devnet's schedule may name it
   (`heze`, then `izar`, as Lodestar has them; 2026-12-25).
 - EIP-3076 import and export for a leanXMSS key are not tried.
@@ -659,6 +686,19 @@ The same devnet, 2026-12-29, in two more runs
   (`LODESTAR_EL=geth`), driven over the engine API of Amsterdam. The run took 17 minutes and
   has 20 blocks of the validator; the payload of each is a block of the execution chain, and
   its fee recipient is the registration policy's. The mock would take any payload.
+
+With PQ Orbit, 2026-12-30: the same test with Lodestar's `orb-devnet-1` (`b3eb359`,
+consensus-specs v1.7.3) in place of `pq-devnet-5`. On our side the envelope's execution requests
+changed (§2.4), and one line of context in the patch; the node's duties did not. The devnet
+starts at Heze with the key registered and forks into Izar at epoch 1. The validator proposed
+from epoch 1 and attested from epoch 2, when the client had found it under its new key. The
+chain paid its votes of epochs 2 and 3 for source, target and head, and has 20 of its blocks,
+each built on by the next; a block's attestation carries the attesters' signatures, 2,264 bytes
+each, and no proof. 17 minutes. With go-ethereum 1.17.12 as the execution client: passed too,
+12 blocks of the validator, each payload a block of the execution chain that pays the policy's
+recipient. All 64 validators are in the core (`CORE_SIZE` 7,168), so no duty of a validator
+drawn into the orbit was signed: it is the same attestation. Not run again with this Lodestar:
+the whole VRF tree, and sealed nodes.
 
 Not tried: transactions (the execution blocks are empty), another execution client, and the
 whole tree and go-ethereum in one run.
@@ -728,8 +768,10 @@ then, encrypt the key transfer inside the attested channel with ML-KEM ourselves
    after a restart. `mpc-admin attest` with one policy verifies the nodes of its platform and
    names the others: an operator runs it once for each platform. A dealer on SEV-SNP checked
    by `gcp-tdx` nodes needs a real chip: a fake one's report is not signed by a VCEK.
-7. Devnet: a local one with Lodestar is done (§4.5). Not done: a public pq-devnet that runs the
-   same leanXMSS version. Tests run on the remote server, as for every run.
+7. Devnet: a local one with Lodestar is done (§4.5), since 2026-12-30 with PQ Orbit. Not done:
+   a public devnet. orb-devnet-1 runs the same leanXMSS and consensus-specs v1.7.3 since
+   2026-12-28, but a validator of 32 ETH there is outside the core, and the devnet is to live "a
+   week or more": no validator of ours is on it. Tests run on the remote server, as for every run.
 8. Measurements of §6.3 on a GCP confidential VM, after the tests on the remote server. The VM
    exists only during the run.
 9. Planned on 2026-12-28, done by 2026-12-29:

@@ -11,6 +11,9 @@ These commands ran as they are written on 2026-12-25, on a rented server (Scalew
 8024P, Siena; Ubuntu 26.04, Linux 7.0, QEMU 10.2), but for step 1, whose image and tools were built
 elsewhere, and a shorter wait for the genesis. From the first boot to an active key took 6 minutes,
 an attestation or a PTC vote through the gateway 0.23 to 0.55 s, and the chain paid the validator's vote of epoch 2.
+Since 2026-12-30 `run.sh` takes Lodestar's `orb-devnet-1`, Izar with PQ Orbit: steps 2 and 7 ran
+with it against four plain processes ([integration/lodestar](../integration/lodestar/README.md)),
+not again on SNP guests.
 
 No SNP server? [integration/lodestar](../integration/lodestar/README.md) runs the same devnet
 against four plain processes, by one test.
@@ -306,9 +309,10 @@ integration/lodestar/run.sh up $RUN/lodestar http://127.0.0.1:9100 $KEY
 docker logs -f pql-signer
 ```
 
-Until the fork it logs `Error signing sync committee selection proofs … not known` for the BLS key:
-nobody signs with that one. It signs from epoch 1 on, 192 seconds after the genesis: `Published attestations`, about once an
-epoch. The chain pays only for votes a block included with a proof of their signature:
+Until the fork its validator is `pending`: nobody signs with the BLS key. From epoch 1 on, 192
+seconds after the genesis, it proposes, and from epoch 2 on, when it has found the validator under
+its new key (`Validator seen on beacon chain`), it attests: `Published attestations`, once an
+epoch. The chain pays only for votes a block included with their signature:
 
 ```sh
 curl -s -X POST -H 'Content-Type: application/json' -d '["63"]' \
@@ -316,10 +320,9 @@ curl -s -X POST -H 'Content-Type: application/json' -d '["63"]' \
 node /pq/status/approved.first | field leaves_remaining
 ```
 
-At its turn it proposes too, about once in two epochs with these 64 validators: `Published beacon
-block`, then `Published execution payload envelope`. `AGGREGATE_AND_PROOF_V2 is not signed by a
-remote signer` is expected: the Web3Signer API has no type for the new aggregate, and the other
-validators aggregate.
+At its turn it proposes, about once in two epochs with these 64 validators: `Published beacon
+block`, then `Published execution payload envelope`. Nobody aggregates: with PQ Orbit a block
+carries the attesters' signatures.
 
 ## 8. Stop, restart, clean up
 

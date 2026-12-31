@@ -124,7 +124,7 @@ pub enum ForkName {
     /// Between Gloas and the post-quantum fork; signs nothing of its own.
     #[cfg(feature = "pq")]
     Heze,
-    /// The post-quantum fork, as Lodestar's `pq-devnet-5` names it (research).
+    /// The post-quantum fork, with PQ Orbit (consensus-specs v1.7.3; research).
     #[cfg(feature = "pq")]
     Izar,
 }

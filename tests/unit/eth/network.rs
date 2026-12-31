@@ -492,7 +492,7 @@ fn a_custom_schedule_is_complete() {
     assert!(minimal.validate().is_err());
 }
 
-/// The post-quantum fork of a devnet that starts at it, as Lodestar's `pq-devnet-5` has it: only a
+/// The post-quantum fork of a devnet that starts at it, as Lodestar's `orb-devnet-1` has it: only a
 /// build with `pq` knows it, and a Gloas duty is under its version.
 #[test]
 fn a_devnet_at_the_post_quantum_fork() {

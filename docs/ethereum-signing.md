@@ -191,11 +191,12 @@ is a validator key of its own, beside the BLS keys:
 - **Gateway.** `mpc-gateway` checks such a signature, and passes on a VRF proof, only when built with `pq`
   ([gateway.md](gateway.md)).
 - **Forks.** A devnet's `--eth-fork-schedule` may go on after Gloas with `heze` and `izar`
-  (Lodestar's name for the post-quantum fork). `BLOCK_V2`, `PAYLOAD_ATTESTATION_MESSAGE` and
-  `PROPOSER_PREFERENCES` take the versions `HEZE` and `IZAR`; `EXECUTION_PAYLOAD_ENVELOPE` takes
-  `IZAR`, whose envelope has six more lists of execution requests (`eth::izar`).
+  (the post-quantum fork, with PQ Orbit: consensus-specs v1.7.3). `BLOCK_V2`,
+  `PAYLOAD_ATTESTATION_MESSAGE` and `PROPOSER_PREFERENCES` take the versions `HEZE` and `IZAR`;
+  `EXECUTION_PAYLOAD_ENVELOPE` takes `IZAR`, whose envelope has Heze's two lists of key
+  registrations among its execution requests (`eth::izar`).
 - **Validator client.** None asks a remote signer for these signatures yet. Lodestar's
-  `pq-devnet-5` does with a small patch ([integration/lodestar](../integration/lodestar/README.md)).
+  `orb-devnet-1` does with a small patch ([integration/lodestar](../integration/lodestar/README.md)).
 
 ## Request
 

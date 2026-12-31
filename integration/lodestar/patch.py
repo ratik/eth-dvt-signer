@@ -8,8 +8,7 @@ CHANGES = [
         """        if (signer.type === SignerType.LocalXmss || isForkPostIzar(this.config.getForkName(signingSlot))) {
 """,
         """        const isPostIzar = isForkPostIzar(this.config.getForkName(signingSlot));
-        if (isPostIzar && signer.type === SignerType.Remote &&
-            (!XMSS_SIGNABLE_MESSAGE_TYPES.has(signableMessage.type) || signableMessage.type === SignableMessageType.AGGREGATE_AND_PROOF_V2)) {
+        if (isPostIzar && signer.type === SignerType.Remote && !XMSS_SIGNABLE_MESSAGE_TYPES.has(signableMessage.type)) {
             throw Error(`${signableMessage.type} is not signed by a remote signer from Izar on`);
         }
         if (signer.type === SignerType.LocalXmss || (isPostIzar && signer.type !== SignerType.Remote)) {

@@ -28,10 +28,6 @@ const cases = [0, 1, 4].map((n) => {
       builder_exits: list(n, () => ({source_address: hex(20), pubkey: hex(48)})),
       validator_pq_registrations: list(n, () => ({source_address: hex(20), validator_pubkey: hex(48), pq_data: hex(80), sweep_threshold: String(n * 300)})),
       builder_pq_registrations: list(n, () => ({source_address: hex(20), builder_pubkey: hex(48), pq_data: hex(40)})),
-      validator_preregistrations: list(n, () => ({pubkey: hex(40), withdrawal_credentials: hex(32), vrf_root: hex(40)})),
-      builder_preregistrations: list(n, () => ({pubkey: hex(40), withdrawal_credentials: hex(32)})),
-      voluntary_exits: list(n, () => ({pubkey: hex(40)})),
-      sweep_thresholds: list(n, () => ({source_address: hex(20), validator_pubkey: hex(40), threshold: num()})),
     },
     builder_index: "18446744073709551615", beacon_block_root: hex(32), parent_beacon_block_root: hex(32),
   };
@@ -39,4 +35,4 @@ const cases = [0, 1, 4].map((n) => {
   // Lodestar's own JSON of the value, as its validator client sends it.
   return {case: `${n} of each`, value: type.toJson(value), root: `0x${Buffer.from(type.hashTreeRoot(value)).toString("hex")}`};
 });
-console.log(JSON.stringify({source: "Lodestar df260d7 (pq-devnet-5), ssz.izar", type: "ExecutionPayloadEnvelope", cases}, null, 1));
+console.log(JSON.stringify({source: "Lodestar b3eb359 (orb-devnet-1), ssz.izar", type: "ExecutionPayloadEnvelope", cases}, null, 1));
