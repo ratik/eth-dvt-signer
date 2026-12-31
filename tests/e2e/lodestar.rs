@@ -1,7 +1,7 @@
-//! A leanXMSS key of the cluster behind a real validator client: Lodestar's `pq-devnet-5` with
+//! A leanXMSS key of the cluster behind a real validator client: Lodestar's `orb-devnet-1` with
 //! `integration/lodestar/lodestar.patch`, through `mpc-gateway`, on a devnet of one beacon node
-//! that forks into Izar (Lodestar's post-quantum fork) at epoch 1. Needs Docker, Python 3 and
-//! about 17 minutes:
+//! that forks from Heze into Izar (the post-quantum fork, with PQ Orbit) at epoch 1. Needs
+//! Docker, Python 3 and about 17 minutes:
 //!
 //! ```sh
 //! integration/lodestar/run.sh tools DIR
@@ -105,7 +105,7 @@ fn beacon(method: &str, path: &str, body: Option<&str>) -> Option<Value> {
 }
 
 /// What the chain paid the validator for its attestation of `epoch`: only a vote a block
-/// included, with a proof of its signature, is paid.
+/// included, with its signature, is paid.
 fn rewards(epoch: u64) -> Option<Value> {
     let path = format!("/eth/v1/beacon/rewards/attestations/{epoch}");
     let body = json!([VALIDATOR]).to_string();

@@ -1,7 +1,7 @@
-Izar fixtures (research, cargo feature `pq`): Izar is Lodestar's name for the post-quantum fork.
+Izar fixtures (research, cargo feature `pq`): Izar is the post-quantum fork, with PQ Orbit.
 
 - `ExecutionPayloadEnvelope.json`: three envelopes in the JSON a validator client sends, and their
-  `hash_tree_root`, by the SSZ types of Lodestar `df260d7` (`pq-devnet-5`). Written by
-  `docker run --rm -v "$PWD:/fx:ro" --entrypoint node ethpandaops/lodestar:pq-devnet-5 /fx/generate.mjs`
-  and checked by `tests/unit/eth/izar.rs`. The consensus-specs `pq` branch publishes no vectors
-  of it.
+  `hash_tree_root`, by the SSZ types of Lodestar `b3eb359` (`orb-devnet-1`, consensus-specs
+  v1.7.3). Written by
+  `docker run --rm -v "$PWD:/fx:ro" --entrypoint node ethpandaops/lodestar:orb-devnet-1 /fx/generate.mjs`
+  and checked by `tests/unit/eth/izar.rs`.

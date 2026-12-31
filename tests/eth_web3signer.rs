@@ -461,7 +461,7 @@ fn gloas_requests_parse() {
     );
 }
 
-/// Lodestar's `pq-devnet-5` names its post-quantum fork `IZAR`: only a build with `pq` reads it.
+/// The post-quantum fork is `IZAR` (Lodestar's `orb-devnet-1`): only a build with `pq` reads it.
 /// An envelope is read in its fork's form, never in the other's.
 #[test]
 fn the_post_quantum_fork_is_read_with_pq_only() {

@@ -12,7 +12,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-BASE=ethpandaops/lodestar:pq-devnet-5@sha256:c276a6a102ebb73ca5a260d41074e893539a256942d00bddbf7f28064a07ba7d
+BASE=ethpandaops/lodestar:orb-devnet-1@sha256:e70653bc6f01c37d2fca2abf75ab766df1ffcccde3b6acbee622ba0d25fb13db
 IMAGE=eth-dvt-signer-lodestar
 GENESIS_COMMIT=8c254b3e6b8280961a7abcc047ebf195ee13c2e2
 GO_IMAGE=golang:1.26.10

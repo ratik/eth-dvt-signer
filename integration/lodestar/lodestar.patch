@@ -12,12 +12,12 @@ index 6f47448..8752b21 100644
    }
  }
 diff --git a/packages/validator/src/services/block.ts b/packages/validator/src/services/block.ts
-index efa9081..da6420e 100644
+index c6d28f8..b54a728 100644
 --- a/packages/validator/src/services/block.ts
 +++ b/packages/validator/src/services/block.ts
-@@ -216,7 +216,7 @@ export class BlockProposingService {
- 
+@@ -228,7 +228,7 @@ export class BlockProposingService {
      const isPostIzar = isForkPostIzar(this.config.getForkName(slot));
+     proposal?.reached("signing");
      const randaoReveal = isPostIzar
 -      ? ssz.izar.VRFProof.serialize(this.validatorStore.getVrfProof(pubkey, slot))
 +      ? ssz.izar.VRFProof.serialize(await this.validatorStore.getVrfProof(pubkey, slot))
@@ -25,10 +25,10 @@ index efa9081..da6420e 100644
      const graffiti = this.validatorStore.getGraffiti(pubkeyHex);
      const feeRecipient = this.validatorStore.getFeeRecipient(pubkeyHex);
 diff --git a/packages/validator/src/services/validatorStore.ts b/packages/validator/src/services/validatorStore.ts
-index bbf36aa..34f118b 100644
+index 5cf66b8..07b5d9e 100644
 --- a/packages/validator/src/services/validatorStore.ts
 +++ b/packages/validator/src/services/validatorStore.ts
-@@ -801,9 +801,16 @@ export class ValidatorStore {
+@@ -798,9 +798,16 @@ export class ValidatorStore {
    }
  
    /** The RANDAO reveal from Izar on: the VRF proof of the proposer for `slot` */
@@ -46,7 +46,7 @@ index bbf36aa..34f118b 100644
      if (signer?.type !== SignerType.LocalXmss) {
        throw Error(`Validator pubkey ${pubkeyHex} has no VRF tree`);
      }
-@@ -1247,9 +1254,19 @@ export class ValidatorStore {
+@@ -1209,9 +1216,14 @@ export class ValidatorStore {
        throw Error(`Validator pubkey ${pubkeyHex} not known`);
      }
  
@@ -55,13 +55,8 @@ index bbf36aa..34f118b 100644
 +    if (signer.type === SignerType.LocalXmss || (isPostIzar && signer.type !== SignerType.Remote)) {
        return this.getXmssSignature(pubkeyHex, signer, signingRoot, signingSlot, signableMessage.type);
      }
-+    // From Izar on a remote signer signs with its leanXMSS key, and keeps the leaves itself. It has no request type for
-+    // the header of an aggregate (`signPqAggregateHeader`).
-+    if (
-+      isPostIzar &&
-+      (!XMSS_SIGNABLE_MESSAGE_TYPES.has(signableMessage.type) ||
-+        signableMessage.type === SignableMessageType.AGGREGATE_AND_PROOF_V2)
-+    ) {
++    // From Izar on a remote signer signs with its leanXMSS key, and keeps the leaves itself
++    if (isPostIzar && !XMSS_SIGNABLE_MESSAGE_TYPES.has(signableMessage.type)) {
 +      throw Error(`${signableMessage.type} is not signed by a remote signer from Izar on`);
 +    }
  
