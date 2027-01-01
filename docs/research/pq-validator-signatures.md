@@ -230,14 +230,26 @@ its BLS key through a system contract.
   holds and gives it the key's next leaf. `GET
   /pq/registration/{ceremony_id}/{chain_id}/{validator_pubkey}` on any node then gives the
   proof of possession, `pq_data` (the key, then the VRF root) and the contract's calldata;
-  `target_pubkey` and `sweep_threshold`, which the proof does not sign, are query parameters,
-  zero if absent. Asked again, the proof is the same.
-- With the sizes of the `pq` branch since 2026-12-15, not the EIP's text: a 40-byte key, eight
-  zero bytes after the hash, `pq_data` of 80 bytes, calldata of 2,442 bytes. If the EIP keeps
-  36-byte keys, this proof is not the one its contract checks.
-- Not checked: against the contract or a test vector. The EIP has none ("TBD"); the unit test
-  makes the hash a second time from the EIP's formula (`tests/unit/pq/state.rs`), and on real
-  processes the proof verifies under the key for that message (`tests/e2e/pq.rs`).
+  `sweep_threshold`, which the proof does not sign, is a query parameter, zero if absent.
+  Asked again, the proof is the same.
+- The contract the devnets deploy (`sys-asm@38c6ece0`, on `hegota-devnet-1` and
+  `orb-devnet-1`; read 2026-12-31) has the sizes of the `pq` branch since 2026-12-15, not the
+  EIP's older text: a 40-byte key, eight zero bytes after the hash, `pq_data` of 80 bytes. Its
+  calldata is 2,394 bytes: the BLS key (48), `pq_data` (80), the sweep threshold (2, little
+  endian, in ETH), the signature (2,264), sent by the withdrawal address with a fee of 0.0005
+  ETH. A consolidation is a request of its own: 128 bytes, the BLS key, 32 zero bytes and the
+  target's BLS key, with no proof, so nothing of it is made by a node. Until 2026-12-31 the
+  node gave 2,442 bytes, with the target of the older text before the threshold: this contract
+  reverts on that length.
+- Checked against the contract on 2026-12-31, on a local devnet with the go-ethereum of
+  `hegota-devnet-1` and Lodestar's `orb-devnet-1`
+  ([integration/lodestar](../../integration/lodestar/README.md), `LODESTAR_REGISTER=1`). The
+  withdrawal address sent the node's calldata; the contract's leanXMSS verifier
+  (`lean-xmss@627950c`, EVM code) accepted the cluster's proof for about 747,000 gas, and refused
+  the same call with one bit of the proof changed; the beacon state had the registration a
+  slot later, with the sweep threshold as the query named it; and the upgrade to Izar gave
+  the validator the key. The unit test still makes the hash a second time from the EIP's formula
+  (`tests/unit/pq/state.rs`). Not on a public network.
 - Its leaf rule is ours: one signature at a leaf, the chain id in the message, and a key that
   signed on a test network never used on mainnet.
 
@@ -697,11 +709,34 @@ each built on by the next; a block's attestation carries the attesters' signatur
 each, and no proof. 17 minutes. With go-ethereum 1.17.12 as the execution client: passed too,
 12 blocks of the validator, each payload a block of the execution chain that pays the policy's
 recipient. All 64 validators are in the core (`CORE_SIZE` 7,168), so no duty of a validator
-drawn into the orbit was signed: it is the same attestation. Not run again with this Lodestar:
-the whole VRF tree, and sealed nodes.
+drawn into the orbit was signed in these runs.
 
-Not tried: transactions (the execution blocks are empty), another execution client, and the
-whole tree and go-ethereum in one run.
+2026-12-31, with the same Lodestar, what the runs above had left open
+([integration/lodestar](../../integration/lodestar/README.md) has the counts):
+
+- The test now reads the gateway's count of answers: every run below has an answer with a
+  signature for each of the five kinds of request, and the leaves left are the key's leaves
+  less one for the ceremony and one for each answer.
+- The validator's whole VRF tree, with the mock and with go-ethereum: 1 hour 46 minutes each,
+  63 of them to the key on four processes of one machine.
+- A validator outside the core (`LODESTAR_ORBIT=1`: `CORE_SIZE` 16, `ORBIT_SIZE` 24, the
+  cluster's validator among the 48 others). It had an attester duty in about every second
+  epoch, was paid for an epoch with a duty, had no entry in the rewards of an epoch without
+  one, was asked for no vote then, and proposed as before. With go-ethereum the core's
+  earnings are swept, and the validator's payloads carry withdrawals. Lodestar's mock engine
+  builds none, and the node then refuses every proposer's envelope: with the mock the core
+  stays under the sweep threshold.
+- The key registered through the EIP-8483 contract on the running chain
+  (`LODESTAR_REGISTER=1`, §2.4), with the go-ethereum and the Reth of `hegota-devnet-1`: the
+  upgrade at epoch 4 gave the validator the key, and it did its duties from then on, with
+  transactions in its payloads.
+- Sealed nodes: the quick start as it is written, on four SEV-SNP guests, with the test key and
+  with a key of 2^18 leaves and the whole VRF tree ([pq-quickstart.md](../pq-quickstart.md),
+  [tee.md](../tee.md#results)).
+
+Not tried: the validator's duties before the fork, signed by the same cluster with a BLS key; a
+consolidation through the contract; an execution client other than go-ethereum and Reth;
+another validator client.
 
 Tests: the store (`tests/unit/storage.rs`: activation, the rules, the leaves, none left, a
 restart); real processes (`tests/e2e/pq.rs`: the endpoint, the same signature from another
