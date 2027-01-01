@@ -309,7 +309,8 @@ fn a_keyholder_whose_clock_is_behind_opens_no_leaf_for_a_duty_ahead_of_it() {
 #[test]
 fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
     use crate::eth2::{
-        activate_everywhere, attestation, block, fixture, refused, sign, signing_root,
+        activate, activate_everywhere, attestation, block, fixture, hex32, refused, sign,
+        signing_root, with_root,
     };
     const CEREMONY: &str = "approved.pq-duties";
     let network = TestNetwork::start(NODES);
@@ -335,6 +336,14 @@ fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
     refused(&network, 0, &key, &attestation(1, 6, 1), "surrounds_signed");
     assert_eq!(signed(0, &block(10, 1)).leaf, 2);
     refused(&network, 3, &key, &block(10, 2), "double_proposal");
+    // The key signs for the chain it was activated for and no other, as any validator key:
+    // a key of a test network signs nothing of mainnet. Its activation cannot be changed.
+    let mut other_chain = attestation(7, 8, 1);
+    other_chain["fork_info"]["genesis_validators_root"] = json!(hex32(0x42));
+    refused(&network, 1, &key, &with_root(other_chain), "other_chain");
+    let (code, answer) = activate(&network, 3, &key, &hex32(0x42));
+    assert_eq!(code, 409, "{answer}");
+    assert_eq!(answer["refusal"]["reason"], "other_chain", "{answer}");
     // A leanXMSS validator has no RANDAO signature: its reveal is the VRF proof.
     let randao = fixture("randao_reveal.json");
     refused(&network, 2, &key, &randao, "not_a_lean_xmss_duty");

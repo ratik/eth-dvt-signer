@@ -140,7 +140,7 @@ pub(crate) fn attestation(source: u64, target: u64, vote: u8) -> Value {
 }
 
 /// `POST /validators/activate` on node `via`.
-fn activate(network: &TestNetwork, via: usize, key: &str, chain: &str) -> (u16, Value) {
+pub(crate) fn activate(network: &TestNetwork, via: usize, key: &str, chain: &str) -> (u16, Value) {
     let body = json!({ "public_key": key, "genesis_validators_root": chain });
     network.approved(via, "activate", body)
 }
