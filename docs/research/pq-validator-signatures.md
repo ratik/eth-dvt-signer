@@ -734,9 +734,22 @@ drawn into the orbit was signed in these runs.
   with a key of 2^18 leaves and the whole VRF tree ([pq-quickstart.md](../pq-quickstart.md),
   [tee.md](../tee.md#results)).
 
+- A second validator client, Prysm's `orb-devnet-1` (`dd5846af`), with its own beacon node
+  ([integration/prysm](../../integration/prysm/README.md)): the same test and checks, in the
+  core, outside it, with the whole VRF tree, and with the registration through the contract. Its patch is 220 lines:
+  Prysm makes the signatures in six places of one file, and has JSON forms of the five
+  objects already. Its client finds a validator by its BLS key and changes to the XMSS key at
+  the fork by itself, which Lodestar's does not: it serves the fork's epoch too.
+- A third, Teku's `orb-devnet-1` (`b559d316`), where one process is the node and the validator
+  client ([integration/teku](../../integration/teku/README.md)). Its patch is 283 lines: Teku
+  has an interface for the five signatures, which a new class implements with the requests
+  Teku already makes for a BLS key at an external signer; a validator with a remote XMSS key
+  is loaded as Teku loads one from an ERC-8519 keystore, without a BLS key. The same runs as
+  with Prysm passed.
+
 Not tried: the validator's duties before the fork, signed by the same cluster with a BLS key; a
 consolidation through the contract; an execution client other than go-ethereum and Reth;
-another validator client.
+Lighthouse and Nimbus.
 
 Tests: the store (`tests/unit/storage.rs`: activation, the rules, the leaves, none left, a
 restart); real processes (`tests/e2e/pq.rs`: the endpoint, the same signature from another
