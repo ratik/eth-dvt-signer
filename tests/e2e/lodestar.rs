@@ -20,6 +20,13 @@
 //! the 48 others. The validator then attests about every second epoch and proposes about once
 //! an epoch. The test runs until it has the rewards of an epoch of each kind and a block of the
 //! validator, up to an hour. With `LODESTAR_EL=geth` the payloads also carry withdrawals.
+//!
+//! `LODESTAR_REGISTER=1` registers the key through the EIP-8483 contract, as on a network that
+//! already runs, in place of a registration in the genesis. The validator starts with its BLS
+//! key only; its withdrawal address sends the cluster's proof of possession to the contract,
+//! and the upgrade to Izar, at epoch 4 then, gives the validator the key. The execution client
+//! is the go-ethereum of the post-quantum devnets, which has Bogota, or with `LODESTAR_EL=reth`
+//! their Reth. About 30 minutes.
 
 use crate::{
     eth2::activation,
@@ -58,13 +65,21 @@ const BALANCE: &str = "256000000000";
 /// With `LODESTAR_ORBIT`: half of a core validator's, 16 times the others', so that it is never
 /// in the core and still proposes about once an epoch.
 const ORBIT_BALANCE: &str = "512000000000";
-/// The BLS key the validator has until the fork, which nobody signs with (epoch 0 has no duty of
-/// the cluster).
+/// The BLS key the validator has until the fork, which nobody signs with: the validator does no
+/// duty before Izar.
 const BLS: &str = "0xaf61f263addfb41c46d66e60ecfb598a5942f648f58718b6b4e4c92019fdb12328efbff98703134bcf28e9c1fab4bb60";
-/// The forks of `integration/lodestar/config.yaml.in`.
+/// The forks of `integration/lodestar/config.yaml.in`, up to the epoch of Izar.
 const FORKS: &str = "phase0=0x10000038@0,altair=0x20000038@0,bellatrix=0x30000038@0,\
      capella=0x40000038@0,deneb=0x50000038@0,electra=0x60000038@0,fulu=0x70000038@0,\
-     gloas=0x80000038@0,heze=0x90000038@0,izar=0xa0000038@1";
+     gloas=0x80000038@0,heze=0x90000038@0,izar=0xa0000038@";
+/// With `LODESTAR_REGISTER`: the chain id of `genesis.json.in`, the contract that takes a
+/// validator's registration (EIP-8483), and its fee.
+const CHAIN: u64 = 3_151_908;
+const CONTRACT: &str = "0x8874C93c00294137fc7f76089058d1cdf40A8483";
+const FEE: &str = "0.0005ether";
+/// The validator's withdrawal address then, and its private key: a key of this test.
+const WITHDRAWAL: &str = "19e7e376e7c213b7e7e7e46cc70a5dd086daff2a";
+const WITHDRAWAL_KEY: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 
 fn run(args: &[&str]) -> String {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/integration/lodestar/run.sh");
@@ -143,6 +158,68 @@ fn attests(epoch: u64) -> Option<bool> {
     Some(!answer["data"].as_array()?.is_empty())
 }
 
+/// The key's registration of EIP-8483, as an operator makes it on a running network. The
+/// approvers approve the chain and the validator's BLS key, a node gives the contract's
+/// calldata with the proof of possession, and the withdrawal address sends it with the fee. The
+/// contract has the proof checked by a leanXMSS verifier in the EVM, the execution client hands
+/// the request to the beacon chain, and the state then has `pq_data` for the validator.
+fn register_key(network: &TestNetwork, genesis_at: u64, pq_data: &str) {
+    let request = json!({ "ceremony_id": CEREMONY, "chain_id": CHAIN, "validator_pubkey": BLS });
+    assert_eq!(network.approved(0, "pq-register", request).0, 202);
+    let registration = format!("/pq/registration/{CEREMONY}/{CHAIN}/{BLS}");
+    network.wait_until("a node signs the registration", || {
+        network.get(1, &registration).0 == 200
+    });
+    // The proof does not sign the sweep threshold: the query names it, in ETH.
+    let calldata = format!("{registration}?sweep_threshold=1024");
+    let calldata = network.get(1, &calldata).1["calldata"].clone();
+    // The execution chain moves from the genesis on.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    std::thread::sleep(Duration::from_secs(
+        (genesis_at + 9).saturating_sub(now.as_secs()),
+    ));
+    let calldata = calldata.as_str().unwrap();
+    // The contract does check the proof: it takes this call, and not the same one with one bit
+    // of the signature changed.
+    let call = |data: &str| {
+        let from = format!("0x{WITHDRAWAL}");
+        let call =
+            json!({ "from": from, "to": CONTRACT, "value": "0x1c6bf52634000", "data": data });
+        execution("eth_call", json!([call, "latest"]))
+    };
+    let last = if calldata.ends_with('0') { "1" } else { "0" };
+    let changed = format!("{}{last}", &calldata[..calldata.len() - 1]);
+    assert_eq!(call(calldata), Ok(json!("0x")));
+    let refused = call(&changed).expect_err("a changed proof");
+    println!("the contract refuses a changed proof: {refused}");
+    let receipt = run(&["send", WITHDRAWAL_KEY, CONTRACT, FEE, calldata]);
+    let receipt: Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(receipt["status"], "0x1", "{receipt}");
+    println!(
+        "the registration is in the execution block {}, gas used {}",
+        receipt["blockNumber"], receipt["gasUsed"]
+    );
+    let start = Instant::now();
+    let registered = loop {
+        let state = beacon("GET", "/eth/v2/debug/beacon/states/head", None);
+        let registrations = state.map(|state| state["data"]["validator_pq_registrations"].clone());
+        let registrations = registrations.as_ref().and_then(Value::as_array);
+        let own = |registration: &&Value| registration["validator_index"] == VALIDATOR;
+        if let Some(registered) = registrations.and_then(|all| all.iter().find(own)) {
+            break registered.clone();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "no registration in the state"
+        );
+        std::thread::sleep(Duration::from_secs(3));
+    };
+    println!("the beacon state has the registration: {registered}");
+    assert_eq!(registered["pq_data"], pq_data);
+    assert_eq!(registered["target_index"], VALIDATOR);
+    assert_eq!(registered["sweep_threshold"], "1024");
+}
+
 /// What the execution client answers to `method`, or why it has no result.
 fn execution(method: &str, params: Value) -> Result<Value, String> {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
@@ -196,16 +273,36 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     let dir = PathBuf::from(std::env::var_os("LODESTAR_DIR").expect("LODESTAR_DIR"));
     let dir = dir.canonicalize().unwrap().display().to_string();
     // As `run.sh up` reads it. Another name would start the mock, and fail the test at its end.
-    let geth = match std::env::var("LODESTAR_EL").as_deref() {
-        Ok("geth") => true,
-        Ok("" | "mock") | Err(_) => false,
-        Ok(other) => panic!("LODESTAR_EL={other}: geth, or mock"),
+    let register = std::env::var_os("LODESTAR_REGISTER").is_some();
+    let el = match std::env::var("LODESTAR_EL").as_deref() {
+        Ok("reth") => Some("reth"),
+        // The contract's requests reach the beacon chain from Bogota on.
+        _ if register => Some("bogota"),
+        Ok("geth") => Some("geth"),
+        Ok("" | "mock") | Err(_) => None,
+        Ok(other) => panic!("LODESTAR_EL={other}: geth, reth, or mock"),
     };
+    let geth = el.is_some();
     let orbit = std::env::var_os("LODESTAR_ORBIT").is_some();
+    assert!(
+        !(register && orbit),
+        "LODESTAR_REGISTER with LODESTAR_ORBIT"
+    );
+    // The epoch of Izar. A registration through the contract must be finalized before it.
+    let fork: u64 = if register { 4 } else { 1 };
     let validator = |key: &str, vrf_root: &str| {
-        let address = format!("0x02{}{}", "00".repeat(11), "11".repeat(20));
+        let address = if register {
+            WITHDRAWAL
+        } else {
+            &"11".repeat(20)
+        };
         let balance = if orbit { ORBIT_BALANCE } else { BALANCE };
-        format!("{BLS}:{address}:{balance}:{key}:{vrf_root}")
+        let validator = format!("{BLS}:0x02{}{address}:{balance}", "00".repeat(11));
+        // Registered through the contract, the key is not in the genesis.
+        if register {
+            return validator;
+        }
+        format!("{validator}:{key}:{vrf_root}")
     };
     // The nodes pin the genesis before the key exists. Its validators root is that of the BLS
     // keys (the genesis is of Heze), so the leanXMSS key goes into the same genesis later.
@@ -222,6 +319,7 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         // With go-ethereum the core has 2,048 ETH each, and what it earns is swept: the
         // payloads then carry withdrawals, which the mock engine does not build.
         genesis.extend(orbit.then_some(if geth { "orbit-swept" } else { "orbit" }));
+        genesis.extend(register.then_some("contract"));
         run(&genesis)
     };
     let node = |byte: &str| format!("0x{}", byte.repeat(40));
@@ -235,7 +333,7 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         "--eth-genesis-validators-root",
         root,
         "--eth-fork-schedule",
-        FORKS,
+        &format!("{FORKS}{fork}"),
     ];
     let args = args.map(str::to_string).to_vec();
     let network = TestNetwork::start_with_args(NODES, args.clone(), |_| Vec::new());
@@ -247,8 +345,8 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     println!("the key is installed after {:?}", started.elapsed());
     let status = network.get(0, &format!("/pq/status/{CEREMONY}")).1;
     let field = |name: &str| status[name].as_str().unwrap().to_string();
-    let validator = validator(&field("public_key"), &field("vrf_root"));
-    assert_eq!(genesis(&validator).trim(), root);
+    let (public_key, vrf_root) = (field("public_key"), field("vrf_root"));
+    assert_eq!(genesis(&validator(&public_key, &vrf_root)).trim(), root);
     let body = json!({ "public_key": key, "genesis_validators_root": root });
     let (code, activated) = network.approved(0, "activate", body);
     assert_eq!(code, 200, "{activated}");
@@ -267,15 +365,20 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     let _devnet = Devnet;
     let gateway = format!("http://{GATEWAY}");
     let mut up = vec!["up", &dir, &gateway, &key];
-    up.extend(geth.then_some("geth"));
+    up.extend(el);
     run(&up);
+    if register {
+        let pq_data = format!("{public_key}{}", vrf_root.trim_start_matches("0x"));
+        register_key(&network, genesis_at, &pq_data);
+    }
     // The rewards of an epoch are known two epochs later. The client finds the validator's new
-    // key after the fork, so epoch 1 may be missed.
+    // key after the fork, so the fork's epoch may be missed.
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let until_genesis = Duration::from_secs(genesis_at.saturating_sub(now.as_secs()));
     println!("the devnet is up {until_genesis:?} before its genesis");
     let start = Instant::now();
-    // In the core the validator attests in every epoch, and epoch 3 is enough. Outside it the
+    // In the core the validator attests in every epoch, and the second epoch after the fork is
+    // enough. Outside it the
     // node says in each epoch whether the validator is drawn: the test goes on until it has the
     // rewards of an epoch with a duty and of one without. The node gives the rewards of an
     // epoch two epochs later and for two epochs only, so they are kept as they come.
@@ -286,8 +389,27 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
             .unwrap()
             .as_secs();
         let epoch = now.saturating_sub(genesis_at) / (32 * 6);
-        if !orbit && rewards(3).is_some() {
-            break (3, 5 * 32 - 1);
+        if !orbit && rewards(fork + 2).is_some() {
+            break (fork + 2, (fork + 4) * 32 - 1);
+        }
+        // From the fork on, a transfer for each block or two: the validator's payloads then
+        // carry transactions.
+        if register && epoch >= fork {
+            run(&["send", WITHDRAWAL_KEY, A, "1wei"]);
+        }
+        // The upgrade gave the validator the registered key, which it does only for a
+        // registration of a finalized slot.
+        let state = format!("/eth/v1/beacon/states/head/validators/{VALIDATOR}");
+        if register
+            && epoch > fork
+            && let Some(validator) = beacon("GET", &state, None)
+        {
+            let pubkey = validator["data"]["validator"]["pubkey"].as_str().unwrap();
+            let registered = pubkey.ends_with(public_key.trim_start_matches("0x"));
+            assert!(
+                registered,
+                "the upgrade did not take the registration: {validator}"
+            );
         }
         if orbit
             && epoch >= 1
@@ -312,7 +434,8 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         {
             break (with.max(without), epoch * 32 + 31);
         }
-        let limit = until_genesis + Duration::from_secs(if orbit { 60 } else { 25 } * 60);
+        let minutes = if orbit { 60 } else { 21 + 4 * fork };
+        let limit = until_genesis + Duration::from_secs(minutes * 60);
         assert!(start.elapsed() < limit, "no rewards yet: {drawn:?}");
         std::thread::sleep(Duration::from_secs(5));
     };
@@ -331,12 +454,12 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         match drawn
             .get(&epoch)
             .copied()
-            .or((!orbit && epoch == 3).then_some(true))
+            .or((!orbit && epoch == fork + 2).then_some(true))
         {
-            Some(true) if epoch >= 2 => {
+            Some(true) if epoch > fork => {
                 assert!(gwei("source") > 0 && gwei("target") > 0, "epoch {epoch}");
             }
-            Some(false) if epoch >= 2 => {
+            Some(false) if epoch > fork => {
                 let votes = ["head", "source", "target"];
                 assert!(
                     votes.iter().all(|vote| gwei(vote) == 0_i64),
@@ -388,17 +511,22 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     if geth {
         let head = execution("eth_blockNumber", json!([])).expect("the execution client");
         println!("the execution chain's head: {head}");
-        let mut withdrawals = 0;
+        let (mut withdrawals, mut transactions) = (0, 0);
         for hash in &payloads {
             let block = execution("eth_getBlockByHash", json!([hash, false]));
             let block = block.expect("the execution client");
             assert!(!block.is_null(), "no execution block {hash}");
             assert_eq!(block["miner"], A, "{block}");
             withdrawals += block["withdrawals"].as_array().map_or(0, Vec::len);
+            transactions += block["transactions"].as_array().map_or(0, Vec::len);
         }
-        println!("withdrawals in the validator's payloads: {withdrawals}");
+        println!(
+            "in the validator's payloads: {withdrawals} withdrawals, {transactions} transactions"
+        );
         // The core's balances are swept from the fork on, so the envelopes that the cluster
-        // signed are of payloads with withdrawals.
+        // signed are of payloads with withdrawals. With the registration's account sending
+        // transfers, they are of payloads with transactions.
         assert!(!orbit || withdrawals > 0);
+        assert!(!register || transactions > 0);
     }
 }
