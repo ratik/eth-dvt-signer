@@ -14,6 +14,12 @@
 //!
 //! `LODESTAR_EL=geth` runs go-ethereum as the execution client, in place of Lodestar's mock:
 //! the validator's payloads must then be blocks of its chain, which pay the policy's recipient.
+//!
+//! `LODESTAR_ORBIT=1` puts the validator outside the core, where most validators of a real
+//! network are: a core of the 16 richest validators, and an orbit of 24 drawn each epoch from
+//! the 48 others. The validator then attests about every second epoch and proposes about once
+//! an epoch. The test runs until it has the rewards of an epoch of each kind and a block of the
+//! validator, up to an hour. With `LODESTAR_EL=geth` the payloads also carry withdrawals.
 
 use crate::{
     eth2::activation,
@@ -23,6 +29,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -48,6 +55,9 @@ const EXECUTION: &str = "127.0.0.1:8545";
 const VALIDATOR: &str = "63";
 /// Its balance in gwei, 8 times a local validator's: it proposes about every ninth block.
 const BALANCE: &str = "256000000000";
+/// With `LODESTAR_ORBIT`: half of a core validator's, 16 times the others', so that it is never
+/// in the core and still proposes about once an epoch.
+const ORBIT_BALANCE: &str = "512000000000";
 /// The BLS key the validator has until the fork, which nobody signs with (epoch 0 has no duty of
 /// the cluster).
 const BLS: &str = "0xaf61f263addfb41c46d66e60ecfb598a5942f648f58718b6b4e4c92019fdb12328efbff98703134bcf28e9c1fab4bb60";
@@ -125,6 +135,14 @@ fn rewards(epoch: u64) -> Option<Value> {
     Some(answer["data"]["total_rewards"][0].clone())
 }
 
+/// Whether the validator has an attester duty in `epoch`, which is to be in the epoch's
+/// attesting set. The node answers for the current epoch and the next.
+fn attests(epoch: u64) -> Option<bool> {
+    let path = format!("/eth/v1/validator/duties/attester/{epoch}");
+    let answer = beacon("POST", &path, Some(&json!([VALIDATOR]).to_string()))?;
+    Some(!answer["data"].as_array()?.is_empty())
+}
+
 /// What the execution client answers to `method`, or why it has no result.
 fn execution(method: &str, params: Value) -> Result<Value, String> {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
@@ -183,9 +201,11 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         Ok("" | "mock") | Err(_) => false,
         Ok(other) => panic!("LODESTAR_EL={other}: geth, or mock"),
     };
+    let orbit = std::env::var_os("LODESTAR_ORBIT").is_some();
     let validator = |key: &str, vrf_root: &str| {
         let address = format!("0x02{}{}", "00".repeat(11), "11".repeat(20));
-        format!("{BLS}:{address}:{BALANCE}:{key}:{vrf_root}")
+        let balance = if orbit { ORBIT_BALANCE } else { BALANCE };
+        format!("{BLS}:{address}:{balance}:{key}:{vrf_root}")
     };
     // The nodes pin the genesis before the key exists. Its validators root is that of the BLS
     // keys (the genesis is of Heze), so the leanXMSS key goes into the same genesis later.
@@ -197,7 +217,13 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let genesis_at = time.as_secs() + delay;
     let time = genesis_at.to_string();
-    let genesis = |validator: &str| run(&["genesis", &dir, &time, validator]);
+    let genesis = |validator: &str| {
+        let mut genesis = vec!["genesis", &dir, &time, validator];
+        // With go-ethereum the core has 2,048 ETH each, and what it earns is swept: the
+        // payloads then carry withdrawals, which the mock engine does not build.
+        genesis.extend(orbit.then_some(if geth { "orbit-swept" } else { "orbit" }));
+        run(&genesis)
+    };
     let node = |byte: &str| format!("0x{}", byte.repeat(40));
     let root = genesis(&validator(&node("01"), &node("02")));
     let root = root.trim();
@@ -249,20 +275,80 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     let until_genesis = Duration::from_secs(genesis_at.saturating_sub(now.as_secs()));
     println!("the devnet is up {until_genesis:?} before its genesis");
     let start = Instant::now();
-    let paid = loop {
-        if let Some(paid) = rewards(3) {
-            break paid;
+    // In the core the validator attests in every epoch, and epoch 3 is enough. Outside it the
+    // node says in each epoch whether the validator is drawn: the test goes on until it has the
+    // rewards of an epoch with a duty and of one without. The node gives the rewards of an
+    // epoch two epochs later and for two epochs only, so they are kept as they come.
+    let (mut drawn, mut paid) = (BTreeMap::new(), BTreeMap::new());
+    let (last, slots) = loop {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let epoch = now.saturating_sub(genesis_at) / (32 * 6);
+        if !orbit && rewards(3).is_some() {
+            break (3, 5 * 32 - 1);
         }
-        let limit = until_genesis + Duration::from_secs(25 * 60);
-        assert!(start.elapsed() < limit, "no epoch 3");
+        if orbit
+            && epoch >= 1
+            && !drawn.contains_key(&epoch)
+            && let Some(duty) = attests(epoch)
+        {
+            println!("epoch {epoch}: an attester duty: {duty}");
+            drawn.insert(epoch, duty);
+        }
+        for &epoch in drawn.keys().filter(|&&epoch| epoch >= 2) {
+            if !paid.contains_key(&epoch)
+                && let Some(rewards) = rewards(epoch)
+            {
+                paid.insert(epoch, rewards);
+            }
+        }
+        // Outside the core the validator proposes about once an epoch: the test also waits for
+        // a block of it that another follows.
+        let known = |duty| paid.keys().rfind(|&epoch| drawn[epoch] == duty).copied();
+        if let (Some(with), Some(without)) = (known(true), known(false))
+            && proposals(epoch * 32 + 31).1 > 0
+        {
+            break (with.max(without), epoch * 32 + 31);
+        }
+        let limit = until_genesis + Duration::from_secs(if orbit { 60 } else { 25 } * 60);
+        assert!(start.elapsed() < limit, "no rewards yet: {drawn:?}");
         std::thread::sleep(Duration::from_secs(5));
     };
-    for epoch in 1..=3 {
-        println!("epoch {epoch}: {:?}", rewards(epoch));
+    // Read now, while `drawn` has the current epoch: what the gateway was asked so far.
+    let metrics = http::request(METRICS.parse().unwrap(), "GET", "/metrics", None, TIMEOUT);
+    let metrics = metrics.expect("the gateway's metrics").1;
+    // Only a vote a block included, with its signature, is paid; a validator that is not drawn
+    // gains and loses nothing.
+    for epoch in 1..=last {
+        let paid = paid.get(&epoch).cloned().or_else(|| rewards(epoch));
+        println!("epoch {epoch}: {paid:?}");
+        let gwei = |vote: &str| {
+            let gwei = paid.as_ref().and_then(|paid| paid[vote].as_str());
+            gwei.map_or(0, |gwei| gwei.parse().unwrap())
+        };
+        match drawn
+            .get(&epoch)
+            .copied()
+            .or((!orbit && epoch == 3).then_some(true))
+        {
+            Some(true) if epoch >= 2 => {
+                assert!(gwei("source") > 0 && gwei("target") > 0, "epoch {epoch}");
+            }
+            Some(false) if epoch >= 2 => {
+                let votes = ["head", "source", "target"];
+                assert!(
+                    votes.iter().all(|vote| gwei(vote) == 0_i64),
+                    "epoch {epoch}"
+                );
+            }
+            _ => {}
+        }
     }
     let left = network.get(0, &format!("/pq/status/{CEREMONY}")).1["leaves_remaining"].clone();
     println!("leaves remaining: {left}");
-    let (payloads, followed, built_on) = proposals(5 * 32 - 1);
+    let (payloads, followed, built_on) = proposals(slots);
     let blocks = payloads.len();
     println!(
         "blocks of the validator: {blocks}, with a block after them: {followed}, which builds on \
@@ -271,8 +357,6 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     assert!(followed > 0 && built_on == followed);
     // The cluster signed every kind of duty: the chain shows the votes and the blocks, the
     // gateway's count also the PTC votes and the proposer preferences.
-    let metrics = http::request(METRICS.parse().unwrap(), "GET", "/metrics", None, TIMEOUT);
-    let metrics = metrics.expect("the gateway's metrics").1;
     let requests = |line: &&str| line.starts_with("mpc_gateway_requests_total");
     metrics
         .lines()
@@ -282,18 +366,39 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         let signed = format!("mpc_gateway_requests_total{{type=\"{duty}\",status=\"200\"}}");
         assert!(metrics.contains(&signed), "no {duty} signed");
     }
+    // Outside the core: no vote was asked for in an epoch without a duty. An epoch with one has
+    // one attestation and at most one PTC vote, in the slot of the validator's committee.
+    if orbit {
+        let duties = drawn.values().filter(|&&duty| duty).count() as u64;
+        for vote in ["ATTESTATION", "PAYLOAD_ATTESTATION_MESSAGE"] {
+            let asked = |line: &&str| line.contains(&format!("type=\"{vote}\""));
+            let count = |line: &str| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap();
+            let asked: u64 = metrics
+                .lines()
+                .filter(requests)
+                .filter(asked)
+                .map(count)
+                .sum();
+            println!("{vote}: asked {asked} times in {duties} epochs with a duty");
+            assert!(asked <= duties, "{vote}: {asked} > {duties}");
+        }
+    }
     // With a real execution client each of those payloads is a block of its chain, and pays
     // the recipient of the registration policy, which the cluster signed the preferences for.
     if geth {
         let head = execution("eth_blockNumber", json!([])).expect("the execution client");
         println!("the execution chain's head: {head}");
+        let mut withdrawals = 0;
         for hash in &payloads {
             let block = execution("eth_getBlockByHash", json!([hash, false]));
             let block = block.expect("the execution client");
             assert!(!block.is_null(), "no execution block {hash}");
             assert_eq!(block["miner"], A, "{block}");
+            withdrawals += block["withdrawals"].as_array().map_or(0, Vec::len);
         }
+        println!("withdrawals in the validator's payloads: {withdrawals}");
+        // The core's balances are swept from the fork on, so the envelopes that the cluster
+        // signed are of payloads with withdrawals.
+        assert!(!orbit || withdrawals > 0);
     }
-    let paid = |vote: &str| paid[vote].as_str().unwrap().parse::<i64>().unwrap();
-    assert!(paid("source") > 0 && paid("target") > 0);
 }

@@ -2,9 +2,13 @@
 # The Lodestar devnet of tests/e2e/lodestar.rs (README.md). DIR keeps the network's files.
 #
 #   run.sh tools DIR                 the genesis generator and the patched Lodestar image
-#   run.sh genesis DIR TIME VALIDATOR  a genesis at TIME: 63 local validators, then VALIDATOR
-#                                    (a line of the generator's --additional-validators);
-#                                    prints its validators root
+#   run.sh genesis DIR TIME VALIDATOR [orbit]  a genesis at TIME: 63 local validators, then
+#                                    VALIDATOR (a line of the generator's
+#                                    --additional-validators); prints its validators root.
+#                                    With `orbit`: a core of 16 rich local validators and an
+#                                    orbit of 24, so that VALIDATOR can be outside the core.
+#                                    With `orbit-swept`: the same, and the core's earnings are
+#                                    withdrawn in every payload (not with the mock engine)
 #   run.sh up DIR SIGNER_URL KEY [geth]  a beacon node, the local validators' client, and the
 #                                    client of KEY, which signs at SIGNER_URL. With `geth`: a real
 #                                    execution client in place of Lodestar's mock
@@ -52,8 +56,26 @@ genesis() {
 	echo "$3" >"$1/cfg/validator.txt"
 	sed "s/@GENESIS@/$time/" "$here/config.yaml.in" >"$1/cfg/config.yaml"
 	sed "s/@GENESIS@/$(printf 0x%x "$time")/" "$here/genesis.json.in" >"$1/cfg/genesis.json"
-	printf -- '- mnemonic: "%s"\n  count: %s\n  wd_prefix: "0x02"\n  wd_address: "%s"\n' \
-		"$MNEMONIC" "$LOCAL" "$FEE_RECIPIENT" >"$1/cfg/mnemonics.yaml"
+	local_validators() { # local_validators START COUNT GWEI
+		printf -- '- mnemonic: "%s"\n  start: %s\n  count: %s\n  balance: %s\n  wd_prefix: "0x02"\n  wd_address: "%s"\n' \
+			"$MNEMONIC" "$1" "$2" "$3" "$FEE_RECIPIENT"
+	}
+	if [ "${4:-}" = orbit ] || [ "${4:-}" = orbit-swept ]; then
+		# At the fork the core is the CORE_SIZE validators with the most stake: the first 16.
+		# Every epoch the orbit is drawn from the others, VALIDATOR among them. A balance over
+		# 2,048 ETH is swept. With 2,048 ETH each the core earns over it, and every payload has
+		# withdrawals: a real execution client builds them; Lodestar's mock engine does not,
+		# and the node then refuses every envelope (WITHDRAWALS_MISMATCH), whoever proposes.
+		local core=1024000000000
+		[ "$4" = orbit ] || core=2048000000000
+		printf 'CORE_SIZE: 16\nORBIT_SIZE: 24\n' >>"$1/cfg/config.yaml"
+		{
+			local_validators 0 16 "$core"
+			local_validators 16 $((LOCAL - 16)) 32000000000
+		} >"$1/cfg/mnemonics.yaml"
+	else
+		local_validators 0 "$LOCAL" 32000000000 >"$1/cfg/mnemonics.yaml"
+	fi
 	"$1/genesis-gen" beaconchain --config "$1/cfg/config.yaml" \
 		--eth1-config "$1/cfg/genesis.json" --mnemonics "$1/cfg/mnemonics.yaml" \
 		--additional-validators "$1/cfg/validator.txt" --seed-pq-registrations \
