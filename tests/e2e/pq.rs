@@ -99,24 +99,19 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
         &message,
         &xmss::Signature::from_bytes(&proof)
     ));
-    // `pq_data` is the key, then the VRF root; the calldata has no target and no threshold
-    // unless the query names them.
+    // `pq_data` is the key, then the VRF root; the calldata is the contract's 2,394 bytes, with
+    // no threshold unless the query names one.
     let pq_data = [
         bytes(&installed[0]["public_key"]),
         bytes(&installed[0]["vrf_root"]),
     ]
     .concat();
     assert_eq!(bytes(&registered["pq_data"]), pq_data);
-    let calldata = |target: [u8; 48], threshold: [u8; 2]| {
-        [&[0xb1; 48][..], &pq_data, &target, &threshold, &proof].concat()
-    };
-    assert_eq!(bytes(&registered["calldata"]), calldata([0; 48], [0; 2]));
-    let target = format!(
-        "{registration}?target_pubkey=0x{}&sweep_threshold=258",
-        "c2".repeat(48)
-    );
-    let (_, again) = network.get(3, &target);
-    assert_eq!(bytes(&again["calldata"]), calldata([0xc2; 48], [2, 1]));
+    let calldata = |threshold: [u8; 2]| [&[0xb1; 48][..], &pq_data, &threshold, &proof].concat();
+    assert_eq!(bytes(&registered["calldata"]), calldata([0; 2]));
+    assert_eq!(calldata([0; 2]).len(), 2394);
+    let (_, again) = network.get(3, &format!("{registration}?sweep_threshold=258"));
+    assert_eq!(bytes(&again["calldata"]), calldata([2, 1]));
     assert_eq!(network.get(0, &status).1["leaves_remaining"], 125);
 
     // Every node makes the validator's RANDAO reveal alone: the same proof, under the root of

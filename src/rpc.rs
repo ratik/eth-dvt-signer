@@ -2304,9 +2304,7 @@ async fn pq_register(
 #[cfg(feature = "pq")]
 #[derive(Deserialize)]
 struct RegistrationQuery {
-    /// The BLS key of the validator to consolidate into: 48 zero bytes if none is given.
-    target_pubkey: Option<String>,
-    /// In ETH: zero if none is given.
+    /// In ETH: zero if none is given, which leaves the validator the threshold it has.
     #[serde(default)]
     sweep_threshold: u16,
 }
@@ -2315,9 +2313,10 @@ struct RegistrationQuery {
 /// EIP-8483 of the ceremony's key for a BLS validator key on a chain, once the approvers
 /// approved it (`POST /pq/register`): the proof of possession, made now by this node and the
 /// keyholders, the 80 bytes of `pq_data` (the leanXMSS key, then the VRF root), and the
-/// contract's calldata, `validator_pubkey ++ pq_data ++ target_pubkey ++ sweep_threshold ++
-/// signature`. The proof does not sign `target_pubkey` and `sweep_threshold`: they are the
-/// query's, or zero. Asked again, on any node, the proof is the same.
+/// contract's calldata of 2,394 bytes, `validator_pubkey ++ pq_data ++ sweep_threshold ++
+/// signature` (`sys-asm@38c6ece0`). The proof does not sign `sweep_threshold`: it is the
+/// query's, or zero. Asked again, on any node, the proof is the same. A consolidation is
+/// another request of the contract, without a proof: nothing of it is made here.
 #[cfg(feature = "pq")]
 async fn pq_registration(
     State(api): State<Api>,
@@ -2325,19 +2324,11 @@ async fn pq_registration(
     Query(query): Query<RegistrationQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     use crate::pq::{signing::SignError, state::registration_message};
-    let bad = |what: &str| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("{what}: 48 bytes of 0x-hex"),
-        )
-    };
-    let key = |text: &str| crate::import::unhex_array::<48>(text);
     let id = parse_id(ceremony_id)?;
-    let validator = key(&validator).ok_or_else(|| bad("validator_pubkey"))?;
-    let target = match &query.target_pubkey {
-        Some(target) => key(target).ok_or_else(|| bad("target_pubkey"))?,
-        None => [0; 48],
-    };
+    let validator = crate::import::unhex_array::<48>(&validator).ok_or((
+        StatusCode::BAD_REQUEST,
+        "validator_pubkey: 48 bytes of 0x-hex".to_string(),
+    ))?;
     let ceremony = api
         .client
         .pq_ceremony(id.clone())
@@ -2365,7 +2356,7 @@ async fn pq_registration(
     let signature = signed.signature.to_bytes();
     let pq_data = [&installed.to_bytes()[..], &vrf_root].concat();
     let threshold = query.sweep_threshold.to_le_bytes();
-    let calldata = [&validator[..], &pq_data, &target, &threshold, &signature].concat();
+    let calldata = [&validator[..], &pq_data, &threshold, &signature].concat();
     let hex = |bytes: &[u8]| format!("0x{}", hex::encode(bytes));
     Ok(Json(serde_json::json!({
         "leaf": signed.leaf,
