@@ -27,6 +27,12 @@
 //! and the upgrade to Izar, at epoch 4 then, gives the validator the key. The execution client
 //! is the go-ethereum of the post-quantum devnets, which has Bogota, or with `LODESTAR_EL=reth`
 //! their Reth. About 30 minutes.
+//!
+//! `prysm_validates_with_the_clusters_leanxmss_key` is the same test with Prysm's beacon node
+//! and validator clients (`integration/prysm`, with `prysm.patch` for the cluster's key), and
+//! `teku_validates_with_the_clusters_leanxmss_key` with Teku (`integration/teku`, `teku.patch`).
+//! They take the same options. Only Lodestar has a mock engine: their execution client is
+//! go-ethereum unless another is named.
 
 use crate::{
     eth2::activation,
@@ -43,6 +49,8 @@ use std::{
 };
 
 const CEREMONY: &str = "approved.lodestar";
+/// The client whose devnet script also serves the others' devnets.
+const LODESTAR: &str = "lodestar";
 const BEACON: &str = "127.0.0.1:9596";
 const GATEWAY: &str = "127.0.0.1:9100";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -81,8 +89,10 @@ const FEE: &str = "0.0005ether";
 const WITHDRAWAL: &str = "19e7e376e7c213b7e7e7e46cc70a5dd086daff2a";
 const WITHDRAWAL_KEY: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 
-fn run(args: &[&str]) -> String {
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/integration/lodestar/run.sh");
+/// Runs the devnet script of `client`. Lodestar's also makes the genesis and sends the
+/// transactions of every client's devnet.
+fn run(client: &str, args: &[&str]) -> String {
+    let script = format!("{}/integration/{client}/run.sh", env!("CARGO_MANIFEST_DIR"));
     let output = Command::new(script).args(args).output().unwrap();
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "run.sh {args:?}: {error}");
@@ -90,12 +100,12 @@ fn run(args: &[&str]) -> String {
 }
 
 /// Stops the devnet's containers, unless `LODESTAR_KEEP` is set.
-struct Devnet;
+struct Devnet(&'static str);
 
 impl Drop for Devnet {
     fn drop(&mut self) {
         if std::env::var_os("LODESTAR_KEEP").is_none() {
-            run(&["down"]);
+            run(self.0, &["down"]);
         }
     }
 }
@@ -173,11 +183,19 @@ fn register_key(network: &TestNetwork, genesis_at: u64, pq_data: &str) {
     // The proof does not sign the sweep threshold: the query names it, in ETH.
     let calldata = format!("{registration}?sweep_threshold=1024");
     let calldata = network.get(1, &calldata).1["calldata"].clone();
-    // The execution chain moves from the genesis on.
+    // The execution chain moves from the genesis on. go-ethereum gives no receipt before it has
+    // indexed its first blocks.
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    std::thread::sleep(Duration::from_secs(
-        (genesis_at + 9).saturating_sub(now.as_secs()),
-    ));
+    let limit = Duration::from_secs(genesis_at.saturating_sub(now.as_secs()) + 120);
+    let start = Instant::now();
+    let head = || {
+        let head = execution("eth_blockNumber", json!([])).ok()?;
+        u64::from_str_radix(head.as_str()?.trim_start_matches("0x"), 16).ok()
+    };
+    while head().is_none_or(|head| head < 2) {
+        assert!(start.elapsed() < limit, "no execution block");
+        std::thread::sleep(Duration::from_secs(1));
+    }
     let calldata = calldata.as_str().unwrap();
     // The contract does check the proof: it takes this call, and not the same one with one bit
     // of the signature changed.
@@ -192,7 +210,7 @@ fn register_key(network: &TestNetwork, genesis_at: u64, pq_data: &str) {
     assert_eq!(call(calldata), Ok(json!("0x")));
     let refused = call(&changed).expect_err("a changed proof");
     println!("the contract refuses a changed proof: {refused}");
-    let receipt = run(&["send", WITHDRAWAL_KEY, CONTRACT, FEE, calldata]);
+    let receipt = run(LODESTAR, &["send", WITHDRAWAL_KEY, CONTRACT, FEE, calldata]);
     let receipt: Value = serde_json::from_str(&receipt).unwrap();
     assert_eq!(receipt["status"], "0x1", "{receipt}");
     println!(
@@ -270,6 +288,26 @@ fn proposals(last: u64) -> (Vec<Value>, usize, usize) {
 #[test]
 #[ignore = "Docker, a Lodestar image and 15 minutes"]
 fn lodestar_validates_with_the_clusters_leanxmss_key() {
+    validates(LODESTAR);
+}
+
+/// The same with Prysm's beacon node and validator clients (`integration/prysm`): the client of
+/// the cluster's key has `prysm.patch`.
+#[test]
+#[ignore = "Docker, Prysm's images and 15 minutes"]
+fn prysm_validates_with_the_clusters_leanxmss_key() {
+    validates("prysm");
+}
+
+/// The same with Teku (`integration/teku`): one process is the beacon node, the local validators
+/// and, with `teku.patch`, the client of the cluster's key.
+#[test]
+#[ignore = "Docker, Teku's image and 15 minutes"]
+fn teku_validates_with_the_clusters_leanxmss_key() {
+    validates("teku");
+}
+
+fn validates(client: &'static str) {
     let dir = PathBuf::from(std::env::var_os("LODESTAR_DIR").expect("LODESTAR_DIR"));
     let dir = dir.canonicalize().unwrap().display().to_string();
     // As `run.sh up` reads it. Another name would start the mock, and fail the test at its end.
@@ -279,7 +317,8 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         // The contract's requests reach the beacon chain from Bogota on.
         _ if register => Some("bogota"),
         Ok("geth") => Some("geth"),
-        Ok("" | "mock") | Err(_) => None,
+        // Only Lodestar has a mock engine.
+        Ok("" | "mock") | Err(_) => (client != LODESTAR).then_some("geth"),
         Ok(other) => panic!("LODESTAR_EL={other}: geth, reth, or mock"),
     };
     let geth = el.is_some();
@@ -320,7 +359,7 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         // payloads then carry withdrawals, which the mock engine does not build.
         genesis.extend(orbit.then_some(if geth { "orbit-swept" } else { "orbit" }));
         genesis.extend(register.then_some("contract"));
-        run(&genesis)
+        run(LODESTAR, &genesis)
     };
     let node = |byte: &str| format!("0x{}", byte.repeat(40));
     let root = genesis(&validator(&node("01"), &node("02")));
@@ -362,11 +401,11 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     let url = |node| format!("http://{}", network.http_addr(node));
     let nodes: Vec<_> = network.all().into_iter().map(url).collect();
     let _gateway = Gateway::start(&nodes, &args);
-    let _devnet = Devnet;
+    let _devnet = Devnet(client);
     let gateway = format!("http://{GATEWAY}");
     let mut up = vec!["up", &dir, &gateway, &key];
     up.extend(el);
-    run(&up);
+    run(client, &up);
     if register {
         let pq_data = format!("{public_key}{}", vrf_root.trim_start_matches("0x"));
         register_key(&network, genesis_at, &pq_data);
@@ -395,7 +434,7 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
         // From the fork on, a transfer for each block or two: the validator's payloads then
         // carry transactions.
         if register && epoch >= fork {
-            run(&["send", WITHDRAWAL_KEY, A, "1wei"]);
+            run(LODESTAR, &["send", WITHDRAWAL_KEY, A, "1wei"]);
         }
         // The upgrade gave the validator the registered key, which it does only for a
         // registration of a finalized slot.
@@ -494,7 +533,9 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
     if orbit {
         let duties = drawn.values().filter(|&&duty| duty).count() as u64;
         for vote in ["ATTESTATION", "PAYLOAD_ATTESTATION_MESSAGE"] {
-            let asked = |line: &&str| line.contains(&format!("type=\"{vote}\""));
+            // Signed ones: before the fork Prysm's client asks for the validator's BLS key,
+            // which the cluster does not have.
+            let asked = |line: &&str| line.contains(&format!("type=\"{vote}\",status=\"200\""));
             let count = |line: &str| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap();
             let asked: u64 = metrics
                 .lines()
@@ -502,7 +543,7 @@ fn lodestar_validates_with_the_clusters_leanxmss_key() {
                 .filter(asked)
                 .map(count)
                 .sum();
-            println!("{vote}: asked {asked} times in {duties} epochs with a duty");
+            println!("{vote}: signed {asked} times in {duties} epochs with a duty");
             assert!(asked <= duties, "{vote}: {asked} > {duties}");
         }
     }

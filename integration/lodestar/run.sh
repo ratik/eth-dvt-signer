@@ -17,6 +17,9 @@
 #                                    With `geth`: a real execution client in place of Lodestar's
 #                                    mock. With `bogota` or `reth`: the go-ethereum or the Reth
 #                                    of the post-quantum devnets
+#   run.sh generator DIR             the genesis generator alone
+#   run.sh el DIR geth|bogota|reth   the execution client alone, for another client's devnet
+#                                    (integration/prysm)
 #   run.sh send KEY TO VALUE [DATA]  a transaction of the account of the private KEY, through
 #                                    the execution client; prints its receipt
 #   run.sh down
@@ -42,8 +45,8 @@ MNEMONIC="giant issue aisle success illegal bike spike question tent bar rely ar
 RANGE=0:4095
 FEE_RECIPIENT=0x1111111111111111111111111111111111111111
 
-tools() {
-	mkdir -p "$1/go" "$1/image"
+generator() {
+	mkdir -p "$1/go"
 	if [ ! -x "$1/genesis-gen" ]; then
 		[ -d "$1/src" ] || git clone -q https://github.com/ethpandaops/eth-beacon-genesis "$1/src"
 		git -C "$1/src" checkout -q "$GENESIS_COMMIT"
@@ -51,6 +54,11 @@ tools() {
 			-e GOCACHE=/w/go/cache -e GOMODCACHE=/w/go/mod "$GO_IMAGE" \
 			go build -o /w/genesis-gen ./cmd/eth-genesis-state-generator
 	fi
+}
+
+tools() {
+	generator "$1"
+	mkdir -p "$1/image"
 	# The image has the compiled packages only and no compiler: the patch's changes are
 	# made to the compiled files.
 	local file
@@ -123,31 +131,37 @@ lodestar() { # lodestar NAME ARGS...
 	docker run -d --name "$name" --network host -v "$dir/cfg:/cfg:ro" "$IMAGE" "$@" >/dev/null
 }
 
+el() { # el DIR geth|bogota|reth
+	# Its chain starts from the genesis that the beacon state has the hash of, and the beacon
+	# node drives it over the engine API. No peers. JSON-RPC for the test.
+	local dir="$1"
+	docker rm -f pql-el >/dev/null 2>&1 || true
+	rm -rf "$dir/el"
+	mkdir -p "$dir/el"
+	python3 -c 'import secrets; print(secrets.token_hex(32))' >"$dir/cfg/jwt.hex"
+	local el=(docker run -d --name pql-el --network host -u "$(id -u):$(id -g)" -v "$dir:/w")
+	local ports=(--port 30399 --authrpc.addr 127.0.0.1 --authrpc.port 8551 --authrpc.jwtsecret /w/cfg/jwt.hex
+		--http --http.addr 127.0.0.1 --http.port 8545 --http.api eth)
+	if [ "$2" = reth ]; then
+		"${el[@]}" "$RETH" node --chain /w/cfg/genesis.json --datadir /w/el --log.file.directory /w/el/logs \
+			--disable-discovery "${ports[@]}" >/dev/null
+	else
+		local geth="$GETH"
+		[ "$2" = geth ] || geth="$GETH_BOGOTA"
+		docker run --rm -u "$(id -u):$(id -g)" -v "$dir:/w" "$geth" init --datadir /w/el /w/cfg/genesis.json \
+			>"$dir/geth-init.log" 2>&1
+		# A full sync: with the default, a snap sync, it waits for a head to sync to and takes
+		# no payload.
+		"${el[@]}" "$geth" --datadir /w/el --networkid 3151908 --syncmode full --nodiscover --maxpeers 0 \
+			"${ports[@]}" >/dev/null
+	fi
+}
+
 up() {
 	local dir="$1" engine=(--execution.engineMock)
 	down
 	if [ -n "${4:-}" ]; then
-		# Its chain starts from the genesis that the beacon state has the hash of, and the
-		# beacon node drives it over the engine API. No peers. JSON-RPC for the test.
-		rm -rf "$dir/el"
-		mkdir -p "$dir/el"
-		python3 -c 'import secrets; print(secrets.token_hex(32))' >"$dir/cfg/jwt.hex"
-		local el=(docker run -d --name pql-el --network host -u "$(id -u):$(id -g)" -v "$dir:/w")
-		local ports=(--port 30399 --authrpc.addr 127.0.0.1 --authrpc.port 8551 --authrpc.jwtsecret /w/cfg/jwt.hex
-			--http --http.addr 127.0.0.1 --http.port 8545 --http.api eth)
-		if [ "$4" = reth ]; then
-			"${el[@]}" "$RETH" node --chain /w/cfg/genesis.json --datadir /w/el --log.file.directory /w/el/logs \
-				--disable-discovery "${ports[@]}" >/dev/null
-		else
-			local geth="$GETH"
-			[ "$4" = geth ] || geth="$GETH_BOGOTA"
-			docker run --rm -u "$(id -u):$(id -g)" -v "$dir:/w" "$geth" init --datadir /w/el /w/cfg/genesis.json \
-				>"$dir/geth-init.log" 2>&1
-			# A full sync: with the default, a snap sync, it waits for a head to sync to and
-			# takes no payload.
-			"${el[@]}" "$geth" --datadir /w/el --networkid 3151908 --syncmode full --nodiscover --maxpeers 0 \
-				"${ports[@]}" >/dev/null
-		fi
+		el "$dir" "$4"
 		engine=(--execution.urls http://127.0.0.1:8551 --jwtSecret /cfg/jwt.hex)
 	fi
 	lodestar pql-bn beacon --dataDir /tmp/bn --paramsFile /cfg/config.yaml --genesisStateFile /cfg/genesis.ssz \
@@ -169,6 +183,6 @@ send() {
 
 down() { docker rm -f pql-bn pql-local pql-signer pql-el >/dev/null 2>&1 || true; }
 
-command="${1:?tools|genesis|up|send|down}"
+command="${1:?tools|generator|genesis|el|up|send|down}"
 shift
 "$command" "$@"

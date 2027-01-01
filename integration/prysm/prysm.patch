@@ -1,0 +1,465 @@
+diff --git a/cmd/validator/flags/flags.go b/cmd/validator/flags/flags.go
+index cf887a6..587fa96 100644
+--- a/cmd/validator/flags/flags.go
++++ b/cmd/validator/flags/flags.go
+@@ -465,6 +465,14 @@ var (
+ 		Name:  "xmss-cache-url",
+ 		Usage: "PQ fork only. Published leanXMSS tree caches of the keys of the network, one record per ERC-8517 account: an HTTP(S) URL, a file URI or a path. The keystores of --xmss-keys-dir load their trees from it in place of building them.",
+ 	}
++	PQExternalSignerURLFlag = &cli.StringFlag{
++		Name:  "pq-external-signer-url",
++		Usage: "PQ fork only. URL of a remote signer with Web3Signer's API that holds the leanXMSS and VRF keys of the validators of --pq-external-signer-public-keys, their leaves and their slashing protection. Used in place of local keys.",
++	}
++	PQExternalSignerPublicKeysFlag = &cli.StringFlag{
++		Name:  "pq-external-signer-public-keys",
++		Usage: "PQ fork only. Comma separated XMSS public keys of the validators of --pq-external-signer-url, each in hex as 40 bytes, or as 48 bytes with 8 zero bytes first.",
++	}
+ 	InitSigningProtectionFlag = &cli.BoolFlag{
+ 		Name:  "init-signing-protection",
+ 		Usage: "PQ fork only. Before the PQ fork, an empty signing protection record is always created for a validator without one. Once the PQ fork is active, the validator client refuses to start instead, unless this flag is set. Only for new keys: a key that signed before may sign twice at one XMSS leaf.",
+diff --git a/cmd/validator/main.go b/cmd/validator/main.go
+index 2fcb438..c611b03 100644
+--- a/cmd/validator/main.go
++++ b/cmd/validator/main.go
+@@ -93,6 +93,8 @@ var appFlags = []cli.Flag{
+ 	flags.PQAccountsFlag,
+ 	flags.XMSSKeysDirFlag,
+ 	flags.XMSSSecretsDirFlag,
++	flags.PQExternalSignerURLFlag,
++	flags.PQExternalSignerPublicKeysFlag,
+ 	flags.InitSigningProtectionFlag,
+ 	flags.XMSSLeavesFlag,
+ 	flags.XMSSCacheURLFlag,
+diff --git a/cmd/validator/usage.go b/cmd/validator/usage.go
+index 752343d..eb9feeb 100644
+--- a/cmd/validator/usage.go
++++ b/cmd/validator/usage.go
+@@ -128,6 +128,8 @@ var appHelpFlagGroups = []flagGroup{
+ 			flags.PQAccountsFlag,
+ 			flags.XMSSKeysDirFlag,
+ 			flags.XMSSSecretsDirFlag,
++			flags.PQExternalSignerURLFlag,
++			flags.PQExternalSignerPublicKeysFlag,
+ 			flags.InitSigningProtectionFlag,
+ 			flags.XMSSLeavesFlag,
+ 			flags.XMSSCacheURLFlag,
+diff --git a/validator/client/pq_duties.go b/validator/client/pq_duties.go
+index b6b7105..791afa5 100644
+--- a/validator/client/pq_duties.go
++++ b/validator/client/pq_duties.go
+@@ -11,6 +11,7 @@ import (
+ 	"github.com/OffchainLabs/prysm/v7/cmd/validator/flags"
+ 
+ 	"github.com/OffchainLabs/methodical-ssz/ssz"
++	"github.com/OffchainLabs/prysm/v7/api/server/structs"
+ 	"github.com/OffchainLabs/prysm/v7/beacon-chain/core/signing"
+ 	fieldparams "github.com/OffchainLabs/prysm/v7/config/fieldparams"
+ 	"github.com/OffchainLabs/prysm/v7/config/params"
+@@ -21,6 +22,7 @@ import (
+ 	"github.com/OffchainLabs/prysm/v7/validator/client/iface"
+ 	"github.com/sirupsen/logrus"
+ 	"google.golang.org/protobuf/proto"
++	leanpq "leanvm.org/go"
+ )
+ 
+ // pqSignedPreferencesSlotsKept is the number of proposal slots before the last signed one whose signed proposer
+@@ -140,7 +142,10 @@ func (v *validator) submitAttestationPQ(ctx context.Context, slot primitives.Slo
+ 	}
+ 
+ 	signingStart := time.Now()
+-	signature, err := v.pqSigner.SignAttestation(xmssKey, data.Source.Epoch, data.Target.Epoch, root)
++	signature, err := v.pqSign(ctx, pubKey, slot, "ATTESTATION", "attestation", structs.AttDataFromConsensus(data), root,
++		func() (leanpq.XmssSignature, error) {
++			return v.pqSigner.SignAttestation(xmssKey, data.Source.Epoch, data.Target.Epoch, root)
++		})
+ 	if err != nil {
+ 		return fmt.Errorf("sign attestation: %w", err)
+ 	}
+@@ -210,12 +215,19 @@ func (v *validator) proposeBlockPQ(ctx context.Context, slot primitives.Slot, pu
+ 		return fmt.Errorf("slot %d is beyond the last VRF slot", slot)
+ 	}
+ 
+-	proof, err := keys.VRF.Proof(uint32(slot)) // #nosec G115 -- Checked above.
+-	if err != nil {
+-		return fmt.Errorf("VRF proof, check --%s: %w", flags.VRFSlotsFlag.Name, err)
+-	}
++	var randaoReveal []byte
++	if v.pqRemoteURL != "" {
++		if randaoReveal, err = v.pqRemoteVRFProof(ctx, pubKey, slot); err != nil {
++			return fmt.Errorf("VRF proof: %w", err)
++		}
++	} else {
++		proof, err := keys.VRF.Proof(uint32(slot)) // #nosec G115 -- Checked above.
++		if err != nil {
++			return fmt.Errorf("VRF proof, check --%s: %w", flags.VRFSlotsFlag.Name, err)
++		}
+ 
+-	randaoReveal := proof[:]
++		randaoReveal = proof[:]
++	}
+ 
+ 	graffiti, err := v.Graffiti(ctx, pubKey)
+ 	if err != nil {
+@@ -254,7 +266,17 @@ func (v *validator) proposeBlockPQ(ctx context.Context, slot primitives.Slot, pu
+ 		return fmt.Errorf("block signing root: %w", err)
+ 	}
+ 
+-	signature, err := v.pqSigner.SignBlock(xmssKey, slot, root)
++	// A remote signer signs the header of the block, as Web3Signer does.
++	bodyRoot, err := block.Body.HashTreeRoot()
++	if err != nil {
++		return fmt.Errorf("block body root: %w", err)
++	}
++
++	header := structs.BeaconBlockHeaderFromConsensus(&ethpb.BeaconBlockHeader{
++		Slot: block.Slot, ProposerIndex: block.ProposerIndex, ParentRoot: block.ParentRoot, StateRoot: block.StateRoot, BodyRoot: bodyRoot[:],
++	})
++	signature, err := v.pqSign(ctx, pubKey, slot, "BLOCK_V2", "beacon_block", pqVersioned("block_header", header), root,
++		func() (leanpq.XmssSignature, error) { return v.pqSigner.SignBlock(xmssKey, slot, root) })
+ 	if err != nil {
+ 		return fmt.Errorf("sign block: %w", err)
+ 	}
+@@ -272,7 +294,13 @@ func (v *validator) proposeBlockPQ(ctx context.Context, slot primitives.Slot, pu
+ 		return fmt.Errorf("envelope signing root: %w", err)
+ 	}
+ 
+-	signature, err = v.pqSigner.Sign(xmssKey, root)
++	envelopeJSON, err := structs.ExecutionPayloadEnvelopePQFromConsensus(envelope)
++	if err != nil {
++		return fmt.Errorf("envelope: %w", err)
++	}
++
++	signature, err = v.pqSign(ctx, pubKey, slot, "EXECUTION_PAYLOAD_ENVELOPE", "execution_payload_envelope", pqVersioned("data", envelopeJSON), root,
++		func() (leanpq.XmssSignature, error) { return v.pqSigner.Sign(xmssKey, root) })
+ 	if err != nil {
+ 		return fmt.Errorf("sign envelope: %w", err)
+ 	}
+@@ -311,12 +339,14 @@ func (v *validator) signPayloadAttestationPQ(ctx context.Context, pubKey [fieldp
+ 		return nil, fmt.Errorf("payload attestation signing root: %w", err)
+ 	}
+ 
+-	signature, err := v.pqSigner.Sign(xmssKey, root)
++	signature, err := v.pqSign(ctx, pubKey, data.Slot, "PAYLOAD_ATTESTATION_MESSAGE", "payload_attestation_message",
++		pqVersioned("data", structs.PayloadAttestationDataFromConsensus(data)), root,
++		func() (leanpq.XmssSignature, error) { return v.pqSigner.Sign(xmssKey, root) })
+ 	if err != nil {
+ 		return nil, fmt.Errorf("sign payload attestation: %w", err)
+ 	}
+ 
+-	return signature[:], nil
++	return signature, nil
+ }
+ 
+ // signProposerPreferencesPQ signs `preferences`, the proposer preferences of the validator whose BLS public key is
+@@ -344,7 +374,9 @@ func (v *validator) signProposerPreferencesPQ(
+ 		return nil, fmt.Errorf("proposer preferences signing root: %w", err)
+ 	}
+ 
+-	signature, err := v.pqSigner.Sign(xmssKey, root)
++	signature, err := v.pqSign(ctx, pubKey, preferences.ProposalSlot, "PROPOSER_PREFERENCES", "proposer_preferences",
++		pqVersioned("data", structs.ProposerPreferencesFromConsensus(preferences)), root,
++		func() (leanpq.XmssSignature, error) { return v.pqSigner.Sign(xmssKey, root) })
+ 	if err != nil {
+ 		return nil, fmt.Errorf("sign proposer preferences: %w", err)
+ 	}
+diff --git a/validator/client/pq_keys.go b/validator/client/pq_keys.go
+index 57ea7e7..1c30261 100644
+--- a/validator/client/pq_keys.go
++++ b/validator/client/pq_keys.go
+@@ -21,6 +21,7 @@ import (
+ 	"github.com/OffchainLabs/prysm/v7/validator/keymanager"
+ 	"github.com/OffchainLabs/prysm/v7/validator/pqkeys"
+ 	"github.com/OffchainLabs/prysm/v7/validator/xmsssigner"
++	"github.com/ethereum/go-ethereum/common/hexutil"
+ 	"github.com/sirupsen/logrus"
+ 	"github.com/tyler-smith/go-bip39"
+ )
+@@ -32,6 +33,8 @@ type pqKeysConfig struct {
+ 	accounts     string
+ 	keysDir      string
+ 	secretsDir   string
++	signerURL    string
++	signerKeys   string
+ 
+ 	initSigningProtection bool
+ 	dataDir               string
+@@ -52,7 +55,7 @@ func newPQKeys(cfg pqKeysConfig) (*pqkeys.Registry, error) {
+ 		return nil, nil
+ 	}
+ 
+-	hasPQKeys := cfg.keysDir != "" || cfg.secretsDir != "" || cfg.mnemonicFile != "" || cfg.accounts != ""
++	hasPQKeys := cfg.keysDir != "" || cfg.secretsDir != "" || cfg.mnemonicFile != "" || cfg.accounts != "" || cfg.signerURL != ""
+ 	if !hasPQKeys && config.PQForkEpoch > 0 {
+ 		return nil, nil
+ 	}
+@@ -67,6 +70,17 @@ func newPQKeys(cfg pqKeysConfig) (*pqkeys.Registry, error) {
+ 	}
+ 
+ 	keys := pqkeys.Config{ChainID: config.DepositChainID, XMSSLeaves: xmssLeaves, VRFSlots: vrfSlots}
++	// A remote signer holds the keys: the registry has their names only.
++	if cfg.signerURL != "" {
++		for key := range strings.SplitSeq(cfg.signerKeys, ",") {
++			xmss, err := hexutil.Decode(strings.TrimSpace(key))
++			if err != nil || (len(xmss) != fieldparams.XMSSPubkeyLength && len(xmss) != fieldparams.BLSPubkeyLength) {
++				return nil, fmt.Errorf("--%s: %q is no XMSS public key", flags.PQExternalSignerPublicKeysFlag.Name, key)
++			}
++			keys.Remote = append(keys.Remote, pqkeys.ClientPubkey([fieldparams.XMSSPubkeyLength]byte(xmss[len(xmss)-fieldparams.XMSSPubkeyLength:])))
++		}
++		return pqkeys.NewRegistry(keys), nil
++	}
+ 	if cfg.dataDir != "" {
+ 		keys.CacheDir = filepath.Join(cfg.dataDir, pqkeys.CacheDirName)
+ 	}
+@@ -282,7 +296,8 @@ func (v *validator) syncPQSigner(ctx context.Context) error {
+ 	store := v.pqSigner.Protection()
+ 	for _, pubkey := range v.pqKeys.Pubkeys() {
+ 		keys, ok := v.pqKeys.Keys(pubkey)
+-		if !ok {
++		// The remote signer has the leaves and the slashing protection of its keys.
++		if !ok || keys.XMSS == nil {
+ 			continue
+ 		}
+ 
+diff --git a/validator/client/pq_remote.go b/validator/client/pq_remote.go
+new file mode 100644
+index 0000000..11cf1f9
+--- /dev/null
++++ b/validator/client/pq_remote.go
+@@ -0,0 +1,128 @@
++package client
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"time"
++
++	fieldparams "github.com/OffchainLabs/prysm/v7/config/fieldparams"
++	"github.com/OffchainLabs/prysm/v7/consensus-types/primitives"
++	"github.com/OffchainLabs/prysm/v7/validator/keymanager/remote-web3signer/types"
++	"github.com/ethereum/go-ethereum/common/hexutil"
++	leanpq "leanvm.org/go"
++)
++
++// pqRemoteVersion is the version of the objects a remote signer signs: the validators sign with XMSS keys from Izar on.
++const pqRemoteVersion = "IZAR"
++
++var pqRemoteClient = &http.Client{Timeout: 10 * time.Second}
++
++// pqVersioned is an object of a signing request that names its fork.
++func pqVersioned(field string, value any) map[string]any {
++	return map[string]any{"version": pqRemoteVersion, field: value}
++}
++
++// pqSign returns the XMSS signature of the validator named `pubKey` over `root`, the signing root of `object` at
++// `slot`.
++//
++// With --pq-external-signer-url, the remote signer makes it: the request is Web3Signer's, of type `kind` with `object`
++// in `field`, so that the signer checks what it signs and keeps the leaves and the slashing protection of the key.
++// Without, `local` signs.
++func (v *validator) pqSign(
++	ctx context.Context,
++	pubKey [fieldparams.BLSPubkeyLength]byte,
++	slot primitives.Slot,
++	kind, field string,
++	object any,
++	root [32]byte,
++	local func() (leanpq.XmssSignature, error),
++) ([]byte, error) {
++	if v.pqRemoteURL == "" {
++		signature, err := local()
++		return signature[:], err
++	}
++
++	genesisValidatorsRoot, err := v.db.GenesisValidatorsRoot(ctx)
++	if err != nil {
++		return nil, fmt.Errorf("genesis validators root: %w", err)
++	}
++
++	forkInfo, err := types.MapForkInfo(slot, genesisValidatorsRoot)
++	if err != nil {
++		return nil, fmt.Errorf("fork info: %w", err)
++	}
++
++	body, err := json.Marshal(map[string]any{"type": kind, "fork_info": forkInfo, "signingRoot": hexutil.Encode(root[:]), field: object})
++	if err != nil {
++		return nil, fmt.Errorf("marshal the %s request: %w", kind, err)
++	}
++
++	var signed struct {
++		Signature hexutil.Bytes `json:"signature"`
++	}
++	url := fmt.Sprintf("%s/api/v1/eth2/sign/%#x", v.pqRemoteURL, pubKey)
++	if err := pqRemoteCall(ctx, http.MethodPost, url, body, &signed); err != nil {
++		return nil, err
++	}
++
++	if len(signed.Signature) != fieldparams.XMSSSignatureLength {
++		return nil, fmt.Errorf("the remote signer answered a signature of %d bytes", len(signed.Signature))
++	}
++
++	return signed.Signature, nil
++}
++
++// pqRemoteVRFProof returns the VRF proof of `slot` of the validator named `pubKey`, which the remote signer makes
++// from the VRF seed it holds: the secret of the slot, then its branch.
++func (v *validator) pqRemoteVRFProof(ctx context.Context, pubKey [fieldparams.BLSPubkeyLength]byte, slot primitives.Slot) ([]byte, error) {
++	var answer struct {
++		Proof []hexutil.Bytes `json:"proof"`
++	}
++	url := fmt.Sprintf("%s/pq/vrf/%#x/%d", v.pqRemoteURL, pubKey, slot)
++	if err := pqRemoteCall(ctx, http.MethodGet, url, nil, &answer); err != nil {
++		return nil, err
++	}
++
++	var proof []byte
++	for _, node := range answer.Proof {
++		proof = append(proof, node...)
++	}
++	if len(answer.Proof) != fieldparams.VRFProofLength || len(proof) != fieldparams.VRFProofLength*fieldparams.VRFNodeLength {
++		return nil, fmt.Errorf("the remote signer answered a VRF proof of %d nodes and %d bytes", len(answer.Proof), len(proof))
++	}
++
++	return proof, nil
++}
++
++func pqRemoteCall(ctx context.Context, method, url string, body []byte, answer any) error {
++	request, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
++	if err != nil {
++		return fmt.Errorf("remote signer request: %w", err)
++	}
++	request.Header.Set("Content-Type", "application/json")
++	request.Header.Set("Accept", "application/json")
++
++	response, err := pqRemoteClient.Do(request)
++	if err != nil {
++		return fmt.Errorf("remote signer: %w", err)
++	}
++	defer func() { _ = response.Body.Close() }()
++
++	content, err := io.ReadAll(response.Body)
++	if err != nil {
++		return fmt.Errorf("remote signer answer: %w", err)
++	}
++	if response.StatusCode != http.StatusOK {
++		return fmt.Errorf("the remote signer answered %d: %s", response.StatusCode, content)
++	}
++
++	if err := json.Unmarshal(content, answer); err != nil {
++		return fmt.Errorf("remote signer answer: %w", err)
++	}
++
++	return nil
++}
+diff --git a/validator/client/service.go b/validator/client/service.go
+index a5ba339..1b535ea 100644
+--- a/validator/client/service.go
++++ b/validator/client/service.go
+@@ -2,6 +2,7 @@ package client
+ 
+ import (
+ 	"context"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/OffchainLabs/prysm/v7/api"
+@@ -93,6 +94,8 @@ type Config struct {
+ 	PQAccounts              string
+ 	XMSSKeysDir             string
+ 	XMSSSecretsDir          string
++	PQExternalSignerURL     string
++	PQExternalSignerKeys    string
+ 	XMSSLeaves              string
+ 	XMSSCacheURL            string
+ 	VRFSlots                string
+@@ -120,7 +123,7 @@ func NewValidatorService(ctx context.Context, cfg *Config) (*ValidatorService, e
+ 		distributed:             cfg.Distributed,
+ 		disableDutiesPolling:    cfg.DisableDutiesPolling,
+ 		stateless:               cfg.Stateless,
+-		pqKeys:                  pqKeysConfig{mnemonicFile: cfg.PQMnemonicFile, accounts: cfg.PQAccounts, keysDir: cfg.XMSSKeysDir, secretsDir: cfg.XMSSSecretsDir, initSigningProtection: cfg.InitSigningProtection, dataDir: cfg.DataDir, xmssLeaves: cfg.XMSSLeaves, xmssCacheURL: cfg.XMSSCacheURL, vrfSlots: cfg.VRFSlots},
++		pqKeys:                  pqKeysConfig{mnemonicFile: cfg.PQMnemonicFile, accounts: cfg.PQAccounts, keysDir: cfg.XMSSKeysDir, secretsDir: cfg.XMSSSecretsDir, signerURL: cfg.PQExternalSignerURL, signerKeys: cfg.PQExternalSignerKeys, initSigningProtection: cfg.InitSigningProtection, dataDir: cfg.DataDir, xmssLeaves: cfg.XMSSLeaves, xmssCacheURL: cfg.XMSSCacheURL, vrfSlots: cfg.VRFSlots},
+ 		closeClientFunc:         cfg.CloseClientFunc,
+ 		maxHealthChecks:         cfg.MaxHealthChecks,
+ 		dutyAwareShutdown:       newDutyAwareShutdownTracker(),
+@@ -234,6 +237,7 @@ func (v *ValidatorService) Start() {
+ 		pqKeys:                       pqKeys,
+ 		pqInitSigningProtection:      v.pqKeys.initSigningProtection,
+ 		pqDataDir:                    v.pqKeys.dataDir,
++		pqRemoteURL:                  strings.TrimRight(v.pqKeys.signerURL, "/"),
+ 		web3SignerConfig:             v.web3SignerConfig,
+ 		proposerSettings:             v.proposerSettings,
+ 		signedValidatorRegistrations: make(map[[fieldparams.BLSPubkeyLength]byte]*ethpb.SignedValidatorRegistrationV1),
+diff --git a/validator/client/validator.go b/validator/client/validator.go
+index d65bf4d..2352002 100644
+--- a/validator/client/validator.go
++++ b/validator/client/validator.go
+@@ -137,6 +137,7 @@ type validator struct {
+ 	pqSignedPreferences          pqSignedPreferences                          // Proposer preferences signed with XMSS keys, to submit them again.
+ 	pqRegistrationLogs           map[[fieldparams.BLSPubkeyLength]byte]string // Last logged registration status of each validator. Not guarded by a lock.
+ 	pqDataDir                    string
++	pqRemoteURL                  string // A remote signer holds the leanXMSS and VRF keys: see pq_remote.go.
+ 	graffiti                     []byte
+ 	genesisTime                  time.Time
+ 	genesisTimeLock              sync.RWMutex // guards genesisTime writes against GenesisTime readers
+diff --git a/validator/node/node.go b/validator/node/node.go
+index 1970d8f..f459399 100644
+--- a/validator/node/node.go
++++ b/validator/node/node.go
+@@ -508,6 +508,8 @@ func (c *ValidatorClient) registerValidatorService(cliCtx *cli.Context) error {
+ 		PQAccounts:              cliCtx.String(flags.PQAccountsFlag.Name),
+ 		XMSSKeysDir:             cliCtx.String(flags.XMSSKeysDirFlag.Name),
+ 		XMSSSecretsDir:          cliCtx.String(flags.XMSSSecretsDirFlag.Name),
++		PQExternalSignerURL:     cliCtx.String(flags.PQExternalSignerURLFlag.Name),
++		PQExternalSignerKeys:    cliCtx.String(flags.PQExternalSignerPublicKeysFlag.Name),
+ 		InitSigningProtection:   cliCtx.Bool(flags.InitSigningProtectionFlag.Name),
+ 		DataDir:                 cliCtx.String(cmd.DataDirFlag.Name),
+ 		XMSSLeaves:              cliCtx.String(flags.XMSSLeavesFlag.Name),
+diff --git a/validator/pqkeys/registry.go b/validator/pqkeys/registry.go
+index c7f33d1..903d05a 100644
+--- a/validator/pqkeys/registry.go
++++ b/validator/pqkeys/registry.go
+@@ -28,6 +28,7 @@ type Config struct {
+ 	VRFSlots   Range
+ 	CacheDir   string          // Empty for no cache on disk.
+ 	XMSSCache  *PublishedCache // Nil for none.
++	Remote     []Pubkey        // Keys of a remote signer, used in place of the mnemonic and the keystores when set.
+ }
+ 
+ // Registry holds the keys of the validators, by the 48 byte public key the validator client names them with: the zero
+@@ -54,6 +55,15 @@ func (r *Registry) Load(ctx context.Context) error {
+ 		return nil
+ 	}
+ 
++	// A key of a remote signer has no secret key and no VRF root here.
++	for _, pubkey := range r.cfg.Remote {
++		r.keys[pubkey] = &Keys{Name: "remote signer"}
++		r.pubkeys = append(r.pubkeys, pubkey)
++	}
++	if len(r.pubkeys) > 0 {
++		return nil
++	}
++
+ 	start := time.Now()
+ 	sources, err := r.cfg.sources()
+ 	if err != nil {
+@@ -152,7 +162,7 @@ func (r *Registry) CheckRegistration(xmss xmssPubkey, root vrfRoot) error {
+ 		return ErrUnknownXMSSKey
+ 	}
+ 
+-	if keys.VRFRoot != root {
++	if keys.XMSS != nil && keys.VRFRoot != root {
+ 		return fmt.Errorf("%w: registered %#x, local %#x", ErrVRFRootMismatch, root, keys.VRFRoot)
+ 	}
+ 
+@@ -165,7 +175,7 @@ func (r *Registry) CheckVRFRoot(pubkey Pubkey, root vrfRoot) {
+ 	defer r.mu.Unlock()
+ 
+ 	keys, ok := r.keys[pubkey]
+-	if !ok || keys.VRFRoot == root || r.warned[pubkey] {
++	if !ok || keys.XMSS == nil || keys.VRFRoot == root || r.warned[pubkey] {
+ 		return
+ 	}
+ 	r.warned[pubkey] = true

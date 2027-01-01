@@ -113,10 +113,10 @@ verifier of `lean-xmss@627950c`). About 27 minutes. The test:
 
 Run on 2026-12-31 (`b3eb359`), each passed in 27 minutes:
 
-- go-ethereum (`137e737c`): the registration cost 746,763 gas and was in the beacon state at
+- go-ethereum (`137e737c`): the registration cost 746,762 gas and was in the beacon state at
   slot 4, with the threshold of 1,024; the call with a changed proof reverted. After the fork
-  the chain paid the validator's votes of epochs 5 and 6, and has 15 of its blocks, each built
-  on, with 10 transactions in their payloads; the gateway answered 15 blocks, 15 envelopes, 18
+  the chain paid the validator's votes of epochs 5 and 6, and has 14 of its blocks, each built
+  on, with 8 transactions in their payloads; the gateway answered 14 blocks, 14 envelopes, 16
   proposer preferences, 3 attestations and 3 PTC votes.
 - Reth (`84dbb92c`), before the test had the call with a changed proof: 746,660 gas, in the
   state at slot 3 with the threshold; epochs 5 and 6 paid; 16 blocks, each built on, with 10
@@ -139,7 +139,9 @@ Before the fork the validator does no duty: nobody signs with its BLS key here.
   neither.
 
 The same network against sealed nodes on SEV-SNP, by hand:
-[docs/pq-quickstart.md](../../docs/pq-quickstart.md).
+[docs/pq-quickstart.md](../../docs/pq-quickstart.md). The same test with Prysm's node and
+validator clients, and with Teku: [../prysm](../prysm/README.md), [../teku](../teku/README.md),
+whose devnets take their genesis and their execution client from this `run.sh`.
 
 Not covered: the validator's duties with its BLS key before the fork, by the same cluster; a
 consolidation through the contract; an execution client other than go-ethereum and Reth.
