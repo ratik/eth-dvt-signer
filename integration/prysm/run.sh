@@ -7,7 +7,8 @@
 #   run.sh up DIR SIGNER_URL KEY [geth|bogota|reth]  an execution client (go-ethereum unless
 #                                  named), Prysm's beacon node, its client for the 63 local
 #                                  validators, and the patched client of KEY, which signs at
-#                                  SIGNER_URL
+#                                  SIGNER_URL, as does the BLS key that the validator has until
+#                                  the fork
 #   run.sh down
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -65,8 +66,8 @@ up() {
 		--pq-mnemonic-file /cfg/mnemonic.txt --pq-accounts "0:$((LOCAL - 1))" --xmss-leaves "$RANGE" --vrf-slots "$RANGE" >/dev/null
 	# KEY's client has no key of its own. A client finds its validators by their BLS keys and
 	# changes to the XMSS keys at the fork, so it gets the validator's BLS key too, as a key of
-	# the same signer: here the signer does not have it, and the validator does nothing until
-	# the fork.
+	# the same signer. A signer that does not have it answers 404, and the validator then does
+	# nothing until the fork.
 	"${run[@]}" --name pqp-signer "$IMAGE" "${client[@]}" --validators-external-signer-url "$2" \
 		--validators-external-signer-public-keys "$(cut -d: -f1 "$dir/cfg/validator.txt")" \
 		--pq-external-signer-url "$2" --pq-external-signer-public-keys "$3" >/dev/null

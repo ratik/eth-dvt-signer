@@ -15,11 +15,11 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// The lost keyholder.
-const D: usize = 3;
+pub(crate) const D: usize = 3;
 /// The node that takes its share: a follower.
-const E: usize = FOLLOWER;
+pub(crate) const E: usize = FOLLOWER;
 /// The keyholder that is made to answer no signing step, to show that E's openings count.
-const C: usize = 2;
+pub(crate) const C: usize = 2;
 /// A slot of the test key's VRF tree.
 const SLOT: u64 = 700;
 
@@ -37,24 +37,24 @@ fn test_dir(name: &str) -> PathBuf {
 }
 
 /// The approval file of node `node` (`--approved-reshares`).
-fn approvals(dir: &Path, node: usize) -> PathBuf {
+pub(crate) fn approvals(dir: &Path, node: usize) -> PathBuf {
     dir.join(format!("approved-reshares-{node}"))
 }
 
 /// While it exists, C answers no signing step (it keeps voting).
-fn silence(dir: &Path) -> PathBuf {
+pub(crate) fn silence(dir: &Path) -> PathBuf {
     dir.join("no-partials-c")
 }
 
 /// Four voters with an installed leanXMSS key, each with an approval file that approves nothing
 /// yet, and a follower.
-struct Cluster {
-    network: TestNetwork,
-    dir: PathBuf,
-    ceremony: &'static str,
-    key: xmss::PublicKey,
+pub(crate) struct Cluster {
+    pub(crate) network: TestNetwork,
+    pub(crate) dir: PathBuf,
+    pub(crate) ceremony: &'static str,
+    pub(crate) key: xmss::PublicKey,
     /// Every node's consensus identity: a node that is stopped does not say it.
-    identities: Vec<String>,
+    pub(crate) identities: Vec<String>,
 }
 
 impl Drop for Cluster {
@@ -134,7 +134,7 @@ impl Cluster {
         }
     }
 
-    fn status(&self, node: usize) -> Value {
+    pub(crate) fn status(&self, node: usize) -> Value {
         let (code, status) = self
             .network
             .get(node, &format!("/pq/status/{}", self.ceremony));
@@ -144,7 +144,7 @@ impl Cluster {
 
     /// The index of the share that the node `node` got in the ceremony: its place among the
     /// ceremony's keyholders, which are in the order of their identities.
-    fn share(&self, node: usize) -> usize {
+    pub(crate) fn share(&self, node: usize) -> usize {
         let keyholders = self.status(0)["participants"].clone();
         let keyholders = keyholders.as_array().unwrap();
         let at = keyholders
@@ -167,7 +167,7 @@ impl Cluster {
     }
 
     /// The operators of `nodes` approve the key's holders `after` a replacement.
-    fn approve(&self, nodes: &[usize], after: &[usize]) {
+    pub(crate) fn approve(&self, nodes: &[usize], after: &[usize]) {
         let after: Vec<String> = after
             .iter()
             .map(|node| self.identities[*node].clone())
@@ -180,7 +180,7 @@ impl Cluster {
 
     /// The approvers replace the holder `old` by `new`: a node drafts it, and the draft is what
     /// they sign. The drafted request.
-    fn replace(&self, via: usize, old: usize, new: usize) -> Value {
+    pub(crate) fn replace(&self, via: usize, old: usize, new: usize) -> Value {
         self.replace_with(via, (old, new), None)
     }
 
@@ -212,7 +212,7 @@ impl Cluster {
 
     /// Waits until every node of `nodes` has `holder` for the share that `first` got in the
     /// ceremony.
-    fn wait_holder(&self, nodes: &[usize], first: usize, holder: usize) {
+    pub(crate) fn wait_holder(&self, nodes: &[usize], first: usize, holder: usize) {
         let (index, holder) = (self.share(first), &self.identities[holder]);
         self.network.wait_until("the share to change hands", || {
             let has = |node: &usize| self.status(*node)["holders"][index] == json!(holder);
@@ -249,7 +249,12 @@ impl Cluster {
     }
 
     /// Whether node `node` gives a VRF proof of [`SLOT`] under the manifest's root.
-    fn proves(&self, node: usize) -> bool {
+    pub(crate) fn proves(&self, node: usize) -> bool {
+        self.proves_slot(node, SLOT)
+    }
+
+    /// Whether it gives one of `slot`: a node gives none far ahead of its clock.
+    pub(crate) fn proves_slot(&self, node: usize, slot: u64) -> bool {
         let root = self.status(0)["vrf_root"].as_str().unwrap().to_string();
         let root: vrf::Node = hex::decode(root.trim_start_matches("0x"))
             .unwrap()
@@ -257,7 +262,7 @@ impl Cluster {
             .unwrap();
         let (code, body) = self
             .network
-            .get(node, &format!("/pq/vrf/{}/{SLOT}", self.ceremony));
+            .get(node, &format!("/pq/vrf/{}/{slot}", self.ceremony));
         if code != 200 {
             assert_eq!(code, 404, "node {node}: {body}");
             return false;
@@ -269,7 +274,7 @@ impl Cluster {
             .map(|node| hex::decode(node.as_str().unwrap().trim_start_matches("0x")).unwrap())
             .map(|node| node.try_into().unwrap())
             .collect();
-        assert!(vrf::verify(&root, SLOT, &proof), "node {node}: {body}");
+        assert!(vrf::verify(&root, slot, &proof), "node {node}: {body}");
         true
     }
 }

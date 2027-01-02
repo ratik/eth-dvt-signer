@@ -36,8 +36,9 @@ What the run showed of Prysm:
 - A client finds its validators by their BLS keys and changes to the XMSS keys at the fork. One
   that has no BLS key waits for keys and never changes. So the patched client also gets the
   validator's BLS key, as a key of the same remote signer
-  (`--validators-external-signer-url`). In this devnet the cluster does not have that key: until
-  the fork the gateway answers 404 to the client's BLS requests, and the validator does no duty.
+  (`--validators-external-signer-url`). Without `LODESTAR_REGISTER=1` the cluster does not have
+  that key: until the fork the gateway answers 404 to the client's BLS requests, and the
+  validator does no duty. With it the cluster has the key and signs (below).
 - Unlike Lodestar's, the client serves the validator in the epoch of the fork too.
 - `validator wallet recover` takes the last newline of the mnemonic file as a part of the
   mnemonic: `run.sh` gives it a file without one.
@@ -77,5 +78,22 @@ the start of epoch 3, Prysm's client of the local validators got no answer in ti
 node and proposed no more blocks. The cluster's key has no part in the chain until the fork. The
 cause is not found out, and the second run did not show it again.
 
-Not covered: the validator's BLS key held by the same cluster, so that it signs before the fork
-too.
+With `LODESTAR_REGISTER=1` the cluster also has the validator's BLS key, imported, and signs
+with it until the fork: the migration of a validator that exists
+([../lodestar](../lodestar/README.md)). Run on 2027-01-02 (go-ethereum `137e737c`): passed in 27
+minutes. With the BLS key the chain paid the votes of epochs 1 and 2, and the gateway signed 4
+attestations, 4 aggregates, 13 blocks, 13 RANDAO reveals, 4 PTC votes, 13 proposer preferences,
+126 sync committee messages, 190 contributions and 2,064 selection proofs. With the leanXMSS
+key it paid the votes of epochs 4, 5 and 6 and has 11 blocks, each built on. Two things of
+Prysm before the fork:
+
+- Its blocks have no payloads. The client cannot make the request for Heze's envelope to a
+  remote signer: "could not map execution requests: execution requests is nil"
+  (`MapExecutionPayloadEnvelope` reads Gloas's requests, and a Heze envelope has another field).
+  No request reaches the gateway. It is so for any Web3Signer, and it is not patched here. The
+  test does not require the envelope or the payloads of Prysm before the fork.
+- Of its 13 blocks 10 are in the chain, in 5 of the 7 slots of epochs 1 and 2. A block takes
+  two signatures of the cluster there, the RANDAO reveal and then the block, about 320 ms each,
+  and Prysm's node had the blocks 1.9 to 2.2 s into their slots, where a block of the devnet's
+  6-second slots is due at 1.5 s. After the fork the reveal is a VRF proof that one node gives,
+  and every block was in time.

@@ -200,6 +200,15 @@ order, on SEV-SNP: [pq-quickstart.md](pq-quickstart.md).
 6. A keyholder is lost for good: `pq-replace` gives its share to another node. Each keyholder
    that helps needs its operator's line in `--approved-reshares` first
    ([resharing.md](resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)).
+7. A key's leaves run out (`leaves_remaining` in `GET /pq/status`): the nodes then answer `412`
+   (`no_leaf_left`), and the validator signs nothing more. After Izar the chain takes no new key
+   for a validator, so the next key is a new validator's. `pq-start` makes it and `activate`
+   activates it; its deposit names eight zero bytes and the key as the public key, and has the
+   VRF root in the first 40 bytes of the signature field (nothing signs a deposit after Izar).
+   The old validator leaves by a withdrawal request of EIP-7002 with an amount of zero, from its
+   withdrawal address: no key signs it, so a validator whose key has ended can still leave. Do
+   it before the leaves end: a new validator is active only epochs after its deposit (ten on the
+   test's devnet: [integration/lodestar](../integration/lodestar/README.md)).
 
 Keyholders are the committee at `pq-start`: no reshare or reconfiguration moves a leanXMSS key,
 and only `pq-replace` changes who holds a share of it.

@@ -22,27 +22,28 @@ index 38d609f..543bb34 100644
    }
  }
 diff --git a/validator/client/src/main/java/tech/pegasys/teku/validator/client/ValidatorClientService.java b/validator/client/src/main/java/tech/pegasys/teku/validator/client/ValidatorClientService.java
-index 5b205e7..2a1c504 100644
+index 5b205e7..a990ce2 100644
 --- a/validator/client/src/main/java/tech/pegasys/teku/validator/client/ValidatorClientService.java
 +++ b/validator/client/src/main/java/tech/pegasys/teku/validator/client/ValidatorClientService.java
-@@ -549,15 +549,18 @@ public class ValidatorClientService extends Service {
+@@ -549,15 +549,19 @@ public class ValidatorClientService extends Service {
  
    /**
     * PQ validators sign with XMSS keys derived from local BLS keys, which an external signer does
 -   * not hold.
 +   * not hold: it can only have a validator's XMSS key itself, named in 48 bytes, eight zero bytes
-+   * and the key.
++   * and the key. Its BLS keys sign until Izar, so some XMSS key must be named with them.
     */
    @VisibleForTesting
    static void checkNoExternalSignerOnPq(final Spec spec, final ValidatorConfig validatorConfig) {
++    final List<String> keys = validatorConfig.getValidatorExternalSignerPublicKeySources();
      if (spec.isMilestoneSupported(SpecMilestone.IZAR)
 -        && !validatorConfig.getValidatorExternalSignerPublicKeySources().isEmpty()) {
-+        && !validatorConfig.getValidatorExternalSignerPublicKeySources().stream()
-+            .allMatch(source -> source.matches("0x0{16}[0-9a-fA-F]{80}"))) {
++        && !keys.isEmpty()
++        && keys.stream().noneMatch(source -> source.matches("0x0{16}[0-9a-fA-F]{80}"))) {
        throw new InvalidConfigurationException(
 -          "An external signer cannot sign for validators on a network with PQ: "
 -              + "PQ validators sign with XMSS keys derived from local keystores");
-+          "An external signer cannot sign with BLS keys for validators on a network with PQ: "
++          "An external signer with BLS keys only cannot sign for validators on a network with PQ: "
 +              + "PQ validators sign with XMSS keys derived from local keystores, "
 +              + "or with XMSS keys of the external signer, each named 0x, 16 zeros and the key");
      }
