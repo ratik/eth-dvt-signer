@@ -496,6 +496,47 @@ fn the_post_quantum_fork_is_read_with_pq_only() {
     assert!(parse(&envelope).is_err());
 }
 
+/// Heze is the fork before Izar: a validator signs in it with its BLS key, a migrating one until
+/// the upgrade. Its objects are Gloas's, but for the envelope: the execution requests have the
+/// key registrations already, as Izar's.
+#[test]
+fn the_fork_before_the_post_quantum_one_is_read_with_pq_only() {
+    let mut block = fixture("block_v2_electra.json");
+    block["beacon_block"]["version"] = json!("HEZE");
+    let mut ptc = gloas_fixture("web3signer_payload_attestation_message.json");
+    ptc["payload_attestation_message"]["version"] = json!("heze");
+    let mut aggregate = fixture("aggregate_and_proof_electra.json");
+    let data = aggregate["aggregate_and_proof"].take();
+    aggregate["type"] = json!("AGGREGATE_AND_PROOF_V2");
+    aggregate["aggregate_and_proof"] = json!({ "version": "HEZE", "data": data });
+    for request in [&block, &ptc, &aggregate] {
+        assert_eq!(parse(request).is_ok(), cfg!(feature = "pq"), "{request}");
+    }
+    if let Ok(aggregate) = parse(&aggregate) {
+        let gloas = matches!(
+            aggregate.duty,
+            Duty::AggregateAndProof(AggregateAndProof::Gloas(_))
+        );
+        assert!(gloas, "{:?}", aggregate.duty);
+    }
+    // The envelope: Izar's form and its root, not Gloas's.
+    let mut envelope = gloas_fixture("web3signer_execution_payload_envelope.json");
+    envelope["execution_payload_envelope"]["version"] = json!("HEZE");
+    assert!(parse(&envelope).is_err());
+    let izar: Value =
+        serde_json::from_str(include_str!("fixtures/izar/ExecutionPayloadEnvelope.json")).unwrap();
+    let case = &izar["cases"][1];
+    envelope["execution_payload_envelope"]["data"] = case["value"].clone();
+    let parsed = parse(&envelope).map(|request| match request.duty {
+        Duty::ExecutionPayloadEnvelope(summary) => format!("0x{}", hex::encode(summary.root())),
+        duty => panic!("an envelope: {duty:?}"),
+    });
+    assert_eq!(parsed.is_ok(), cfg!(feature = "pq"));
+    if let Ok(root) = parsed {
+        assert_eq!(json!(root), case["root"]);
+    }
+}
+
 /// A Gloas object must be exactly `{"version": "GLOAS", "data": ...}`, its data exactly the
 /// specification's.
 #[test]

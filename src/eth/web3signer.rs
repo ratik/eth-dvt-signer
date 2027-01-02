@@ -33,7 +33,7 @@ pub const BLOCK_HEADER_VERSIONS: &[&str] = &[
     "FULU",
     GLOAS,
     #[cfg(feature = "pq")]
-    "HEZE",
+    HEZE,
     #[cfg(feature = "pq")]
     IZAR,
 ];
@@ -45,14 +45,24 @@ const ELECTRA_AGGREGATE_VERSIONS: [&str; 2] = ["ELECTRA", "FULU"];
 /// The version of the Gloas objects (`{"version": "GLOAS", "data": ...}`) and of a Gloas
 /// `AGGREGATE_AND_PROOF_V2` (Electra's shape, rooted progressively).
 const GLOAS: &str = "GLOAS";
+/// The fork before Izar, which a validator signs in with its BLS key: Gloas's objects, but for
+/// the envelope, whose execution requests are Izar's already.
+#[cfg(feature = "pq")]
+const HEZE: &str = "HEZE";
 #[cfg(feature = "pq")]
 const IZAR: &str = "IZAR";
+/// `AGGREGATE_AND_PROOF_V2` versions with the Gloas form. Izar has no aggregates.
+const GLOAS_AGGREGATE_VERSIONS: &[&str] = &[
+    GLOAS,
+    #[cfg(feature = "pq")]
+    HEZE,
+];
 /// The versions of a PTC vote and of proposer preferences, which the later forks leave as Gloas
 /// has them.
 const GLOAS_VERSIONS: &[&str] = &[
     GLOAS,
     #[cfg(feature = "pq")]
-    "HEZE",
+    HEZE,
     #[cfg(feature = "pq")]
     IZAR,
 ];
@@ -284,11 +294,12 @@ fn envelope_summary(body: &Value) -> Result<EnvelopeSummary, ParseError> {
     const KIND: &str = "EXECUTION_PAYLOAD_ENVELOPE";
     const NAME: &str = "execution_payload_envelope";
     #[cfg(feature = "pq")]
-    if body[NAME]["version"]
-        .as_str()
-        .is_some_and(|version| version.eq_ignore_ascii_case(IZAR))
-    {
-        return gloas::<super::izar::ExecutionPayloadEnvelope>(body, KIND, NAME, &[IZAR])?
+    if body[NAME]["version"].as_str().is_some_and(|version| {
+        [HEZE, IZAR]
+            .iter()
+            .any(|fork| version.eq_ignore_ascii_case(fork))
+    }) {
+        return gloas::<super::izar::ExecutionPayloadEnvelope>(body, KIND, NAME, &[HEZE, IZAR])?
             .summary()
             .map_err(|err| ParseError::Invalid(err.to_string()));
     }
@@ -375,7 +386,7 @@ pub fn parse_request(body: &[u8]) -> Result<Request, ParseError> {
                     versioned.data,
                     "aggregate_and_proof.data",
                 )?))
-            } else if version == GLOAS {
+            } else if GLOAS_AGGREGATE_VERSIONS.contains(&version) {
                 AggregateAndProof::Gloas(Box::new(object(
                     versioned.data,
                     "aggregate_and_proof.data",

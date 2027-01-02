@@ -192,9 +192,14 @@ is a validator key of its own, beside the BLS keys:
   ([gateway.md](gateway.md)).
 - **Forks.** A devnet's `--eth-fork-schedule` may go on after Gloas with `heze` and `izar`
   (the post-quantum fork, with PQ Orbit: consensus-specs v1.7.3). `BLOCK_V2`,
-  `PAYLOAD_ATTESTATION_MESSAGE` and `PROPOSER_PREFERENCES` take the versions `HEZE` and `IZAR`;
-  `EXECUTION_PAYLOAD_ENVELOPE` takes `IZAR`, whose envelope has Heze's two lists of key
-  registrations among its execution requests (`eth::izar`).
+  `PAYLOAD_ATTESTATION_MESSAGE`, `PROPOSER_PREFERENCES` and `EXECUTION_PAYLOAD_ENVELOPE` take the
+  versions `HEZE` and `IZAR`. The envelope of either has Heze's two lists of key registrations
+  among its execution requests (`eth::izar`), and is not read in Gloas's form.
+  `AGGREGATE_AND_PROOF_V2` takes `HEZE`, in Gloas's form; Izar has no aggregates.
+- **Before the fork.** In Heze a validator signs with its BLS key, every duty as in Gloas. A
+  validator that moves to a leanXMSS key is signed for by the same cluster on both sides of the
+  fork: the BLS key until Izar, the leanXMSS key from it
+  ([the run](../integration/lodestar/README.md)).
 - **Validator client.** None asks a remote signer for these signatures yet. The `orb-devnet-1`
   clients of Lodestar, Prysm and Teku do with a small patch each
   ([integration/lodestar](../integration/lodestar/README.md),
