@@ -736,7 +736,7 @@ drawn into the orbit was signed in these runs.
 
 - A second validator client, Prysm's `orb-devnet-1` (`dd5846af`), with its own beacon node
   ([integration/prysm](../../integration/prysm/README.md)): the same test and checks, in the
-  core, outside it, with the whole VRF tree, and with the registration through the contract. Its patch is 220 lines:
+  core, outside it, with the whole VRF tree, and with the registration through the contract. Its patch is 223 lines:
   Prysm makes the signatures in six places of one file, and has JSON forms of the five
   objects already. Its client finds a validator by its BLS key and changes to the XMSS key at
   the fork by itself, which Lodestar's does not: it serves the fork's epoch too.

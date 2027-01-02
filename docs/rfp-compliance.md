@@ -2,7 +2,7 @@
 
 How eth-dvt-signer meets the appendix of the Lido RFP
 [open Ethereum validator signers for on-prem and isolated hardware](https://research.lido.fi/t/rfp-open-ethereum-validator-signers-for-on-prem-and-isolated-hardware/12209).
-State as of 2026-12-31. Amendment 1 (2026-12-14, [post 21](https://research.lido.fi/t/12209/21)) makes leanXMSS required: [below](#amendment-1-leanxmss).
+State as of 2027-01-01. Amendment 1 (2026-12-14, [post 21](https://research.lido.fi/t/12209/21)) makes leanXMSS required: [below](#amendment-1-leanxmss).
 
 Status: **Met** (done and tested), **Gap** (met, with a limit named in the row), **Partial**, **Planned**.
 

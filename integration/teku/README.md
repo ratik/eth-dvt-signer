@@ -26,6 +26,8 @@ With `LODESTAR_ORBIT=1 LODESTAR_EL=geth` (the validator outside the core, and wi
 payloads), run on 2026-12-31: passed in 23 minutes. A duty in epochs 2, 3 and 4 and none in 1, 5
 and 6; epochs 2, 3 and 4 paid, epoch 5 without an entry; 5 blocks of the validator, each built
 on, with 5 withdrawals in their payloads; the gateway signed 3 attestations and 3 PTC votes.
+Again on 2027-01-01, with each signed vote checked against the duty of its epoch: passed in 17
+minutes, a duty in epochs 1 and 2 and none in 3 and 4, votes signed in epochs 1 and 2.
 
 With `LODESTAR_REGISTER=1` (the key registered through the EIP-8483 contract, Izar at epoch 4,
 the go-ethereum of `hegota-devnet-1`), run on 2026-12-31: passed in 27 minutes. The contract

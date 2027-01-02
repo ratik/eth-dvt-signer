@@ -30,11 +30,11 @@ FEE_RECIPIENT=0x1111111111111111111111111111111111111111
 tools() {
 	"$lodestar" generator "$1"
 	mkdir -p "$1/teku-gradle" "$1/teku-image"
-	if [ ! -d "$1/teku" ]; then
-		git init -q "$1/teku"
+	# Fetched unless it is there: after a fetch that failed, the next call fetches again.
+	git init -q "$1/teku"
+	git -C "$1/teku" cat-file -e "$TEKU^{commit}" 2>/dev/null ||
 		git -C "$1/teku" fetch -q --depth 1 https://github.com/Consensys-Incorporated/teku "$TEKU"
-	fi
-	git -C "$1/teku" checkout -q -f FETCH_HEAD
+	git -C "$1/teku" checkout -q -f "$TEKU"
 	git -C "$1/teku" clean -q -f -d
 	git -C "$1/teku" apply "$here/teku.patch"
 	# The patch is in the validator client alone: its jar takes the place of the image's.
@@ -94,4 +94,6 @@ down() { docker rm -f pqt-bn pql-el >/dev/null 2>&1 || true; }
 
 command="${1:?tools|up|down}"
 shift
+# DIR as an absolute path: Docker takes a relative one for the name of a volume.
+[ $# -eq 0 ] || { mkdir -p "$1" && set -- "$(cd "$1" && pwd)" "${@:2}"; }
 "$command" "$@"

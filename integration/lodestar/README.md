@@ -10,7 +10,7 @@ through the EIP-8483 contract on the running chain (below).
 
 ```sh
 integration/lodestar/run.sh tools DIR      # the genesis generator and the patched image
-LODESTAR_DIR=DIR cargo test --release --features test-hooks,pq --test e2e lodestar -- --ignored --nocapture
+LODESTAR_DIR=DIR cargo test --release --features test-hooks,pq --test e2e lodestar_validates -- --ignored --nocapture
 ```
 
 The test (`tests/e2e/lodestar.rs`, about 17 minutes) makes the key by a dealer ceremony of four
@@ -75,8 +75,8 @@ one without, and a block of the validator with another after it; up to an hour. 
 that:
 
 - an epoch with a duty is paid, and an epoch without one brings no reward and no penalty;
-- the gateway was asked for no more attestations and PTC votes than there were epochs with a
-  duty.
+- the gateway signed no attestation and no PTC vote of an epoch without a duty, and no more of
+  each than there were epochs with one (its request log has the slot of each).
 
 Run on 2026-12-31 (`b3eb359`): passed in 17 minutes. A duty in epochs 1, 3 and 4 and none in
 epoch 2; epoch 3 paid, epoch 2 without an entry; 3 blocks of the validator, each built on; the
@@ -86,8 +86,10 @@ core).
 With `LODESTAR_EL=geth` too, the core validators have 2,048 ETH each: what they earn is swept,
 so every payload carries withdrawals, and the test requires one in the validator's own payloads.
 Run on 2026-12-31: passed in 18 minutes, a duty in epochs 1, 2 and 5 and none in 3 and 4, epoch
-2 paid, one block of the validator, built on, with a withdrawal in its payload. Not with the
-mock: its payloads have no withdrawals, and the node then refuses the envelope of every proposer
+2 paid, one block of the validator, built on, with a withdrawal in its payload. Again on
+2027-01-01, with each signed vote checked against the duty of its epoch: passed in 17 minutes, a
+duty in epochs 1, 3 and 4 and none in 2, votes signed in epochs 3 and 4. Not with the mock: its
+payloads have no withdrawals, and the node then refuses the envelope of every proposer
 (`WITHDRAWALS_MISMATCH`). So with the mock the core has 1,024 ETH each and nothing is swept.
 
 `LODESTAR_REGISTER=1` registers the key through the EIP-8483 contract, as a validator of a

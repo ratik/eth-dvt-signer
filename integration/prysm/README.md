@@ -21,7 +21,7 @@ block of the execution chain. The gateway answered 8 blocks, 8 envelopes, 13 pro
 preferences, 4 attestations and 4 PTC votes, each with a signature; 986 leaves were left of
 1,024, one for the ceremony and 37 signed.
 
-- `prysm.patch`: what Prysm needs, on `dd5846af`: 220 lines in ten files. Stock Prysm signs with
+- `prysm.patch`: what Prysm needs, on `dd5846af`: 223 lines in ten files. Stock Prysm signs with
   local leanXMSS keys only. With the patch, `--pq-external-signer-url` and
   `--pq-external-signer-public-keys` name a remote signer with Web3Signer's API and its keys.
   From Izar on the client sends it each duty as a signing request (the attestation data, the
@@ -57,6 +57,8 @@ With `LODESTAR_ORBIT=1 LODESTAR_EL=geth` (the validator outside the core, and wi
 payloads), run on 2026-12-31: passed in 23 minutes. A duty in epochs 1, 5 and 6 and none in 2, 3,
 4 and 7; epochs 1 and 5 paid, epochs 2, 3 and 4 with zeros; 4 blocks of the validator, each built
 on, with 3 withdrawals in their payloads; the gateway signed 3 attestations and 3 PTC votes.
+Again on 2027-01-01, with each signed vote checked against the duty of its epoch: passed in 18
+minutes, a duty in epochs 2, 4 and 5 and none in 1 and 3, votes signed in epochs 2 and 4.
 
 With `LODESTAR_VRF_DEPTH=full` (the validator's whole VRF tree, 2^32 slots), run
 on 2026-12-31: passed in 1 hour 46 minutes, the key on every node after 62. The chain paid the

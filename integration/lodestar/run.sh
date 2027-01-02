@@ -185,4 +185,6 @@ down() { docker rm -f pql-bn pql-local pql-signer pql-el >/dev/null 2>&1 || true
 
 command="${1:?tools|generator|genesis|el|up|send|down}"
 shift
+# DIR as an absolute path: Docker takes a relative one for the name of a volume.
+case "$command" in send | down) ;; *) mkdir -p "$1" && set -- "$(cd "$1" && pwd)" "${@:2}" ;; esac
 "$command" "$@"

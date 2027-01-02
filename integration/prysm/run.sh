@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The Prysm devnet of tests/e2e/lodestar.rs with PQ_CLIENT=prysm (README.md). DIR keeps the
-# network's files; its genesis is made by ../lodestar/run.sh.
+# The Prysm devnet of tests/e2e/lodestar.rs (README.md). DIR keeps the network's files; its
+# genesis is made by ../lodestar/run.sh.
 #
 #   run.sh tools DIR               the genesis generator, and Prysm's validator client with
 #                                  prysm.patch, built from source into an image
@@ -27,11 +27,11 @@ FEE_RECIPIENT=0x1111111111111111111111111111111111111111
 tools() {
 	"$lodestar" generator "$1"
 	mkdir -p "$1/prysm-go" "$1/prysm-image"
-	if [ ! -d "$1/prysm" ]; then
-		git init -q "$1/prysm"
+	# Fetched unless it is there: after a fetch that failed, the next call fetches again.
+	git init -q "$1/prysm"
+	git -C "$1/prysm" cat-file -e "$PRYSM^{commit}" 2>/dev/null ||
 		git -C "$1/prysm" fetch -q --depth 1 https://github.com/OffchainLabs/prysm "$PRYSM"
-	fi
-	git -C "$1/prysm" checkout -q -f FETCH_HEAD
+	git -C "$1/prysm" checkout -q -f "$PRYSM"
 	git -C "$1/prysm" clean -q -f -d
 	git -C "$1/prysm" apply "$here/prysm.patch"
 	# A plain build, as Prysm's Dockerfile has it: its leanVM module ships the library.
@@ -76,4 +76,6 @@ down() { docker rm -f pqp-bn pqp-local pqp-signer pql-el >/dev/null 2>&1 || true
 
 command="${1:?tools|up|down}"
 shift
+# DIR as an absolute path: Docker takes a relative one for the name of a volume.
+[ $# -eq 0 ] || { mkdir -p "$1" && set -- "$(cd "$1" && pwd)" "${@:2}"; }
 "$command" "$@"

@@ -163,10 +163,18 @@ index b6b7105..791afa5 100644
  		return nil, fmt.Errorf("sign proposer preferences: %w", err)
  	}
 diff --git a/validator/client/pq_keys.go b/validator/client/pq_keys.go
-index 57ea7e7..1c30261 100644
+index 57ea7e7..6b72063 100644
 --- a/validator/client/pq_keys.go
 +++ b/validator/client/pq_keys.go
-@@ -21,6 +21,7 @@ import (
+@@ -1,6 +1,7 @@
+ package client
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"errors"
+ 	"fmt"
+@@ -21,6 +22,7 @@ import (
  	"github.com/OffchainLabs/prysm/v7/validator/keymanager"
  	"github.com/OffchainLabs/prysm/v7/validator/pqkeys"
  	"github.com/OffchainLabs/prysm/v7/validator/xmsssigner"
@@ -174,7 +182,7 @@ index 57ea7e7..1c30261 100644
  	"github.com/sirupsen/logrus"
  	"github.com/tyler-smith/go-bip39"
  )
-@@ -32,6 +33,8 @@ type pqKeysConfig struct {
+@@ -32,6 +34,8 @@ type pqKeysConfig struct {
  	accounts     string
  	keysDir      string
  	secretsDir   string
@@ -183,7 +191,7 @@ index 57ea7e7..1c30261 100644
  
  	initSigningProtection bool
  	dataDir               string
-@@ -52,7 +55,7 @@ func newPQKeys(cfg pqKeysConfig) (*pqkeys.Registry, error) {
+@@ -52,7 +56,7 @@ func newPQKeys(cfg pqKeysConfig) (*pqkeys.Registry, error) {
  		return nil, nil
  	}
  
@@ -192,7 +200,7 @@ index 57ea7e7..1c30261 100644
  	if !hasPQKeys && config.PQForkEpoch > 0 {
  		return nil, nil
  	}
-@@ -67,6 +70,17 @@ func newPQKeys(cfg pqKeysConfig) (*pqkeys.Registry, error) {
+@@ -67,6 +71,19 @@ func newPQKeys(cfg pqKeysConfig) (*pqkeys.Registry, error) {
  	}
  
  	keys := pqkeys.Config{ChainID: config.DepositChainID, XMSSLeaves: xmssLeaves, VRFSlots: vrfSlots}
@@ -200,17 +208,19 @@ index 57ea7e7..1c30261 100644
 +	if cfg.signerURL != "" {
 +		for key := range strings.SplitSeq(cfg.signerKeys, ",") {
 +			xmss, err := hexutil.Decode(strings.TrimSpace(key))
-+			if err != nil || (len(xmss) != fieldparams.XMSSPubkeyLength && len(xmss) != fieldparams.BLSPubkeyLength) {
++			// The 40 bytes of the key, or its 48-byte form: the key after eight zero bytes.
++			prefix := len(xmss) - fieldparams.XMSSPubkeyLength
++			if err != nil || (prefix != 0 && len(xmss) != fieldparams.BLSPubkeyLength) || !bytes.Equal(xmss[:prefix], make([]byte, prefix)) {
 +				return nil, fmt.Errorf("--%s: %q is no XMSS public key", flags.PQExternalSignerPublicKeysFlag.Name, key)
 +			}
-+			keys.Remote = append(keys.Remote, pqkeys.ClientPubkey([fieldparams.XMSSPubkeyLength]byte(xmss[len(xmss)-fieldparams.XMSSPubkeyLength:])))
++			keys.Remote = append(keys.Remote, pqkeys.ClientPubkey([fieldparams.XMSSPubkeyLength]byte(xmss[prefix:])))
 +		}
 +		return pqkeys.NewRegistry(keys), nil
 +	}
  	if cfg.dataDir != "" {
  		keys.CacheDir = filepath.Join(cfg.dataDir, pqkeys.CacheDirName)
  	}
-@@ -282,7 +296,8 @@ func (v *validator) syncPQSigner(ctx context.Context) error {
+@@ -282,7 +299,8 @@ func (v *validator) syncPQSigner(ctx context.Context) error {
  	store := v.pqSigner.Protection()
  	for _, pubkey := range v.pqKeys.Pubkeys() {
  		keys, ok := v.pqKeys.Keys(pubkey)

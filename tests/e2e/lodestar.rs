@@ -5,7 +5,7 @@
 //!
 //! ```sh
 //! integration/lodestar/run.sh tools DIR
-//! LODESTAR_DIR=DIR cargo test --release --features test-hooks,pq --test e2e lodestar -- --ignored --nocapture
+//! LODESTAR_DIR=DIR cargo test --release --features test-hooks,pq --test e2e lodestar_validates -- --ignored --nocapture
 //! ```
 //!
 //! `LODESTAR_VRF_DEPTH=full` gives the key the validator's whole VRF tree, 2^32 slots, in place
@@ -114,10 +114,13 @@ impl Drop for Devnet {
 struct Gateway(std::process::Child);
 
 impl Gateway {
-    fn start(nodes: &[String], network: &[String]) -> Self {
+    /// `log`: its request log, a line for each request.
+    fn start(nodes: &[String], network: &[String], log: &str) -> Self {
+        // The gateway adds to the file it finds.
+        let _ = std::fs::remove_file(log);
         let gateway = Command::new(env!("CARGO_BIN_EXE_mpc-gateway"))
             .args(["--listen", GATEWAY, "--allow-unattested"])
-            .args(["--metrics-listen", METRICS])
+            .args(["--metrics-listen", METRICS, "--request-log", log])
             .args(["--nodes", &nodes.join(",")])
             .args(network)
             .spawn();
@@ -400,7 +403,8 @@ fn validates(client: &'static str) {
 
     let url = |node| format!("http://{}", network.http_addr(node));
     let nodes: Vec<_> = network.all().into_iter().map(url).collect();
-    let _gateway = Gateway::start(&nodes, &args);
+    let log = format!("{dir}/gateway.jsonl");
+    let _gateway = Gateway::start(&nodes, &args, &log);
     let _devnet = Devnet(client);
     let gateway = format!("http://{GATEWAY}");
     let mut up = vec!["up", &dir, &gateway, &key];
@@ -481,6 +485,7 @@ fn validates(client: &'static str) {
     // Read now, while `drawn` has the current epoch: what the gateway was asked so far.
     let metrics = http::request(METRICS.parse().unwrap(), "GET", "/metrics", None, TIMEOUT);
     let metrics = metrics.expect("the gateway's metrics").1;
+    let log = std::fs::read_to_string(&log).expect("the gateway's request log");
     // Only a vote a block included, with its signature, is paid; a validator that is not drawn
     // gains and loses nothing.
     for epoch in 1..=last {
@@ -528,23 +533,28 @@ fn validates(client: &'static str) {
         let signed = format!("mpc_gateway_requests_total{{type=\"{duty}\",status=\"200\"}}");
         assert!(metrics.contains(&signed), "no {duty} signed");
     }
-    // Outside the core: no vote was asked for in an epoch without a duty. An epoch with one has
+    // Outside the core: no vote was signed in an epoch without a duty. An epoch with one has
     // one attestation and at most one PTC vote, in the slot of the validator's committee.
     if orbit {
-        let duties = drawn.values().filter(|&&duty| duty).count() as u64;
+        let duties = drawn.values().filter(|&&duty| duty).count();
+        let log: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).expect(line))
+            .collect();
         for vote in ["ATTESTATION", "PAYLOAD_ATTESTATION_MESSAGE"] {
             // Signed ones: before the fork Prysm's client asks for the validator's BLS key,
             // which the cluster does not have.
-            let asked = |line: &&str| line.contains(&format!("type=\"{vote}\",status=\"200\""));
-            let count = |line: &str| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap();
-            let asked: u64 = metrics
-                .lines()
-                .filter(requests)
-                .filter(asked)
-                .map(count)
-                .sum();
-            println!("{vote}: signed {asked} times in {duties} epochs with a duty");
-            assert!(asked <= duties, "{vote}: {asked} > {duties}");
+            let signed = |request: &&Value| request["type"] == vote && request["status"] == 200;
+            let epoch = |request: &Value| request["slot"].as_u64().expect("a slot") / 32;
+            let epochs: Vec<u64> = log.iter().filter(signed).map(epoch).collect();
+            println!("{vote}: signed in epochs {epochs:?}, {duties} epochs with a duty");
+            let idle = |epoch: &&u64| drawn.get(*epoch) == Some(&false);
+            assert_eq!(
+                epochs.iter().find(idle),
+                None,
+                "{vote}: no duty in that epoch"
+            );
+            assert!(epochs.len() <= duties, "{vote}: {epochs:?} > {duties}");
         }
     }
     // With a real execution client each of those payloads is a block of its chain, and pays
