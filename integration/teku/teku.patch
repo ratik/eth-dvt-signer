@@ -1,0 +1,417 @@
+diff --git a/validator/client/src/main/java/tech/pegasys/teku/validator/client/PqValidatorKeys.java b/validator/client/src/main/java/tech/pegasys/teku/validator/client/PqValidatorKeys.java
+index 38d609f..543bb34 100644
+--- a/validator/client/src/main/java/tech/pegasys/teku/validator/client/PqValidatorKeys.java
++++ b/validator/client/src/main/java/tech/pegasys/teku/validator/client/PqValidatorKeys.java
+@@ -17,6 +17,7 @@ import java.util.List;
+ import org.apache.tuweni.bytes.Bytes;
+ import tech.pegasys.teku.infrastructure.unsigned.UInt64;
+ import tech.pegasys.teku.spec.signatures.xmss.XmssSigner;
++import tech.pegasys.teku.validator.client.signer.ExternalXmssSigner;
+ import tech.pegasys.teku.xmss.VrfTree;
+ 
+ /**
+@@ -27,6 +28,10 @@ public record PqValidatorKeys(XmssSigner xmssSigner, VrfTree vrfTree) {
+ 
+   /** compute_vrf_proof: the RANDAO reveal of the validator's block at {@code slot}. */
+   public List<Bytes> computeVrfProof(final UInt64 slot) {
++    // A remote signer holds the VRF seed, and there is no tree here
++    if (xmssSigner instanceof ExternalXmssSigner remote) {
++      return remote.requestVrfProof(slot);
++    }
+     return vrfTree.computeProof(slot);
+   }
+ }
+diff --git a/validator/client/src/main/java/tech/pegasys/teku/validator/client/ValidatorClientService.java b/validator/client/src/main/java/tech/pegasys/teku/validator/client/ValidatorClientService.java
+index 5b205e7..2a1c504 100644
+--- a/validator/client/src/main/java/tech/pegasys/teku/validator/client/ValidatorClientService.java
++++ b/validator/client/src/main/java/tech/pegasys/teku/validator/client/ValidatorClientService.java
+@@ -549,15 +549,18 @@ public class ValidatorClientService extends Service {
+ 
+   /**
+    * PQ validators sign with XMSS keys derived from local BLS keys, which an external signer does
+-   * not hold.
++   * not hold: it can only have a validator's XMSS key itself, named in 48 bytes, eight zero bytes
++   * and the key.
+    */
+   @VisibleForTesting
+   static void checkNoExternalSignerOnPq(final Spec spec, final ValidatorConfig validatorConfig) {
+     if (spec.isMilestoneSupported(SpecMilestone.IZAR)
+-        && !validatorConfig.getValidatorExternalSignerPublicKeySources().isEmpty()) {
++        && !validatorConfig.getValidatorExternalSignerPublicKeySources().stream()
++            .allMatch(source -> source.matches("0x0{16}[0-9a-fA-F]{80}"))) {
+       throw new InvalidConfigurationException(
+-          "An external signer cannot sign for validators on a network with PQ: "
+-              + "PQ validators sign with XMSS keys derived from local keystores");
++          "An external signer cannot sign with BLS keys for validators on a network with PQ: "
++              + "PQ validators sign with XMSS keys derived from local keystores, "
++              + "or with XMSS keys of the external signer, each named 0x, 16 zeros and the key");
+     }
+   }
+ 
+diff --git a/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/ExternalValidatorProvider.java b/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/ExternalValidatorProvider.java
+index 2b81006..ada6146 100644
+--- a/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/ExternalValidatorProvider.java
++++ b/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/ExternalValidatorProvider.java
+@@ -17,13 +17,17 @@ import com.google.common.annotations.VisibleForTesting;
+ import java.net.URL;
+ import java.net.http.HttpClient;
+ import java.time.Duration;
++import java.util.Optional;
+ import java.util.function.Supplier;
+ import org.hyperledger.besu.plugin.services.MetricsSystem;
+ import tech.pegasys.teku.bls.BLSPublicKey;
+ import tech.pegasys.teku.infrastructure.async.ThrottlingTaskQueueWithPriority;
+ import tech.pegasys.teku.spec.Spec;
+ import tech.pegasys.teku.spec.signatures.Signer;
++import tech.pegasys.teku.validator.client.PqValidatorKeys;
+ import tech.pegasys.teku.validator.client.signer.ExternalSigner;
++import tech.pegasys.teku.validator.client.signer.ExternalXmssSigner;
++import tech.pegasys.teku.validator.client.signer.NoBlsKeySigner;
+ 
+ class ExternalValidatorProvider implements ValidatorSource.ValidatorProvider {
+ 
+@@ -55,9 +59,34 @@ class ExternalValidatorProvider implements ValidatorSource.ValidatorProvider {
+     this.readOnly = readOnly;
+   }
+ 
++  /** A key of the remote signer in the 48-byte form of an XMSS key is no BLS key. */
++  private boolean isXmssKey() {
++    return ExternalXmssSigner.isXmssKeyName(publicKey.toBytesCompressed());
++  }
++
+   @Override
+   public BLSPublicKey getPublicKey() {
+-    return publicKey;
++    // As for a validator of an ERC-8519 keystore: the node does not know the 48-byte form as a
++    // BLS key
++    return isXmssKey()
++        ? LocalValidatorSource.placeholderBlsPublicKey(publicKey.toBytesCompressed().slice(8))
++        : publicKey;
++  }
++
++  @Override
++  public Optional<PqValidatorKeys> getRemotePqKeys() {
++    if (!isXmssKey()) {
++      return Optional.empty();
++    }
++    return Optional.of(
++        new PqValidatorKeys(
++            new ExternalXmssSigner(
++                spec,
++                externalSignerHttpClientFactory.get(),
++                externalSignerUrl,
++                publicKey.toBytesCompressed(),
++                externalSignerTimeout),
++            null));
+   }
+ 
+   @Override
+@@ -67,6 +96,9 @@ class ExternalValidatorProvider implements ValidatorSource.ValidatorProvider {
+ 
+   @Override
+   public Signer createSigner() {
++    if (isXmssKey()) {
++      return new NoBlsKeySigner(publicKey.toBytesCompressed().toHexString());
++    }
+     return new ExternalSigner(
+         spec,
+         externalSignerHttpClientFactory.get(),
+diff --git a/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/MultithreadedValidatorLoader.java b/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/MultithreadedValidatorLoader.java
+index 8c276e0..d7d5ed5 100644
+--- a/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/MultithreadedValidatorLoader.java
++++ b/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/MultithreadedValidatorLoader.java
+@@ -99,14 +99,20 @@ public class MultithreadedValidatorLoader {
+                             // Only after createSigner: the provider has the seeds once it has
+                             // decrypted its keystore
+                             final Optional<PqValidatorKeys> pqKeys =
+-                                pqKeyFactory.flatMap(
+-                                    factory ->
+-                                        provider
+-                                            .getPqSeeds()
+-                                            .map(
+-                                                seeds ->
+-                                                    factory.create(
+-                                                        publicKey, seeds, publishedKey(provider))));
++                                provider
++                                    .getRemotePqKeys()
++                                    .or(
++                                        () ->
++                                            pqKeyFactory.flatMap(
++                                                factory ->
++                                                    provider
++                                                        .getPqSeeds()
++                                                        .map(
++                                                            seeds ->
++                                                                factory.create(
++                                                                    publicKey,
++                                                                    seeds,
++                                                                    publishedKey(provider)))));
+                             keystoreXmssKey.ifPresent(
+                                 expected ->
+                                     checkXmssKey(
+diff --git a/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/SlashingProtectedValidatorSource.java b/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/SlashingProtectedValidatorSource.java
+index b9d556e..90c0761 100644
+--- a/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/SlashingProtectedValidatorSource.java
++++ b/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/SlashingProtectedValidatorSource.java
+@@ -23,6 +23,7 @@ import tech.pegasys.teku.bls.keystore.pq.PqValidatorSeeds;
+ import tech.pegasys.teku.spec.signatures.Signer;
+ import tech.pegasys.teku.spec.signatures.SlashingProtectedSigner;
+ import tech.pegasys.teku.spec.signatures.SlashingProtector;
++import tech.pegasys.teku.validator.client.PqValidatorKeys;
+ import tech.pegasys.teku.validator.client.restapi.apis.schema.DeleteKeyResult;
+ 
+ public class SlashingProtectedValidatorSource implements ValidatorSource {
+@@ -106,6 +107,11 @@ public class SlashingProtectedValidatorSource implements ValidatorSource {
+       return delegate.getPqSeeds();
+     }
+ 
++    @Override
++    public Optional<PqValidatorKeys> getRemotePqKeys() {
++      return delegate.getRemotePqKeys();
++    }
++
+     @Override
+     public Optional<Bytes> getXmssPublicKey() {
+       return delegate.getXmssPublicKey();
+diff --git a/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/ValidatorSource.java b/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/ValidatorSource.java
+index fa4e314..82729be 100644
+--- a/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/ValidatorSource.java
++++ b/validator/client/src/main/java/tech/pegasys/teku/validator/client/loader/ValidatorSource.java
+@@ -21,6 +21,7 @@ import tech.pegasys.teku.bls.BLSPublicKey;
+ import tech.pegasys.teku.bls.keystore.model.KeyStoreData;
+ import tech.pegasys.teku.bls.keystore.pq.PqValidatorSeeds;
+ import tech.pegasys.teku.spec.signatures.Signer;
++import tech.pegasys.teku.validator.client.PqValidatorKeys;
+ import tech.pegasys.teku.validator.client.restapi.apis.schema.DeleteKeyResult;
+ 
+ public interface ValidatorSource {
+@@ -51,6 +52,11 @@ public interface ValidatorSource {
+       return Optional.empty();
+     }
+ 
++    /** The PQ keys of a validator whose XMSS key a remote signer holds, in place of seeds. */
++    default Optional<PqValidatorKeys> getRemotePqKeys() {
++      return Optional.empty();
++    }
++
+     /**
+      * The XMSS public key the validator's keystore names, which the key built from {@link
+      * #getPqSeeds()} must be. Present for a validator loaded from an ERC-8519 keystore, which has
+diff --git a/validator/client/src/main/java/tech/pegasys/teku/validator/client/signer/ExternalXmssSigner.java b/validator/client/src/main/java/tech/pegasys/teku/validator/client/signer/ExternalXmssSigner.java
+new file mode 100644
+index 0000000..ce9b937
+--- /dev/null
++++ b/validator/client/src/main/java/tech/pegasys/teku/validator/client/signer/ExternalXmssSigner.java
+@@ -0,0 +1,212 @@
++/*
++ * Copyright (c) 2026 Consensys Incorporated. All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
++ * the License. You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
++ * an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
++ * specific language governing permissions and limitations under the License.
++ */
++
++package tech.pegasys.teku.validator.client.signer;
++
++import static tech.pegasys.teku.infrastructure.http.HttpStatusCodes.SC_OK;
++import static tech.pegasys.teku.validator.client.signer.ExternalSigner.EXTERNAL_SIGNER_ENDPOINT;
++import static tech.pegasys.teku.validator.client.signer.ExternalSigner.FORK_INFO;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import java.net.URI;
++import java.net.URL;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpRequest.BodyPublishers;
++import java.net.http.HttpResponse;
++import java.net.http.HttpResponse.BodyHandlers;
++import java.time.Duration;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import org.apache.tuweni.bytes.Bytes;
++import tech.pegasys.teku.infrastructure.async.SafeFuture;
++import tech.pegasys.teku.infrastructure.json.JsonUtil;
++import tech.pegasys.teku.infrastructure.ssz.SszData;
++import tech.pegasys.teku.infrastructure.unsigned.UInt64;
++import tech.pegasys.teku.spec.Spec;
++import tech.pegasys.teku.spec.datastructures.blocks.BeaconBlock;
++import tech.pegasys.teku.spec.datastructures.epbs.versions.gloas.ExecutionPayloadEnvelope;
++import tech.pegasys.teku.spec.datastructures.epbs.versions.gloas.PayloadAttestationData;
++import tech.pegasys.teku.spec.datastructures.epbs.versions.gloas.ProposerPreferences;
++import tech.pegasys.teku.spec.datastructures.operations.AttestationData;
++import tech.pegasys.teku.spec.datastructures.state.ForkInfo;
++import tech.pegasys.teku.spec.signatures.SigningRootUtil;
++import tech.pegasys.teku.spec.signatures.xmss.XmssSigner;
++import tech.pegasys.teku.validator.api.signer.SignType;
++import tech.pegasys.teku.validator.api.signer.VersionedWrapper;
++import tech.pegasys.teku.xmss.XmssPublicKey;
++import tech.pegasys.teku.xmss.XmssSignature;
++
++/**
++ * A validator's XMSS signer at a remote signer with Web3Signer's API. The signer holds the leanXMSS
++ * key, its leaves, its slashing protection and the VRF seed, and names the validator by 48 bytes:
++ * eight zero bytes, then the XMSS public key. Each request is the one {@link ExternalSigner} sends
++ * for a BLS key, with the 32-byte signing root; the answer is the XMSS signature in hex.
++ */
++public class ExternalXmssSigner implements XmssSigner {
++  private static final int XMSS_KEY_NAME_PREFIX = 8;
++
++  private final Spec spec;
++  private final HttpClient httpClient;
++  private final URI signingServiceUri;
++  private final Bytes keyName;
++  private final Duration timeout;
++  private final SigningRootUtil signingRootUtil;
++
++  public ExternalXmssSigner(
++      final Spec spec,
++      final HttpClient httpClient,
++      final URL signingServiceUrl,
++      final Bytes keyName,
++      final Duration timeout) {
++    this.spec = spec;
++    this.httpClient = httpClient;
++    this.signingServiceUri = URI.create(signingServiceUrl.toString());
++    this.keyName = keyName;
++    this.timeout = timeout;
++    this.signingRootUtil = new SigningRootUtil(spec);
++  }
++
++  /** Whether {@code key} names an XMSS key of a remote signer, and no BLS key. */
++  public static boolean isXmssKeyName(final Bytes key) {
++    return key.size() == 48 && key.slice(0, XMSS_KEY_NAME_PREFIX).isZero();
++  }
++
++  @Override
++  public XmssPublicKey getPublicKey() {
++    return XmssPublicKey.fromBytes(keyName.slice(XMSS_KEY_NAME_PREFIX));
++  }
++
++  @Override
++  public SafeFuture<XmssSignature> signBlock(final BeaconBlock block, final ForkInfo forkInfo) {
++    final ExternalSignerBlockRequestProvider request =
++        new ExternalSignerBlockRequestProvider(spec, block);
++    return sign(
++        signingRootUtil.signingRootForSignBlock(block, forkInfo),
++        request.getSignType(),
++        request.getBlockMetadata(Map.of(FORK_INFO, forkInfo)),
++        forkInfo);
++  }
++
++  @Override
++  public SafeFuture<XmssSignature> signAttestationData(
++      final AttestationData attestationData, final ForkInfo forkInfo) {
++    return sign(
++        signingRootUtil.signingRootForSignAttestationData(attestationData, forkInfo),
++        SignType.ATTESTATION,
++        Map.of(SignType.ATTESTATION.getName(), attestationData, FORK_INFO, forkInfo),
++        forkInfo);
++  }
++
++  @Override
++  public SafeFuture<XmssSignature> signPayloadAttestationData(
++      final PayloadAttestationData data, final ForkInfo forkInfo) {
++    return signVersioned(
++        signingRootUtil.signingRootForSignPayloadAttestationData(data, forkInfo),
++        SignType.PAYLOAD_ATTESTATION_MESSAGE,
++        data,
++        forkInfo);
++  }
++
++  @Override
++  public SafeFuture<XmssSignature> signProposerPreferences(
++      final ProposerPreferences preferences, final ForkInfo forkInfo) {
++    return signVersioned(
++        signingRootUtil.signingRootForSignProposerPreferences(preferences, forkInfo),
++        SignType.PROPOSER_PREFERENCES,
++        preferences,
++        forkInfo);
++  }
++
++  @Override
++  public SafeFuture<XmssSignature> signExecutionPayloadEnvelope(
++      final ExecutionPayloadEnvelope envelope, final ForkInfo forkInfo) {
++    return signVersioned(
++        signingRootUtil.signingRootForSignExecutionPayloadEnvelope(envelope, forkInfo),
++        SignType.EXECUTION_PAYLOAD_ENVELOPE,
++        envelope,
++        forkInfo);
++  }
++
++  /**
++   * compute_vrf_proof, by the remote signer: the secret of the slot, then its branch. The call
++   * waits for the answer.
++   */
++  public List<Bytes> requestVrfProof(final UInt64 slot) {
++    final HttpResponse<String> response =
++        send(HttpRequest.newBuilder(resolve("/pq/vrf/" + keyName + "/" + slot)).GET()).join();
++    try {
++      final JsonNode proof = new ObjectMapper().readTree(response.body()).get("proof");
++      final List<Bytes> nodes = new ArrayList<>();
++      proof.forEach(node -> nodes.add(Bytes.fromHexString(node.asText())));
++      return nodes;
++    } catch (final Exception e) {
++      throw new ExternalSignerException("The remote signer gave no VRF proof of slot " + slot, e);
++    }
++  }
++
++  private <T extends SszData> SafeFuture<XmssSignature> signVersioned(
++      final Bytes signingRoot, final SignType type, final T data, final ForkInfo forkInfo) {
++    final VersionedWrapper<T> versioned =
++        new VersionedWrapper<>(spec.atEpoch(forkInfo.getFork().getEpoch()).getMilestone(), data);
++    return sign(
++        signingRoot, type, Map.of(type.getName(), versioned, FORK_INFO, forkInfo), forkInfo);
++  }
++
++  private SafeFuture<XmssSignature> sign(
++      final Bytes signingRoot,
++      final SignType type,
++      final Map<String, Object> metadata,
++      final ForkInfo forkInfo) {
++    return SafeFuture.of(
++            () -> {
++              // The XMSS message is the signing root padded to 40 bytes: the request has the root
++              final SigningRequestBody body =
++                  new SigningRequestBody(signingRoot.slice(0, 32), type, metadata);
++              final String json =
++                  JsonUtil.serialize(
++                      body,
++                      body.getJsonTypeDefinition(
++                          spec.atEpoch(forkInfo.getFork().getEpoch()).getSchemaDefinitions()));
++              return send(
++                  HttpRequest.newBuilder(resolve(EXTERNAL_SIGNER_ENDPOINT + "/" + keyName))
++                      .header("Content-Type", "application/json")
++                      .POST(BodyPublishers.ofString(json)));
++            })
++        .thenApply(response -> XmssSignature.fromHexString(response.body().trim()));
++  }
++
++  private URI resolve(final String path) {
++    return signingServiceUri.resolve(path);
++  }
++
++  private SafeFuture<HttpResponse<String>> send(final HttpRequest.Builder request) {
++    final HttpRequest built = request.timeout(timeout).build();
++    return SafeFuture.of(httpClient.sendAsync(built, BodyHandlers.ofString()))
++        .thenApply(
++            response -> {
++              if (response.statusCode() != SC_OK) {
++                throw new ExternalSignerException(
++                    "The remote signer answered "
++                        + response.statusCode()
++                        + " to "
++                        + built.uri()
++                        + ": "
++                        + response.body());
++              }
++              return response;
++            });
++  }
++}

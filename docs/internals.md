@@ -720,7 +720,7 @@ storage. It needs the `test-hooks` feature.
 | `admin.rs`, `exits.rs`, `forks.rs`, `horizon.rs`, `registrations.rs`, `gloas.rs` | approvers, exits and deposits, the fork schedule, the time horizon, builder registrations, Gloas ([administration.md](administration.md), [ethereum-signing.md](ethereum-signing.md)) |
 | `floor.rs`, `anchor.rs` | the restart floor; the WORM anchor `an_1` to `an_6`, and with `pq` the leanXMSS leaves `an_7` to `an_9` ([anchor.md](anchor.md#tests)) |
 | `clock.rs` | the trusted clock (`--roughtime`) against fake Roughtime servers |
-| `lodestar.rs` (`--release --features test-hooks,pq`, ignored: needs Docker) | a leanXMSS key behind Lodestar's validator client on a devnet ([integration/lodestar](../integration/lodestar/README.md)) |
+| `lodestar.rs` (`--release --features test-hooks,pq`, ignored: needs Docker) | a leanXMSS key behind a validator client on a devnet: Lodestar's ([integration/lodestar](../integration/lodestar/README.md)), Prysm's ([integration/prysm](../integration/prysm/README.md)) and Teku's ([integration/teku](../integration/teku/README.md)); options for the whole VRF tree, a real execution client, a validator outside the core, and the registration through the EIP-8483 contract |
 | `pq.rs` (`--release --features test-hooks,pq`) | a leanXMSS dealer ceremony started by the approvers; `gloas.rs`' `gl_6` and `gl_7` are leanXMSS duties too |
 | `pq_replace.rs` (`--release --features test-hooks,pq`) | a follower takes the share of a lost leanXMSS keyholder ([resharing.md](resharing.md#replacing-a-lost-keyholder-of-a-leanxmss-key-research-pq)) |
 | `tee.rs`, `gateway.rs` | TEE-1 to TEE-6 and GW-1 to GW-4, against a fake of Google's attestation, STS and KMS ([tee.md](tee.md#tests), [gateway.md](gateway.md#tests)) |

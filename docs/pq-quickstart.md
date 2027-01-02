@@ -7,13 +7,21 @@ it. Every step names the document that explains it.
 One SNP server runs the four guests here, which is enough to try everything and protects against
 nothing that takes the whole server. Two servers: [below](#on-more-than-one-server).
 
-These commands ran as they are written on 2026-12-25, on a rented server (Scaleway EM-I120E: EPYC
-8024P, Siena; Ubuntu 26.04, Linux 7.0, QEMU 10.2), but for step 1, whose image and tools were built
-elsewhere, and a shorter wait for the genesis. From the first boot to an active key took 6 minutes,
-an attestation or a PTC vote through the gateway 0.23 to 0.55 s, and the chain paid the validator's vote of epoch 2.
-Since 2026-12-30 `run.sh` takes Lodestar's `orb-devnet-1`, Izar with PQ Orbit: steps 2 and 7 ran
-with it against four plain processes ([integration/lodestar](../integration/lodestar/README.md)),
-not again on SNP guests.
+These commands ran as they are written on 2026-12-31, by a script made of this page's own `sh`
+blocks, on a rented server (Scaleway EM-I320E-NVME: EPYC 8224P, Siena; Linux 7.0, QEMU 10.2.1), with
+Lodestar's `orb-devnet-1` (Izar with PQ Orbit). Not as written: step 1, whose image and tools were
+built elsewhere, a shorter wait for the genesis, and `attest` tried again until the guests are up.
+From the first boot to an active key took under 4 minutes. The chain paid the validator's vote of
+epoch 2 and has blocks of it. Through the gateway an attestation took 0.49 to 0.73 s, a PTC vote
+0.32 to 0.78 s, a block 0.45 s, the envelope of its payload 0.32 to 0.33 s, proposer preferences
+0.42 to 0.78 s. After step 8 the guests came back with the key, the same count of leaves, and the
+VRF tree.
+
+The same day with a real key (step 6, `log_leaves` 18 and no `vrf_depth`): the ceremony took 2
+hours 32 minutes on these guests of 4 vCPUs, 77 minutes for the dealer and 75 for the three other
+keyholders at once. The rest went the same way: the vote of epoch 2 paid, a block of the
+validator, every kind of request signed in 0.27 to 0.89 s, and after a restart the same 262,134
+leaves and a VRF proof of the tree of 2^32 slots.
 
 No SNP server? [integration/lodestar](../integration/lodestar/README.md) runs the same devnet
 against four plain processes, by one test.
@@ -264,8 +272,8 @@ node /pq/status/approved.first
 
 `log_leaves` 10 and `vrf_depth` 10 give a small test key in under a minute: 1,023 signatures, and slots
 0 to 1,023 for its blocks. A real key has `log_leaves` 18 (about 3 years) and no `vrf_depth`: its
-VRF tree has 2^32 slots, takes hours on small guests, and each key needs about 1.3 GB on every
-node's data disk.
+VRF tree has 2^32 slots, takes two and a half hours on these guests of 4 vCPUs (set
+`GENESIS_TIME` in step 2 past it), and each key needs about 1.3 GB on every node's data disk.
 
 **Into the genesis**, with the same root as before:
 
@@ -332,8 +340,9 @@ kill %?mpc-gateway
 for i in 0 1 2 3; do stop $i; done
 ```
 
-`start $i sealed` brings a guest back with its key and its state. Stop guests with `stop`: one
-that is killed gives up to 64 leaves of each key away. The keys exist only in the vaults on
+`start $i sealed` brings a guest back with its key and its state; the certificates of step 5
+stay valid (`attest` writes `committee.json` once: give it other file names to attest the guests
+again). Stop guests with `stop`: one that is killed gives up to 64 leaves of each key away. The keys exist only in the vaults on
 `$RUN/vm*/data.raw`, which open on this chip and this image alone: deleting them, or building
 another image, loses the key.
 

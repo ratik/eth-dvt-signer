@@ -195,8 +195,11 @@ is a validator key of its own, beside the BLS keys:
   `PAYLOAD_ATTESTATION_MESSAGE` and `PROPOSER_PREFERENCES` take the versions `HEZE` and `IZAR`;
   `EXECUTION_PAYLOAD_ENVELOPE` takes `IZAR`, whose envelope has Heze's two lists of key
   registrations among its execution requests (`eth::izar`).
-- **Validator client.** None asks a remote signer for these signatures yet. Lodestar's
-  `orb-devnet-1` does with a small patch ([integration/lodestar](../integration/lodestar/README.md)).
+- **Validator client.** None asks a remote signer for these signatures yet. The `orb-devnet-1`
+  clients of Lodestar, Prysm and Teku do with a small patch each
+  ([integration/lodestar](../integration/lodestar/README.md),
+  [integration/prysm](../integration/prysm/README.md),
+  [integration/teku](../integration/teku/README.md)).
 
 ## Request
 

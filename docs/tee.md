@@ -834,6 +834,25 @@ software):
   did not come in the hours of the run. `cluster.sh` takes the scenario with `SNP_REMOTE`,
   and that was not run.
 
+**A validator client on four SEV-SNP guests, by the quick start** (research; 2026-12-31;
+[pq-quickstart.md](pq-quickstart.md) run by a script made of its own `sh` blocks; Scaleway
+EM-I320E-NVME, EPYC 8224P, Linux 7.0, QEMU 10.2.1; guests of 4 vCPUs; the image built from
+`7a98e39` with `pq`, launch measurement `0bba9e9f901b…`; Lodestar's `orb-devnet-1`, `b3eb359`):
+- With the page's test key (2^10 leaves, a VRF tree of 2^10 slots): from the first boot to an
+  active key in under 4 minutes. The chain paid the validator's vote of epoch 2 and had 2 of its
+  blocks by slot 133. The gateway's log has two answers with a signature for each kind of
+  request: an attestation in 0.49 to 0.73 s, a PTC vote in 0.32 to 0.78 s, a block in 0.45 s,
+  the envelope of its payload in 0.32 to 0.33 s, proposer preferences in 0.42 to 0.78 s.
+- With a real key (2^18 leaves, the whole VRF tree): the ceremony took 2 hours 32 minutes, the
+  dealer 77 minutes and the three other keyholders 75 at once, as on 2026-12-29. The chain paid
+  the vote of epoch 2 and had a block of the validator; the gateway signed 3 attestations, 3 PTC
+  votes, a block, its envelope and proposer preferences in 0.27 to 0.89 s; 262,134 leaves were
+  left of 2^18, one for the ceremony and 9 signed.
+- After a stop and a start of the four guests, both times: the same count of leaves, each guest
+  attested again, and a guest gave a VRF proof from the tree it kept (33 nodes with the whole
+  tree).
+- The server was deleted after the runs.
+
 ## Tests
 
 - **Unit tests:**

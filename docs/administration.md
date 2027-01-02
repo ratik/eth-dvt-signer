@@ -191,7 +191,10 @@ order, on SEV-SNP: [pq-quickstart.md](pq-quickstart.md).
    bytes}` ([ethereum-signing.md](ethereum-signing.md#leanxmss-keys-research-pq)).
 4. Other signatures: `pq-sign`, then `GET /pq/signature/{ceremony_id}/{signing_root}`.
    `pq-register`, then `GET /pq/registration/{ceremony_id}/{chain_id}/{validator_pubkey}` for the
-   proof of possession. Each takes the key's next leaf.
+   proof of possession. Each takes the key's next leaf. The registration's answer has `calldata`
+   for the EIP-8483 contract (`?sweep_threshold=` in ETH, if any): the validator's withdrawal
+   address sends it to the contract with the contract's fee, before the fork, and the upgrade
+   gives the validator the key if the registration is final by then.
 5. After an acknowledged rollback: `pq-skip` ([recovery.md](recovery.md#7-whole-network-rollback-l-1)).
 
 6. A keyholder is lost for good: `pq-replace` gives its share to another node. Each keyholder

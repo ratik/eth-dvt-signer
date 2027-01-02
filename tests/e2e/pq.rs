@@ -99,24 +99,19 @@ fn the_approvers_start_a_leanxmss_ceremony_and_every_node_installs_the_key() {
         &message,
         &xmss::Signature::from_bytes(&proof)
     ));
-    // `pq_data` is the key, then the VRF root; the calldata has no target and no threshold
-    // unless the query names them.
+    // `pq_data` is the key, then the VRF root; the calldata is the contract's 2,394 bytes, with
+    // no threshold unless the query names one.
     let pq_data = [
         bytes(&installed[0]["public_key"]),
         bytes(&installed[0]["vrf_root"]),
     ]
     .concat();
     assert_eq!(bytes(&registered["pq_data"]), pq_data);
-    let calldata = |target: [u8; 48], threshold: [u8; 2]| {
-        [&[0xb1; 48][..], &pq_data, &target, &threshold, &proof].concat()
-    };
-    assert_eq!(bytes(&registered["calldata"]), calldata([0; 48], [0; 2]));
-    let target = format!(
-        "{registration}?target_pubkey=0x{}&sweep_threshold=258",
-        "c2".repeat(48)
-    );
-    let (_, again) = network.get(3, &target);
-    assert_eq!(bytes(&again["calldata"]), calldata([0xc2; 48], [2, 1]));
+    let calldata = |threshold: [u8; 2]| [&[0xb1; 48][..], &pq_data, &threshold, &proof].concat();
+    assert_eq!(bytes(&registered["calldata"]), calldata([0; 2]));
+    assert_eq!(calldata([0; 2]).len(), 2394);
+    let (_, again) = network.get(3, &format!("{registration}?sweep_threshold=258"));
+    assert_eq!(bytes(&again["calldata"]), calldata([2, 1]));
     assert_eq!(network.get(0, &status).1["leaves_remaining"], 125);
 
     // Every node makes the validator's RANDAO reveal alone: the same proof, under the root of
@@ -309,7 +304,8 @@ fn a_keyholder_whose_clock_is_behind_opens_no_leaf_for_a_duty_ahead_of_it() {
 #[test]
 fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
     use crate::eth2::{
-        activate_everywhere, attestation, block, fixture, refused, sign, signing_root,
+        activate, activate_everywhere, attestation, block, fixture, hex32, refused, sign,
+        signing_root, with_root,
     };
     const CEREMONY: &str = "approved.pq-duties";
     let network = TestNetwork::start(NODES);
@@ -335,6 +331,14 @@ fn a_leanxmss_validator_signs_duties_through_the_web3signer_endpoint() {
     refused(&network, 0, &key, &attestation(1, 6, 1), "surrounds_signed");
     assert_eq!(signed(0, &block(10, 1)).leaf, 2);
     refused(&network, 3, &key, &block(10, 2), "double_proposal");
+    // The key signs for the chain it was activated for and no other, as any validator key:
+    // a key of a test network signs nothing of mainnet. Its activation cannot be changed.
+    let mut other_chain = attestation(7, 8, 1);
+    other_chain["fork_info"]["genesis_validators_root"] = json!(hex32(0x42));
+    refused(&network, 1, &key, &with_root(other_chain), "other_chain");
+    let (code, answer) = activate(&network, 3, &key, &hex32(0x42));
+    assert_eq!(code, 409, "{answer}");
+    assert_eq!(answer["refusal"]["reason"], "other_chain", "{answer}");
     // A leanXMSS validator has no RANDAO signature: its reveal is the VRF proof.
     let randao = fixture("randao_reveal.json");
     refused(&network, 2, &key, &randao, "not_a_lean_xmss_duty");
