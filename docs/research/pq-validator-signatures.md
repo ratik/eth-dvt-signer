@@ -198,7 +198,11 @@ What it means for us **[ours]**:
   little. 2^18 leaves are about 3 years, and their `cpk` is about 1.26 GB per validator per node.
 - The dealer makes a pruned key over leaves 0 to 2^18 - 1. It has no seed, so the surrogate nodes
   are random values. The key cannot be extended later: when the leaves are used, the validator needs
-  a new key.
+  a new key. After Izar the chain takes no registration, so that is a new validator by a deposit,
+  and the old one leaves by a withdrawal request, which no key signs. Run on a devnet on
+  2027-01-02 with a key of 128 leaves: `412` from the node once they were used, the second
+  validator active ten epochs after its deposit, the first one paid out
+  ([integration/lodestar](../../integration/lodestar/README.md)).
 - A dense counter in the replicated state (§4.3) is the spec's own example, kept in consensus.
 - Grinding is public work: about 84,000 permutations per signature, made by each keyholder
   that opens (§4.4, "Who opens").
@@ -454,7 +458,11 @@ above (the session and the openings):
   within 4 s; on SEV-SNP with a core for each vCPU, 100 at once with keys of 2^18 all within 4 s
   ([load-test.md](../load-test.md#11-leanxmss-research-pq-measured)).
 - A keyholder checks the leaf in its own committed state before it commits. One that has
-  not applied the block yet says so and is asked again every 500 ms.
+  not applied the block yet says so and is asked again after 100 ms, then 200, 400, and every
+  500 ms from then on. Until 2027-01-02 it was asked at the next round, 500 ms later. A follower
+  applies a block after the voters, so a keyholder that took a share by a replacement answered
+  so often, and with another keyholder down the signature then took 0.5 s longer (found on the
+  devnet with Lodestar: a block's signature of 1.26 s, too late for a 6-second slot).
 - A keyholder that has opened a leaf answers the commit with the same openings. So a signature
   that was made is made again by any node, with no new session: nothing stores signatures.
   Since only t open, that needs every one of them to answer; before, any t of the session.
@@ -741,7 +749,7 @@ drawn into the orbit was signed in these runs.
   objects already. Its client finds a validator by its BLS key and changes to the XMSS key at
   the fork by itself, which Lodestar's does not: it serves the fork's epoch too.
 - A third, Teku's `orb-devnet-1` (`b559d316`), where one process is the node and the validator
-  client ([integration/teku](../../integration/teku/README.md)). Its patch is 283 lines: Teku
+  client ([integration/teku](../../integration/teku/README.md)). Its patch is 284 lines: Teku
   has an interface for the five signatures, which a new class implements with the requests
   Teku already makes for a BLS key at an external signer; a validator with a remote XMSS key
   is loaded as Teku loads one from an ERC-8519 keystore, without a BLS key. The same runs as

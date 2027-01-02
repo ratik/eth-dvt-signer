@@ -4,9 +4,10 @@
 #
 #   run.sh tools DIR               the genesis generator, and Teku's image with the validator
 #                                  client of teku.patch, built from source
-#   run.sh up DIR SIGNER_URL KEY [geth|bogota|reth]  an execution client (go-ethereum unless
-#                                  named) and one Teku: the beacon node, the 63 local
-#                                  validators, and KEY, which signs at SIGNER_URL
+#   run.sh up DIR SIGNER_URL KEY [geth|bogota|reth [BLS_KEY]]  an execution client
+#                                  (go-ethereum unless named) and one Teku: the beacon node, the
+#                                  63 local validators, and KEY, which signs at SIGNER_URL, as
+#                                  does BLS_KEY, the key the validator has until the fork
 #   run.sh down
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -87,7 +88,7 @@ up() {
 		--validator-keys /keys/bls/teku-keys:/keys/bls/teku-secrets,/keys/pq/teku-keys:/keys/pq/teku-secrets \
 		--validators-keystore-locking-enabled=false \
 		--xmss-leaves "$RANGE" --vrf-slots "$RANGE" \
-		--validators-external-signer-url "$2" --validators-external-signer-public-keys "$3" >/dev/null
+		--validators-external-signer-url "$2" --validators-external-signer-public-keys "$3${5:+,$5}" >/dev/null
 }
 
 down() { docker rm -f pqt-bn pql-el >/dev/null 2>&1 || true; }

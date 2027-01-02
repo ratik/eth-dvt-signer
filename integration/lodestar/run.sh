@@ -11,17 +11,20 @@
 #                                    withdrawn in every payload (not with the mock engine)
 #                                    With `contract`: Izar at epoch 4, and an execution genesis
 #                                    of Bogota with the EIP-8483 contracts, where the address of
-#                                    VALIDATOR's withdrawal credentials has ether
-#   run.sh up DIR SIGNER_URL KEY [geth|bogota|reth]  a beacon node, the local validators'
-#                                    client, and the client of KEY, which signs at SIGNER_URL.
-#                                    With `geth`: a real execution client in place of Lodestar's
-#                                    mock. With `bogota` or `reth`: the go-ethereum or the Reth
-#                                    of the post-quantum devnets
+#                                    VALIDATOR's withdrawal credentials has ether; a validator
+#                                    may exit after an epoch and is paid out an epoch later
+#   run.sh up DIR SIGNER_URL KEY [geth|bogota|reth [BLS_KEY]]  a beacon node, the local
+#                                    validators' client, and the client of KEY, which signs at
+#                                    SIGNER_URL. With `geth`: a real execution client in place
+#                                    of Lodestar's mock. With `bogota` or `reth`: the go-ethereum
+#                                    or the Reth of the post-quantum devnets. With BLS_KEY: the
+#                                    key the validator has until the fork, at the same signer
 #   run.sh generator DIR             the genesis generator alone
 #   run.sh el DIR geth|bogota|reth   the execution client alone, for another client's devnet
 #                                    (integration/prysm)
-#   run.sh send KEY TO VALUE [DATA]  a transaction of the account of the private KEY, through
-#                                    the execution client; prints its receipt
+#   run.sh send KEY TO VALUE [DATA | CALL ARGS...]  a transaction of the account of the
+#                                    private KEY, through the execution client: its calldata,
+#                                    or a call as `cast send` takes it; prints its receipt
 #   run.sh down
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -102,10 +105,16 @@ genesis() {
 		# VALIDATOR has no leanXMSS key in this genesis: it registers one through the contract.
 		# The upgrade to Izar takes the registrations of finalized slots, and epoch 2 is the
 		# first one finalized, at the end of epoch 3. bogota.json: the contracts of
-		# orb-devnet-1's genesis (sys-asm@38c6ece0, the verifier of lean-xmss@627950c).
+		# orb-devnet-1's genesis (sys-asm@38c6ece0, the verifier of lean-xmss@627950c), its
+		# contracts of the withdrawal and consolidation requests (EIP-7002, EIP-7251), and its
+		# deposit contract: the one of genesis.json.in takes a deposit only from a holder of
+		# its tokens.
 		local credentials="${3#*:}"
 		credentials="${credentials%%:*}"
 		sed -i 's/^IZAR_FORK_EPOCH: .*/IZAR_FORK_EPOCH: 4/' "$1/cfg/config.yaml"
+		# A validator may exit after an epoch, and is paid out an epoch after its exit: both
+		# 256 epochs on mainnet, 27 hours.
+		printf 'SHARD_COMMITTEE_PERIOD: 1\nMIN_VALIDATOR_WITHDRAWABILITY_DELAY: 1\n' >>"$1/cfg/config.yaml"
 		python3 - "$here/bogota.json" "$1/cfg/genesis.json" "0x${credentials: -40}" <<-'EOF'
 			import json, sys
 			contracts, path, sender = sys.argv[1:]
@@ -170,7 +179,7 @@ up() {
 	local client=(validator --paramsFile /cfg/config.yaml --beaconNodes http://127.0.0.1:9596 --suggestedFeeRecipient "$FEE_RECIPIENT")
 	lodestar pql-local "${client[@]}" --dataDir /tmp/vc --fromMnemonic "$MNEMONIC" --mnemonicIndexes "0..$((LOCAL - 1))" \
 		--pq.mnemonicFile /cfg/mnemonic.txt --pq.accounts "0..$((LOCAL - 1))" --pq.xmssLeaves "$RANGE" --pq.vrfSlots "$RANGE" --pq.initLeafRecords
-	lodestar pql-signer "${client[@]}" --dataDir /tmp/vc --externalSigner.urls "$2" --externalSigner.pubkeys "$3" \
+	lodestar pql-signer "${client[@]}" --dataDir /tmp/vc --externalSigner.urls "$2" --externalSigner.pubkeys "$3${5:+,$5}" \
 		--defaultGasLimit 60000000
 }
 
@@ -178,7 +187,7 @@ send() {
 	# The tip is named: go-ethereum builds no transaction under its minimum (0.001 gwei) into a
 	# payload, and on a chain without transactions it suggests a tip of 1 wei.
 	docker run --rm --network host --entrypoint cast "$FOUNDRY" send --json --rpc-url http://127.0.0.1:8545 \
-		--private-key "$1" --value "$3" --priority-gas-price 1gwei --gas-price 20gwei "$2" ${4:+"$4"}
+		--private-key "$1" --value "$3" --priority-gas-price 1gwei --gas-price 20gwei "$2" "${@:4}"
 }
 
 down() { docker rm -f pql-bn pql-local pql-signer pql-el >/dev/null 2>&1 || true; }

@@ -80,6 +80,10 @@ const MAX_SESSIONS: usize = 1024;
 const STEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// After this long without an answer the coordinator asks for the commitment again.
 const RETRY: Duration = Duration::from_millis(500);
+/// A keyholder whose state has no leaf for the message yet is a moment behind the coordinator
+/// (a follower applies a block after the voters): it is asked again after this long, then after
+/// twice as long each time, up to [`RETRY`].
+const SOON: Duration = Duration::from_millis(100);
 /// Once enough keyholders committed, the coordinator waits this long for the others: each one
 /// more is a quorum to spare.
 const GRACE: Duration = Duration::from_millis(200);
@@ -779,7 +783,7 @@ pub async fn coordinate(
     let mut opened: BTreeMap<xmss::Digest, BTreeMap<u8, Vec<Opening>>> = BTreeMap::new();
     let mut tried = BTreeSet::new();
     let deadline = clock.current() + STEP_TIMEOUT;
-    let (mut until, mut retry) = (deadline, clock.current());
+    let (mut until, mut retry, mut soon) = (deadline, clock.current(), SOON);
     loop {
         let now = clock.current();
         // A keyholder whose state has no leaf yet is asked again.
@@ -830,6 +834,10 @@ pub async fn coordinate(
                         }
                     }
                     Answer::Refused(refusal) => {
+                        if refusal == Refusal::NotAssigned {
+                            retry = retry.min(clock.current() + soon);
+                            soon = (soon * 2).min(RETRY);
+                        }
                         refusals.insert(index, refusal);
                     }
                     _ => {}

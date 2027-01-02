@@ -43,9 +43,10 @@ the validator's votes of epochs 1, 2 and 3 for head, source and target, and has 
 each built on. The gateway answered 17 blocks, 17 envelopes, 19 proposer preferences, 4
 attestations and 4 PTC votes; 962 leaves were left, one for the ceremony and 61 signed.
 
-- `teku.patch`: what Teku needs, on `b559d316`: 283 lines in seven files of its validator client.
+- `teku.patch`: what Teku needs, on `b559d316`: 284 lines in seven files of its validator client.
   Stock Teku signs with local leanXMSS keys only and refuses an external signer on a network
-  with the post-quantum fork. With the patch, a key of `--validators-external-signer-public-keys`
+  with the post-quantum fork. With the patch it refuses one with BLS keys only: a BLS key of an
+  external signer signs until the fork, beside the validator's leanXMSS key. With the patch, a key of `--validators-external-signer-public-keys`
   in the 48-byte form (eight zero bytes, then the XMSS key) is a leanXMSS key of the signer at
   `--validators-external-signer-url`: the new `ExternalXmssSigner` sends each duty as the request
   Teku sends for a BLS key, with the 32-byte signing root, and takes the VRF proof of a block
@@ -63,7 +64,16 @@ What the runs showed of Teku:
   A build of that tool from 2026-12-28 on writes a keystore checksum this Teku does not read:
   `run.sh` pins the one before.
 - It starts from a genesis of Heze and goes into Izar, which its own tests do not do.
-- The validator of the remote key has no BLS key in Teku, and does nothing before the fork.
+- Without `LODESTAR_REGISTER=1` the validator of the remote key has no BLS key in Teku, and
+  does nothing before the fork.
 
-Not covered: the validator's BLS key held by the same cluster, so that it signs before the fork
-too.
+With `LODESTAR_REGISTER=1` the cluster also has the validator's BLS key, imported, and signs
+with it until the fork: the migration of a validator that exists
+([../lodestar](../lodestar/README.md)). Teku gets both keys as keys of the external signer. Run
+on 2027-01-02 (go-ethereum `137e737c`): passed in 27 minutes. With the BLS key the chain paid
+the votes of epochs 1 and 2 and has 12 blocks of the validator, each built on, one in each of
+its slots of those epochs; the gateway signed 4 attestations, 12 blocks, 12 envelopes, 12 RANDAO
+reveals, 4 PTC votes, 12 proposer preferences, 127 sync committee messages, 67 contributions and
+508 selection proofs, and refused nothing. With the leanXMSS key the chain paid the votes of
+epochs 5 and 6 and has 13 blocks, each built on. The test without options passed again with
+this patch on the same day, in 17 minutes.

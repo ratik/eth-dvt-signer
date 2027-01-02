@@ -285,6 +285,32 @@ fn three_keyholders_sign_without_the_fourth() {
     });
 }
 
+/// A keyholder that has not applied the block that gives the leaf when the coordinator asks, as
+/// a follower often has not, is asked again soon. With another keyholder silent the signature
+/// needs it, and does not wait for the coordinator's next round of requests.
+#[test]
+fn a_keyholder_a_moment_behind_is_asked_again_soon() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut cluster = Cluster::new(&context).await;
+        cluster.assign(MESSAGE);
+        let key = cluster.ceremony().installed().unwrap().0;
+        let asked = std::cell::Cell::new(0);
+        let started = context.current();
+        let signature = cluster.sign(&context, 1, MESSAGE, |index, answer| match index {
+            0 => None,
+            // Twice behind, then there.
+            1 if asked.replace(asked.get() + 1) < 2 => Some(Answer::Refused(Refusal::NotAssigned)),
+            _ => Some(answer),
+        });
+        assert!(xmss::verify(&key, &MESSAGE, &signature.await.unwrap()));
+        let took = context.current().duration_since(started).unwrap();
+        assert!(
+            asked.get() >= 3 && took < super::RETRY + super::GRACE,
+            "{took:?}"
+        );
+    });
+}
+
 #[test]
 fn a_wrong_opening_is_passed_by_while_another_quorum_answers() {
     deterministic::Runner::default().start(|context| async move {

@@ -197,8 +197,9 @@ pub(crate) fn install_within(
     limit: std::time::Duration,
 ) -> (String, eth_dvt_signer::pq::xmss::PublicKey) {
     use eth_dvt_signer::pq::xmss;
+    // The committee: a follower holds no share of a new key.
     let identities: Vec<Value> = network
-        .all()
+        .voters()
         .into_iter()
         .map(|node| network.get(node, "/identity").1["identity"].clone())
         .collect();
